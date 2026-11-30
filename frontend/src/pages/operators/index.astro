@@ -1,0 +1,26 @@
+---
+import OperatorLayout from "../../layouts/OperatorLayout.astro";
+---
+<OperatorLayout title="Action inbox · PrintHive" description="Operator tasks and upcoming printer work." active="inbox">
+	<main>
+		<div class="operator-heading"><h1 class="operator-title">Attendant action inbox</h1><span class="status-pill" id="task-count">Loading…</span></div>
+		<div id="dashboard"><p class="loading">Loading current printer state…</p></div>
+	</main>
+	<script>
+		import { api, formatTime } from "../../scripts/operator-api";
+		const root = document.querySelector<HTMLElement>("#dashboard")!;
+		const count = document.querySelector<HTMLElement>("#task-count")!;
+		const escape = (value: unknown) => String(value ?? "").replace(/[&<>'"]/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;","'":"&#39;",'"':"&quot;"}[c]!));
+		try {
+			const data = await api("/api/operator/dashboard");
+			count.textContent = data.tasks.length ? `${data.tasks.length} task${data.tasks.length === 1 ? "" : "s"} need you` : "✓ 0 tasks · all plates clear";
+			count.classList.toggle("amber", data.tasks.length > 0);
+			if (data.tasks.length) {
+				root.innerHTML = data.tasks.map((task: any) => `<article class="operator-panel attention"><p class="operator-muted">PRINTER LOCKED · Finished ${formatTime(task.finished_at)}</p><h2>Remove ${task.part_count} finished part${task.part_count === 1 ? "" : "s"} from ${escape(task.printer_name)}</h2><p>${escape(task.title)}</p><div class="task-actions"><a class="button primary" href="/operators/clearance?id=${encodeURIComponent(task.id)}">Start guided plate clear →</a><a class="button secondary" href="/operators/clearance?id=${encodeURIComponent(task.id)}&quick=1">Quick clear</a></div></article>`).join("");
+			} else {
+				root.innerHTML = `<section class="operator-panel success"><h2>✓ All build plates are clear — nothing needed from you right now</h2><p>Printer dispatch is running normally. The next finished plate will appear here automatically.</p><div class="inline-actions"><a class="button secondary" href="/operators/completed">View completed prints</a><a class="button secondary" href="/operators/printers">View printers</a></div></section>`;
+			}
+			root.insertAdjacentHTML("beforeend", `<h2>Printers</h2><div class="operator-grid">${data.printers.map((printer: any) => `<article class="operator-panel"><div class="printer-header"><h3>${escape(printer.display_name)}</h3><span class="status-pill ${printer.state.includes("finished") ? "amber" : ""}">${escape(printer.state.replaceAll("_", " "))}</span></div><p class="operator-muted">${printer.relay_connected ? "Edge relay connected" : "Edge relay offline"}</p></article>`).join("")}</div>`);
+		} catch (reason) { root.innerHTML = `<p class="error-message">${escape(reason instanceof Error ? reason.message : "Unable to load the inbox.")}</p>`; }
+	</script>
+</OperatorLayout>

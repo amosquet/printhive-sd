@@ -22,6 +22,22 @@ jobs:
   backend:
     name: Backend Checks (uv & pytest)
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: printhive
+          POSTGRES_PASSWORD: printhive
+          POSTGRES_DB: printhive_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U printhive -d printhive_test"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      PRINTHIVE_TEST_DATABASE_URL: postgresql://printhive:printhive@127.0.0.1:5432/printhive_test
     defaults:
       run:
         working-directory: backend

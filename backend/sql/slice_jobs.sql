@@ -2,7 +2,7 @@
 -- same transaction as their models; the backfill also covers existing uploads.
 BEGIN;
 CREATE TABLE IF NOT EXISTS slice_jobs (
-    submission_id UUID PRIMARY KEY REFERENCES print_submissions(id) ON DELETE CASCADE,
+    part_id UUID PRIMARY KEY REFERENCES print_submission_parts(id) ON DELETE CASCADE,
     status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'processing', 'completed', 'failed')),
     printer TEXT,
     claim_token UUID,
@@ -17,14 +17,15 @@ CREATE TABLE IF NOT EXISTS slice_jobs (
 );
 CREATE INDEX IF NOT EXISTS slice_jobs_claim_idx ON slice_jobs (status, lease_until);
 
-CREATE OR REPLACE FUNCTION queue_print_submission() RETURNS trigger LANGUAGE plpgsql AS $$
+CREATE OR REPLACE FUNCTION queue_print_part() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
-    INSERT INTO slice_jobs (submission_id) VALUES (NEW.id) ON CONFLICT DO NOTHING;
+    INSERT INTO slice_jobs (part_id) VALUES (NEW.id) ON CONFLICT DO NOTHING;
     RETURN NEW;
 END;
 $$;
 DROP TRIGGER IF EXISTS queue_print_submission ON print_submissions;
-CREATE TRIGGER queue_print_submission AFTER INSERT ON print_submissions
-    FOR EACH ROW EXECUTE FUNCTION queue_print_submission();
-INSERT INTO slice_jobs (submission_id) SELECT id FROM print_submissions ON CONFLICT DO NOTHING;
+DROP TRIGGER IF EXISTS queue_print_part ON print_submission_parts;
+CREATE TRIGGER queue_print_part AFTER INSERT ON print_submission_parts
+    FOR EACH ROW EXECUTE FUNCTION queue_print_part();
+INSERT INTO slice_jobs (part_id) SELECT id FROM print_submission_parts ON CONFLICT DO NOTHING;
 COMMIT;

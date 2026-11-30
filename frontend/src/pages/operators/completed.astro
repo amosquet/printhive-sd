@@ -1,0 +1,21 @@
+---
+import OperatorLayout from "../../layouts/OperatorLayout.astro";
+---
+<OperatorLayout title="Completed prints · PrintHive" description="Completed PrintHive print history." active="completed">
+	<main>
+		<div class="operator-heading"><h1 class="operator-title">Completed prints</h1><div class="inline-actions"><button class="button primary range" data-range="today">Today</button><button class="button secondary range" data-range="week">This week</button></div></div>
+		<div class="operator-panel"><table class="operator-table"><thead><tr><th>Job</th><th>Student</th><th>Printer</th><th>Finished</th><th>Plate cleared</th><th>Status</th></tr></thead><tbody id="completed-body"><tr><td colspan="6">Loading…</td></tr></tbody></table></div>
+		<div class="inline-actions"><button class="button secondary" id="picked-up" disabled>Mark selected print picked up</button></div>
+		<p class="error-message" id="completed-error" role="alert"></p>
+	</main>
+	<script>
+		import { api, formatTime } from "../../scripts/operator-api";
+		const body = document.querySelector<HTMLElement>("#completed-body")!; const picked = document.querySelector<HTMLButtonElement>("#picked-up")!; const error = document.querySelector<HTMLElement>("#completed-error")!;
+		const escape = (value: unknown) => String(value ?? "").replace(/[&<>'"]/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;","'":"&#39;",'"':"&quot;"}[c]!));
+		let selected = "";
+		async function load(range="today") { try { const data=await api(`/api/operator/completed-prints?range=${range}`); body.innerHTML=data.prints.length ? data.prints.map((p:any)=>`<tr data-part-id="${p.part_id}" data-ready="${p.lifecycle_status === "ready_for_pickup"}"><td>${escape(p.title)}</td><td>${escape(p.email)}</td><td>${escape(p.printer_name)}</td><td>${formatTime(p.finished_at)}</td><td>${escape(p.cleared_by ?? "—")} · ${escape(p.cubby_code ?? "—")}</td><td><span class="status-pill ${p.lifecycle_status.includes("requeue") ? "amber" : ""}">${escape(p.lifecycle_status.replaceAll("_", " "))}</span></td></tr>`).join("") : `<tr><td colspan="6">No completed prints in this range.</td></tr>`; body.querySelectorAll<HTMLTableRowElement>("tr[data-part-id]").forEach(row=>row.addEventListener("click",()=>{ body.querySelectorAll("tr").forEach(r=>r.classList.remove("selected")); row.classList.add("selected"); selected=row.dataset.partId!; picked.disabled=row.dataset.ready!=="true"; })); } catch(e){ error.textContent=e instanceof Error?e.message:"Unable to load history."; } }
+		document.querySelectorAll<HTMLButtonElement>(".range").forEach(button=>button.addEventListener("click",()=>load(button.dataset.range)));
+		picked.addEventListener("click",async()=>{ if(!selected)return; try{await api(`/api/operator/parts/${selected}/picked-up`,{method:"POST"}); await load(); picked.disabled=true;}catch(e){error.textContent=e instanceof Error?e.message:"Unable to mark picked up.";} });
+		await load();
+	</script>
+</OperatorLayout>

@@ -24,6 +24,8 @@ from pydantic import (
 )
 from starlette.datastructures import UploadFile
 
+from backend.operator_api import router as operator_router
+
 MAX_FILES = 10
 MAX_FILE_BYTES = 50 * 1024 * 1024
 MAX_METADATA_BYTES = 32 * 1024
@@ -69,12 +71,15 @@ def store_submission(
     database_url: str, details: Submission, files: list[UploadFile]
 ) -> Receipt:
     fingerprint = sha256(details.model_dump_json().encode())
+    model_hashes: list[bytes] = []
     for upload in files:
         fingerprint.update((upload.filename or "").encode() + b"\0")
         file_digest = sha256()
         while chunk := upload.file.read(1024 * 1024):
             file_digest.update(chunk)
-        fingerprint.update(file_digest.digest())
+        digest_bytes = file_digest.digest()
+        model_hashes.append(digest_bytes)
+        fingerprint.update(digest_bytes)
         upload.file.seek(0)
     digest = fingerprint.digest()
 
@@ -96,19 +101,20 @@ def store_submission(
                 )
             return Receipt(id=details.id)
 
-        for position, (settings, upload) in enumerate(
-            zip(details.parts, files, strict=True)
+        for position, (settings, upload, model_hash) in enumerate(
+            zip(details.parts, files, model_hashes, strict=True)
         ):
             db.execute(
                 """INSERT INTO print_submission_parts
-                       (submission_id, position, filename, settings, model)
-                   VALUES (%s, %s, %s, %s, %s)""",
+                       (submission_id, position, filename, settings, model, model_sha256)
+                   VALUES (%s, %s, %s, %s, %s, %s)""",
                 (
                     details.id,
                     position,
                     upload.filename,
                     Jsonb(settings.model_dump()),
                     upload.file.read(),
+                    model_hash,
                 ),
             )
     return Receipt(id=details.id)
@@ -141,13 +147,19 @@ def create_app() -> FastAPI:
     origins = os.environ.get(
         "FRONTEND_ORIGINS", "http://localhost:4321,http://127.0.0.1:4321"
     )
+    frontend_origins = tuple(
+        origin.strip() for origin in origins.split(",") if origin.strip()
+    )
+    app.state.database_url = database_url
+    app.state.frontend_origins = frontend_origins
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=[
-            origin.strip() for origin in origins.split(",") if origin.strip()
-        ],
-        allow_methods=["POST"],
+        allow_origins=list(frontend_origins),
+        allow_credentials=True,
+        allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
+        allow_headers=["Content-Type", "X-CSRF-Token"],
     )
+    app.include_router(operator_router)
 
     @app.post("/api/prints", response_model=Receipt, status_code=201)
     async def submit_print(request: Request) -> Receipt:

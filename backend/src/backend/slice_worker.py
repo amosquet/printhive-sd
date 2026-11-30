@@ -1,4 +1,4 @@
-"""Private PostgreSQL-backed worker for a single uploaded STL per submission.
+"""Private PostgreSQL-backed worker for uploaded STL parts.
 
 Apply sql/slice_jobs.sql after the intake schema. Jobs are claimed in short
 transactions; leases and fencing tokens prevent stale workers publishing results.
@@ -99,8 +99,9 @@ def process_one(
     with psycopg.connect(database_url, connect_timeout=5) as db:
         row = db.execute(
             """WITH candidate AS (
-                   SELECT j.submission_id FROM slice_jobs j
-                   JOIN print_submissions s ON s.id = j.submission_id
+                   SELECT j.part_id FROM slice_jobs j
+                   JOIN print_submission_parts p ON p.id = j.part_id
+                   JOIN print_submissions s ON s.id = p.submission_id
                    WHERE j.status = 'pending' OR
                          (j.status = 'processing' AND j.lease_until < now())
                    ORDER BY s.created_at, s.id
@@ -110,25 +111,23 @@ def process_one(
                    claim_token = %s, lease_until = now() + (%s * interval '1 second'),
                    attempts = attempts + 1, updated_at = now(), error = NULL,
                    gcode = NULL, duration_s = NULL
-               FROM candidate c WHERE j.submission_id = c.submission_id
-               RETURNING j.submission_id""",
+               FROM candidate c WHERE j.part_id = c.part_id
+               RETURNING j.part_id""",
             (printer, token, lease_seconds),
         ).fetchone()
     if row is None:
         return None
-    job_id = row[0]
+    part_id = row[0]
     try:
         with psycopg.connect(database_url, connect_timeout=5) as db:
-            count = db.execute(
-                "SELECT count(*) FROM print_submission_parts WHERE submission_id = %s",
-                (job_id,),
-            ).fetchone()[0]
-            if count != 1:
-                raise UnsupportedJob("only submissions with one part are supported")
             filename, settings, model = db.execute(
-                "SELECT filename, settings, model FROM print_submission_parts WHERE submission_id = %s",
-                (job_id,),
+                "SELECT filename, settings, model FROM print_submission_parts WHERE id = %s",
+                (part_id,),
             ).fetchone()
+            db.execute(
+                "UPDATE print_submission_parts SET lifecycle_status = 'slicing', updated_at = now(), version = version + 1 WHERE id = %s",
+                (part_id,),
+            )
         part = _validate_part(filename, settings)
         with TemporaryDirectory(prefix="printhive-slice-") as directory:
             path = Path(directory) / "model.stl"
@@ -173,16 +172,20 @@ def process_one(
             updated = db.execute(
                 """UPDATE slice_jobs SET status = 'completed', gcode = %s, duration_s = %s,
                    claim_token = NULL, lease_until = NULL, updated_at = now()
-                   WHERE submission_id = %s AND status = 'processing' AND claim_token = %s
+                   WHERE part_id = %s AND status = 'processing' AND claim_token = %s
                    AND lease_until > now()""",
-                (gcode, duration, job_id, token),
+                (gcode, duration, part_id, token),
             )
             if updated.rowcount != 1:
                 LOG.warning("Slice claim expired before completion")
                 return None
+            db.execute(
+                "UPDATE print_submission_parts SET lifecycle_status = 'queued', updated_at = now(), version = version + 1 WHERE id = %s",
+                (part_id,),
+            )
         LOG.info(
-            "Prepared submission %s for %s (%g seconds estimated)",
-            job_id,
+            "Prepared part %s for %s (%g seconds estimated)",
+            part_id,
             printer,
             duration,
         )
@@ -196,15 +199,19 @@ def process_one(
             updated = db.execute(
                 """UPDATE slice_jobs SET status = 'failed', error = %s,
                    claim_token = NULL, lease_until = NULL, updated_at = now()
-                   WHERE submission_id = %s AND status = 'processing' AND claim_token = %s
+                   WHERE part_id = %s AND status = 'processing' AND claim_token = %s
                    AND lease_until > now()""",
-                (message, job_id, token),
+                (message, part_id, token),
             )
             if updated.rowcount != 1:
                 LOG.warning("Slice claim expired before failure was recorded")
                 return None
-        LOG.warning("Submission %s failed: %s", job_id, message)
-    return job_id
+            db.execute(
+                "UPDATE print_submission_parts SET lifecycle_status = 'needs_student_action', updated_at = now(), version = version + 1 WHERE id = %s",
+                (part_id,),
+            )
+        LOG.warning("Part %s failed: %s", part_id, message)
+    return part_id
 
 
 def eligibility(
@@ -223,8 +230,9 @@ def eligibility(
     printer = _printer(printer)
     with psycopg.connect(database_url, connect_timeout=5) as db:
         rows = db.execute(
-            """SELECT j.submission_id, s.created_at, j.duration_s FROM slice_jobs j
-               JOIN print_submissions s ON s.id = j.submission_id
+            """SELECT j.part_id, s.created_at, j.duration_s FROM slice_jobs j
+               JOIN print_submission_parts p ON p.id = j.part_id
+               JOIN print_submissions s ON s.id = p.submission_id
                WHERE j.status = 'completed' AND j.printer = %s""",
             (printer,),
         ).fetchall()

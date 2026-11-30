@@ -22,6 +22,8 @@ set -a
 . ./.env
 set +a
 psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f sql/print_submissions.sql
+psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f sql/slice_jobs.sql
+psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f sql/operator_flow.sql
 ```
 
 Start it alongside the site with `bun dev` from `frontend/`, or start the API
@@ -40,6 +42,26 @@ domain, submission fields, file extensions, and upload sizes. The browser
 checks geometry during preview. The slicing worker below checks STL geometry
 again before calling OrcaSlicer. Keep the API local until email verification
 and deployment controls are in place.
+
+For a database created with the earlier submission-level slicing schema, apply
+`sql/upgrade_operator_flow.sql` first, then the current `slice_jobs.sql` and
+`operator_flow.sql`. The upgrade preserves completed slice jobs and converts
+them to part-level ownership.
+
+Provision an operator after applying the schemas:
+
+```bash
+uv run printhive-create-operator artus.m "Artus M."
+```
+
+Operator endpoints use an HTTP-only session cookie, a separate CSRF token,
+origin checks, optimistic task versions, idempotency keys, audit events, and
+durable command/notification outboxes. Set `COOKIE_SECURE=1` behind HTTPS.
+The edge relay authenticates with `Authorization: Bearer $EDGE_RELAY_TOKEN` and
+uses `/api/edge/printers/{printer_id}/telemetry`,
+`/api/edge/printers/{printer_id}/commands`, and
+`/api/edge/commands/{command_id}/ack` for idempotent state updates and command
+delivery.
 
 Set `PRINTHIVE_TEST_DATABASE_URL` to a PostgreSQL test database to include the
 submission integration test in `uv run --locked pytest tests/`.

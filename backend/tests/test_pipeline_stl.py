@@ -126,6 +126,53 @@ def test_repeated_plan_batches_reuses_cache_without_reslicing(tmp_path: Path, st
     assert calls == 1
 
 
+def test_cache_key_prevents_same_name_models_from_sharing_a_slice(
+    tmp_path: Path, stl_file: Path
+) -> None:
+    calls = 0
+
+    def counting_slicer(src: Path, out: Path) -> Path:
+        nonlocal calls
+        calls += 1
+        return fixture_slice_stl(src, out)
+
+    plan_batches(
+        [PrintJob(source=stl_file, name="part", cache_key="content-hash-a")],
+        PLATE,
+        slicer=counting_slicer,
+        workdir=tmp_path,
+    )
+    plan_batches(
+        [PrintJob(source=stl_file, name="part", cache_key="content-hash-b")],
+        PLATE,
+        slicer=counting_slicer,
+        workdir=tmp_path,
+    )
+    plan_batches(
+        [PrintJob(source=stl_file, name="part", cache_key="content-hash-a")],
+        PLATE,
+        slicer=counting_slicer,
+        workdir=tmp_path,
+    )
+    assert calls == 2
+
+
+def test_filament_color_is_part_of_batch_compatibility(
+    tmp_path: Path, stl_file: Path
+) -> None:
+    gcode = fixture_slice_stl(stl_file, tmp_path / "sliced")
+    batches = plan_batches(
+        [
+            PrintJob(source=stl_file, gcode_path=gcode, color="black"),
+            PrintJob(source=stl_file, gcode_path=gcode, color="white"),
+        ],
+        PLATE,
+        workdir=tmp_path,
+    )
+    assert len(batches) == 2
+    assert all(len(batch.items) == 1 for batch in batches)
+
+
 def test_rotated_placements_never_collide_or_overflow(tmp_path: Path) -> None:
     box = Path(__file__).parent / "stl" / "box_40x60x8.stl"
     jobs = [PrintJob(source=box, name=f"box_{i}") for i in range(7)]
