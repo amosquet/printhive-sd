@@ -1,0 +1,23 @@
+---
+import BaseLayout from "./BaseLayout.astro";
+import "../styles/operator.css";
+
+interface Props { title: string; description: string; active?: "inbox" | "printers" | "completed"; }
+const { title, description, active } = Astro.props;
+const showSession = Astro.url.pathname !== "/operators/sign-in";
+---
+<BaseLayout title={title} description={description} portal="operator">
+	<div class="operator-shell">
+		<div class="prototype-banner">SIMULATED PROTOTYPE · No physical printer is controlled</div>
+		{showSession && <div class="operator-session" id="operator-session" hidden>
+			<span id="operator-name"></span>
+			<button class="text-button" id="sign-out" type="button">Sign out</button>
+		</div>}
+		{active && <nav class="operator-tabs" aria-label="Operator workspace">
+			<a class:list={[{ selected: active === "inbox" }]} href="/operators">Action inbox</a>
+			<a class:list={[{ selected: active === "printers" }]} href="/operators/printers">Printers</a>
+			<a class:list={[{ selected: active === "completed" }]} href="/operators/completed">Completed prints</a>
+		</nav>}
+		<slot />
+	</div>
+</BaseLayout>

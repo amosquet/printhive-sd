@@ -1,8 +1,8 @@
 ---
 import "../styles/global.css";
 
-interface Props { title: string; description: string; }
-const { title, description } = Astro.props;
+interface Props { title: string; description: string; portal?: "student" | "operator"; }
+const { title, description, portal = "student" } = Astro.props;
 const currentPath = Astro.url.pathname;
 ---
 
@@ -29,15 +29,15 @@ const currentPath = Astro.url.pathname;
 					<a class:list={[{ active: currentPath === "/submit" }]} href="/submit">Submit a print</a>
 					<a class:list={[{ active: currentPath === "/my-prints" }]} href="/my-prints">My prints</a>
 					<span class="nav-divider" aria-hidden="true"></span>
-					<a href="#" aria-disabled="true">Operators</a>
+					<a class:list={[{ active: currentPath.startsWith("/operators") }]} href="/operators">Operators</a>
 				</nav>
 			</div>
 		</header>
 		<slot />
 		<footer class="site-footer">
 			<div class="footer-inner">
-				<span>PrintHive student portal</span>
-				<span>Prototype · No files are stored</span>
+				<span>PrintHive {portal} portal</span>
+				<span>{portal === "operator" ? "Simulated operator prototype" : "Prototype · No files are stored"}</span>
 			</div>
 		</footer>
 	</body>

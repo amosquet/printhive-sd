@@ -1,0 +1,16 @@
+---
+import OperatorLayout from "../../layouts/OperatorLayout.astro";
+---
+<OperatorLayout title="Operator sign in · PrintHive" description="Sign in to the simulated PrintHive operator prototype.">
+	<main class="signin" data-operator-page="sign-in">
+		<h1>Operator sign in</h1>
+		<form id="sign-in-form">
+			<label class="field">Username <input name="username" autocomplete="username" required /></label>
+			<label class="field">Password <input name="password" type="password" autocomplete="current-password" required /></label>
+			<p class="error-message" id="operator-error" role="alert"></p>
+			<button class="button primary" type="submit">Sign in</button>
+		</form>
+		<p class="operator-muted">Demo: <code>demo.operator</code> / <code>printhive-demo</code></p>
+	</main>
+	<script>import "../../scripts/operator-app";</script>
+</OperatorLayout>

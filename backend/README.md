@@ -44,6 +44,21 @@ Keep the API local until authentication and deployment controls are in place.
 Set `PRINTHIVE_TEST_DATABASE_URL` to a PostgreSQL test database to include the
 submission integration test in `uv run --locked pytest tests/`.
 
+## Simulated operator prototype
+
+Apply `sql/operator_prototype.sql` after the submission schema to enable the
+Figma operator demo. It stores the entire simulated workflow in one JSONB row;
+no endpoint controls a physical printer.
+
+```bash
+psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f sql/operator_prototype.sql
+```
+
+The default local credentials are `demo.operator` / `printhive-demo`. Override
+them with `OPERATOR_PROTOTYPE_USERNAME`, `OPERATOR_PROTOTYPE_PASSWORD`, and
+`OPERATOR_PROTOTYPE_SECRET`. The prototype exposes login, session, state, and
+action endpoints under `/api/operator-prototype/`.
+
 ## Batching (design D-02: Slice-Once G-code Merging)
 
 `src/backend/batching/` implements the Dynamic 2D Nesting & Batching

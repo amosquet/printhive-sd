@@ -24,6 +24,8 @@ from pydantic import (
 )
 from starlette.datastructures import UploadFile
 
+from backend.operator_prototype import router as operator_prototype_router
+
 MAX_FILES = 10
 MAX_FILE_BYTES = 50 * 1024 * 1024
 MAX_METADATA_BYTES = 32 * 1024
@@ -141,13 +143,18 @@ def create_app() -> FastAPI:
     origins = os.environ.get(
         "FRONTEND_ORIGINS", "http://localhost:4321,http://127.0.0.1:4321"
     )
+    frontend_origins = [
+        origin.strip() for origin in origins.split(",") if origin.strip()
+    ]
+    app.state.database_url = database_url
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=[
-            origin.strip() for origin in origins.split(",") if origin.strip()
-        ],
-        allow_methods=["POST"],
+        allow_origins=frontend_origins,
+        allow_credentials=True,
+        allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+        allow_headers=["Content-Type"],
     )
+    app.include_router(operator_prototype_router)
 
     @app.post("/api/prints", response_model=Receipt, status_code=201)
     async def submit_print(request: Request) -> Receipt:

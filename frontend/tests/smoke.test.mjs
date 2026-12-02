@@ -9,6 +9,25 @@ import { parseEstMinutes } from "../src/scripts/queue-page.ts";
 const queuePage = await readFile(new URL("../dist/index.html", import.meta.url), "utf8");
 const myPrintsPage = await readFile(new URL("../dist/my-prints/index.html", import.meta.url), "utf8");
 const submitPage = await readFile(new URL("../dist/submit/index.html", import.meta.url), "utf8");
+const operatorSignIn = await readFile(new URL("../dist/operators/sign-in/index.html", import.meta.url), "utf8");
+const operatorInbox = await readFile(new URL("../dist/operators/index.html", import.meta.url), "utf8");
+const operatorPrinters = await readFile(new URL("../dist/operators/printers/index.html", import.meta.url), "utf8");
+const operatorCompleted = await readFile(new URL("../dist/operators/completed/index.html", import.meta.url), "utf8");
+const operatorClearance = await readFile(new URL("../dist/operators/clearance/index.html", import.meta.url), "utf8");
+const operatorFailure = await readFile(new URL("../dist/operators/failure/index.html", import.meta.url), "utf8");
+
+test("the simulated operator prototype exposes every Figma screen", () => {
+	assert.match(operatorSignIn, /Operator sign in/);
+	assert.match(operatorInbox, /data-operator-page="inbox"/);
+	assert.match(operatorPrinters, /data-operator-page="printers"/);
+	assert.match(operatorCompleted, /data-operator-page="completed"/);
+	assert.match(operatorClearance, /data-operator-page="clearance"/);
+	assert.match(operatorFailure, /data-operator-page="failure"/);
+	for (const page of [operatorSignIn, operatorInbox, operatorPrinters, operatorCompleted, operatorClearance, operatorFailure]) {
+		assert.match(page, /SIMULATED PROTOTYPE/);
+		assert.match(page, /href="\/operators"/);
+	}
+});
 
 test("the queue home matches the final design S0 (hero, live queue, printers)", () => {
 	assert.match(queuePage, /HIVE/);
