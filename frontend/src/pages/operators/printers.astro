@@ -33,6 +33,7 @@ import OperatorLayout from "../../layouts/OperatorLayout.astro";
 				<label class="field" data-provider-field="bambu" hidden>Printer IP / host<input name="host" placeholder="192.168.1.50" /></label>
 				<label class="field" data-provider-field="bambu" hidden>Serial number<input name="serial" placeholder="01P00A000000000" /></label>
 				<label class="field" data-provider-field="bambu" hidden>LAN access code<input name="access_code" type="password" placeholder="8-digit access code" /></label>
+				<label class="field full-span">Camera stream / snapshot URL (optional)<input name="camera_stream_url" placeholder="http://.../snap.jpg, /stream.mjpg, or rtsp://..." /></label>
 				<p class="error-message full-span" id="add-printer-error"></p>
 				<div class="inline-actions full-span"><button class="button primary" type="submit" id="add-printer-submit">Add &amp; connect printer</button></div>
 			</form>
@@ -41,7 +42,7 @@ import OperatorLayout from "../../layouts/OperatorLayout.astro";
 		<section class="operator-panel" id="state-legend"><h2>Printer states</h2><p class="operator-muted">Available · Printing · Finished — needs clearing · Error · Offline / maintenance</p></section>
 	</main>
 	<script>
-		import { api, formatTime, idempotencyKey } from "../../scripts/operator-api";
+		import { api, apiBlob, formatTime, idempotencyKey } from "../../scripts/operator-api";
 		import { escapeHtml as escape, printerProgressPercent, printerStateLabel } from "../../scripts/operator-ui";
 		import { estReadyLabel, secondsAgo } from "../../scripts/operator-format";
 
@@ -95,6 +96,7 @@ import OperatorLayout from "../../layouts/OperatorLayout.astro";
 				if (accessCode) credentials.access_code = accessCode;
 			}
 			const rawId = String(fd.get("id") ?? "").trim();
+			const cameraUrl = String(fd.get("camera_stream_url") ?? "").trim();
 			const submitBtn = document.querySelector<HTMLButtonElement>("#add-printer-submit");
 			if (submitBtn) submitBtn.disabled = true;
 			try {
@@ -105,6 +107,7 @@ import OperatorLayout from "../../layouts/OperatorLayout.astro";
 						display_name: String(fd.get("display_name") ?? "").trim(),
 						manufacturer: String(fd.get("manufacturer") ?? "").trim(),
 						model_key: String(fd.get("model_key") ?? "custom").trim() || "custom",
+						camera_stream_url: cameraUrl || null,
 						connection: { provider, transport, config, credentials, enabled: true },
 					}),
 				});
@@ -113,6 +116,58 @@ import OperatorLayout from "../../layouts/OperatorLayout.astro";
 				if (addError) addError.textContent = error instanceof Error ? error.message : "Could not add printer.";
 				if (submitBtn) submitBtn.disabled = false;
 			}
+		});
+
+		const cameraObjectUrls = new Map<HTMLElement, string>();
+		const cameraTimers: number[] = [];
+
+		async function refreshCamera(box: HTMLElement) {
+			const printerId = box.dataset.cameraId;
+			if (!printerId) return;
+			const img = box.querySelector<HTMLImageElement>(".camera-feed");
+			const badge = box.querySelector<HTMLElement>("[data-camera-badge]");
+			const empty = box.querySelector<HTMLElement>("[data-camera-empty]");
+			if (!img || !badge || !empty) return;
+			try {
+				const { status, blob } = await apiBlob(`/api/operator/printers/${encodeURIComponent(printerId)}/camera/snapshot?t=${Date.now()}`);
+				if (status === 200 && blob && blob.size > 0) {
+					const prev = cameraObjectUrls.get(box);
+					const nextUrl = URL.createObjectURL(blob);
+					cameraObjectUrls.set(box, nextUrl);
+					img.src = nextUrl;
+					img.hidden = false;
+					empty.hidden = true;
+					badge.textContent = "● LIVE";
+					badge.classList.remove("offline");
+					if (prev) URL.revokeObjectURL(prev);
+				} else if (status === 204) {
+					img.hidden = true;
+					empty.hidden = false;
+					empty.textContent = "No camera feed configured";
+					badge.textContent = "NO FEED";
+					badge.classList.add("offline");
+				} else {
+					badge.textContent = "OFFLINE";
+					badge.classList.add("offline");
+					if (img.hidden) {
+						empty.hidden = false;
+						empty.textContent = "Camera unreachable";
+					}
+				}
+			} catch {
+				badge.textContent = "OFFLINE";
+				badge.classList.add("offline");
+				if (img.hidden) {
+					empty.hidden = false;
+					empty.textContent = "Camera unreachable";
+				}
+			}
+		}
+
+		window.addEventListener("pagehide", () => {
+			for (const timer of cameraTimers) window.clearInterval(timer);
+			for (const url of cameraObjectUrls.values()) URL.revokeObjectURL(url);
+			cameraObjectUrls.clear();
 		});
 
 		const root = document.querySelector<HTMLElement>("#printer-list")!;
@@ -132,8 +187,17 @@ import OperatorLayout from "../../layouts/OperatorLayout.astro";
 				const connLabel = p.connection
 					? ` · ${PROVIDER_LABELS[p.connection.provider] ?? p.connection.provider} (${p.connection.transport === "edge_tunnel" ? "edge tunnel" : "direct"})`
 					: "";
-				return `<article class="operator-panel printer-operator-card"><div class="printer-header"><div><p class="printer-lab">${escape(p.manufacturer)}${escape(connLabel)}</p><h2>${escape(p.display_name)}</h2></div><span class="status-pill ${p.state.includes("finished") ? "amber" : ""}">${escape(printerStateLabel(p))}</span></div><div class="camera"><span class="camera-label">Camera · ${escape(p.display_name)}</span><span class="camera-live">● LIVE</span><span class="camera-rect-a"></span></div>${progress !== null ? `<div class="printer-progress-row"><div class="printer-progress-meta"><span>Print progress</span><strong>${progress}%</strong></div><progress class="printer-progress" max="100" value="${progress}" aria-label="${escape(p.display_name)} print progress"></progress></div>` : ""}<div class="telemetry"><div class="tele-card"><span>Nozzle</span><strong>${escape(t.nozzle_c ?? "—")}°C</strong></div><div class="tele-card"><span>Bed</span><strong>${escape(t.bed_c ?? "—")}°C</strong></div><div class="tele-card"><span>Build volume</span><strong>${p.build_width_mm} × ${p.build_depth_mm} × ${p.build_height_mm}</strong></div></div>${p.current_job_title ? `<p>Now: ${escape(p.current_job_title)} · ${escape(p.current_job_material)} ${escape(p.current_job_color)}${ready ? ` · est. done ${escape(ready)}` : ""}</p>` : ""}${p.last_job_title ? `<p class="operator-muted">Last job: ${escape(p.last_job_title)}${p.last_job_finished_at ? ` · finished ${formatTime(p.last_job_finished_at)}` : ""}</p>` : ""}${p.held ? `<p class="operator-muted">Locked — the next job is held until the bed is cleared (FR-14).</p>` : ""}<div class="inline-actions">${p.connection ? `<button class="button secondary refresh-printer" data-id="${escape(p.id)}">Refresh</button>` : ""}${p.state === "finished_needs_clearing" && p.current_plate_id ? `<a class="button primary" href="/operators/clearance?id=${encodeURIComponent(p.current_plate_id)}">Clear plate →</a>` : ""}${p.state === "printing" ? `<button class="button secondary report" data-id="${escape(p.id)}" data-name="${escape(p.display_name)}">Report a problem</button>` : ""}<button class="button danger maintenance" data-id="${escape(p.id)}">Take offline for maintenance</button></div></article>`;
+				return `<article class="operator-panel printer-operator-card"><div class="printer-header"><div><p class="printer-lab">${escape(p.manufacturer)}${escape(connLabel)}</p><h2>${escape(p.display_name)}</h2></div><span class="status-pill ${p.state.includes("finished") ? "amber" : ""}">${escape(printerStateLabel(p))}</span></div><div class="camera" data-camera-id="${escape(p.id)}"><img class="camera-feed" hidden alt="Live camera · ${escape(p.display_name)}" /><span class="camera-label">Camera · ${escape(p.display_name)}</span><span class="camera-live offline" data-camera-badge>CHECKING</span><span class="camera-empty" data-camera-empty>Checking camera…</span></div>${progress !== null ? `<div class="printer-progress-row"><div class="printer-progress-meta"><span>Print progress</span><strong>${progress}%</strong></div><progress class="printer-progress" max="100" value="${progress}" aria-label="${escape(p.display_name)} print progress"></progress></div>` : ""}<div class="telemetry"><div class="tele-card"><span>Nozzle</span><strong>${escape(t.nozzle_c ?? "—")}°C</strong></div><div class="tele-card"><span>Bed</span><strong>${escape(t.bed_c ?? "—")}°C</strong></div><div class="tele-card"><span>Build volume</span><strong>${p.build_width_mm} × ${p.build_depth_mm} × ${p.build_height_mm}</strong></div></div>${p.current_job_title ? `<p>Now: ${escape(p.current_job_title)} · ${escape(p.current_job_material)} ${escape(p.current_job_color)}${ready ? ` · est. done ${escape(ready)}` : ""}</p>` : ""}${p.last_job_title ? `<p class="operator-muted">Last job: ${escape(p.last_job_title)}${p.last_job_finished_at ? ` · finished ${formatTime(p.last_job_finished_at)}` : ""}</p>` : ""}${p.held ? `<p class="operator-muted">Locked — the next job is held until the bed is cleared (FR-14).</p>` : ""}<div class="inline-actions">${p.connection ? `<button class="button secondary refresh-printer" data-id="${escape(p.id)}">Refresh</button>` : ""}<button class="button secondary set-camera" data-id="${escape(p.id)}" data-url="${escape(p.camera_stream_url ?? "")}">Set camera URL</button>${p.state === "finished_needs_clearing" && p.current_plate_id ? `<a class="button primary" href="/operators/clearance?id=${encodeURIComponent(p.current_plate_id)}">Clear plate →</a>` : ""}${p.state === "printing" ? `<button class="button secondary report" data-id="${escape(p.id)}" data-name="${escape(p.display_name)}">Report a problem</button>` : ""}<button class="button danger maintenance" data-id="${escape(p.id)}">Take offline for maintenance</button></div></article>`;
 			}).join("");
+
+			root.querySelectorAll<HTMLElement>("[data-camera-id]").forEach((box) => {
+				void refreshCamera(box);
+				const timer = window.setInterval(() => {
+					if (!document.hidden) void refreshCamera(box);
+				}, 3000);
+				cameraTimers.push(timer);
+			});
+
 			const report = async (button: HTMLButtonElement) => {
 				const detail = prompt(`What's wrong with ${button.dataset.name}?`);
 				if (!detail) return;
@@ -145,6 +209,25 @@ import OperatorLayout from "../../layouts/OperatorLayout.astro";
 				button.disabled = true;
 				try { await api(`/api/operator/printers/${encodeURIComponent(button.dataset.id!)}/refresh`, { method: "POST" }); location.reload(); }
 				catch (error) { alert(error instanceof Error ? error.message : "Could not refresh printer."); button.disabled = false; }
+			}));
+			root.querySelectorAll<HTMLButtonElement>(".set-camera").forEach((button) => button.addEventListener("click", async () => {
+				const current = button.dataset.url ?? "";
+				const nextUrl = prompt("Enter camera snapshot, MJPEG, or RTSP(S) URL (leave blank to clear):", current);
+				if (nextUrl === null) return;
+				button.disabled = true;
+				try {
+					const updated = await api(`/api/operator/printers/${encodeURIComponent(button.dataset.id!)}/camera`, {
+						method: "PATCH",
+						body: JSON.stringify({ camera_stream_url: nextUrl.trim() || null }),
+					});
+					button.dataset.url = updated.camera_stream_url ?? "";
+					const box = button.closest("article")?.querySelector<HTMLElement>("[data-camera-id]");
+					if (box) await refreshCamera(box);
+				} catch (error) {
+					alert(error instanceof Error ? error.message : "Could not update camera URL.");
+				} finally {
+					button.disabled = false;
+				}
 			}));
 			root.querySelectorAll<HTMLButtonElement>(".maintenance").forEach((button) => button.addEventListener("click", async () => {
 				const reason = prompt("Why is this printer being taken offline?"); if (!reason) return;

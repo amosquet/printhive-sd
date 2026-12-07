@@ -211,7 +211,13 @@ class CreatePrinterRequest(BaseModel):
     build_width_mm: float = Field(default=250.0, gt=0, le=2000)
     build_depth_mm: float = Field(default=220.0, gt=0, le=2000)
     build_height_mm: float = Field(default=270.0, gt=0, le=2000)
+    camera_stream_url: str | None = Field(default=None, max_length=500)
     connection: PrinterConnectionRequest | None = None
+
+
+class PrinterCameraRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    camera_stream_url: str | None = Field(default=None, max_length=500)
 
 
 _PRINTER_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._+-]{0,63}$")
@@ -446,6 +452,7 @@ def _printer_rows(db) -> list[dict[str, Any]]:
                       printers.progress_pct,
                       printers.telemetry,
                       printers.last_telemetry_at,
+                      printers.camera_stream_url,
                       printers.version,
                       pc.provider AS connection_provider,
                       pc.transport AS connection_transport,
@@ -471,11 +478,15 @@ def _printer_rows(db) -> list[dict[str, Any]]:
                ORDER BY printers.name"""
         )
     )
+    from .printers import redact_url_credentials
+
     for row in rows:
         row["held"] = bool(row["held"])
         row["bed_cleared"] = bool(row["bed_cleared"])
         row["relay_connected"] = bool(row["relay_connected"])
         row["telemetry"] = _json_load(row["telemetry"], {})
+        row["camera_stream_url"] = redact_url_credentials(row.get("camera_stream_url"))
+        row["camera_snapshot_url"] = f"/api/operator/printers/{row['id']}/camera/snapshot"
         provider = row.pop("connection_provider")
         transport = row.pop("connection_transport")
         enabled = row.pop("connection_enabled")
@@ -602,10 +613,17 @@ def create_printer(
     from .printers import (
         PrinterConfigError,
         PrinterConnectionSpec,
+        validate_camera_url,
         validate_connection_spec,
     )
 
     printer_id = _resolve_printer_id(payload.id, payload.display_name)
+    camera_url: str | None = None
+    if isinstance(payload.camera_stream_url, str) and payload.camera_stream_url.strip():
+        try:
+            camera_url = validate_camera_url(payload.camera_stream_url)
+        except PrinterConfigError as error:
+            raise HTTPException(422, str(error)) from error
     spec: PrinterConnectionSpec | None = None
     if payload.connection is not None:
         spec = PrinterConnectionSpec(
@@ -631,8 +649,9 @@ def create_printer(
             raise HTTPException(409, "A printer with this ID already exists.")
         db.execute(
             """INSERT INTO printers
-                   (id, name, model_key, manufacturer, bed_x_mm, bed_y_mm, bed_z_mm, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                   (id, name, model_key, manufacturer, bed_x_mm, bed_y_mm, bed_z_mm,
+                    camera_stream_url, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 printer_id,
                 payload.display_name,
@@ -641,6 +660,7 @@ def create_printer(
                 payload.build_width_mm,
                 payload.build_depth_mm,
                 payload.build_height_mm,
+                camera_url,
                 now_iso,
             ),
         )
@@ -1445,6 +1465,78 @@ def dispatch_pending_endpoint(
         _require_printer(db, printer_id)
     results = dispatch_pending_commands(printer_id, db_url, auth_token=auth_token)
     return {"printer_id": printer_id, "results": results}
+
+
+@router.patch("/operator/printers/{printer_id}/camera")
+def update_printer_camera(
+    printer_id: str,
+    payload: PrinterCameraRequest,
+    request: Request,
+    operator: Annotated[dict[str, Any], Depends(mutation_operator)],
+) -> dict[str, Any]:
+    from .printers import (
+        PrinterConfigError,
+        redact_url_credentials,
+        validate_camera_url,
+    )
+
+    camera_url: str | None = None
+    if isinstance(payload.camera_stream_url, str) and payload.camera_stream_url.strip():
+        try:
+            camera_url = validate_camera_url(payload.camera_stream_url)
+        except PrinterConfigError as error:
+            raise HTTPException(422, str(error)) from error
+
+    db_url, auth_token = _database_config(request)
+    now_iso = _utc_iso()
+    redacted = redact_url_credentials(camera_url)
+    with open_db(db_url, auth_token=auth_token) as db:
+        _require_printer(db, printer_id)
+        db.execute(
+            """UPDATE printers
+               SET camera_stream_url = ?, version = version + 1, updated_at = ?
+               WHERE id = ?""",
+            (camera_url, now_iso, printer_id),
+        )
+        db.execute(
+            """INSERT INTO audit_events
+                   (member_id, event_type, entity_type, entity_id, details, created_at)
+               VALUES (?, 'printer_camera_updated', 'printer', ?, ?, ?)""",
+            (
+                operator["id"],
+                printer_id,
+                json.dumps({"camera_stream_url": redacted}),
+                now_iso,
+            ),
+        )
+    return {"printer_id": printer_id, "camera_stream_url": redacted}
+
+
+@router.get("/operator/printers/{printer_id}/camera/snapshot")
+def printer_camera_snapshot(
+    printer_id: str,
+    request: Request,
+    _: Annotated[dict[str, Any], Depends(current_operator)],
+) -> Response:
+    from .printer_gateway import fetch_printer_camera_snapshot
+    from .printers import PrinterAuthError, PrinterConfigError, PrinterUnavailableError
+
+    db_url, auth_token = _database_config(request)
+    with open_db(db_url, auth_token=auth_token) as db:
+        _require_printer(db, printer_id)
+    try:
+        frame = fetch_printer_camera_snapshot(printer_id, db_url, auth_token=auth_token)
+    except PrinterConfigError as error:
+        raise HTTPException(422, str(error)) from error
+    except (PrinterAuthError, PrinterUnavailableError) as error:
+        raise HTTPException(502, str(error)) from error
+    if frame is None:
+        return Response(status_code=204)
+    return Response(
+        content=frame.content,
+        media_type=frame.content_type,
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 @router.post("/edge/printers/{printer_id}/telemetry")

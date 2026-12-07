@@ -10,6 +10,7 @@ import httpx
 
 from backend.printers.base import (
     BasePrinterAdapter,
+    CameraFrame,
     PrinterAuthError,
     PrinterCommandError,
     PrinterConfigError,
@@ -22,9 +23,11 @@ from backend.printers.base import (
     as_float,
     clamp_progress,
     dig,
+    fetch_camera_url,
     normalize_command,
     require_str,
     sanitize_filename,
+    validate_camera_url,
 )
 
 _STATE_MAP: dict[str, PrinterState] = {
@@ -96,9 +99,15 @@ class PrusaLinkAdapter(BasePrinterAdapter):
         *,
         client: httpx.Client,
         storage: str = "usb",
+        camera_url: str | None = None,
+        timeout_s: float = 10.0,
+        transport: httpx.BaseTransport | None = None,
     ) -> None:
         self._client = client
         self._storage = storage
+        self._camera_url = camera_url
+        self._timeout_s = timeout_s
+        self._transport = transport
 
     @classmethod
     def from_spec(
@@ -147,6 +156,13 @@ class PrusaLinkAdapter(BasePrinterAdapter):
         else:
             raise PrinterConfigError(f"Unsupported PrusaLink auth_type: {auth_type!r}")
 
+        raw_camera_url = spec.config.get("camera_url")
+        camera_url: str | None = None
+        if isinstance(raw_camera_url, str) and raw_camera_url.strip():
+            camera_url = validate_camera_url(raw_camera_url)
+        elif raw_camera_url is not None and not isinstance(raw_camera_url, str):
+            raise PrinterConfigError("PrusaLink camera_url must be a string.")
+
         client = httpx.Client(
             base_url=base_url,
             headers=headers,
@@ -154,7 +170,13 @@ class PrusaLinkAdapter(BasePrinterAdapter):
             timeout=timeout_s,
             transport=transport,
         )
-        return cls(client=client, storage=storage)
+        return cls(
+            client=client,
+            storage=storage,
+            camera_url=camera_url,
+            timeout_s=timeout_s,
+            transport=transport,
+        )
 
     def _normalize_path(self, path: str) -> str:
         """Prefix ``/api/v1`` unless already present."""
@@ -284,6 +306,25 @@ class PrusaLinkAdapter(BasePrinterAdapter):
             time_elapsed_s=time_elapsed_s,
             current_file=current_file,
             raw=raw_payload,
+        )
+
+    def fetch_camera_snapshot(self) -> CameraFrame | None:
+        """Fetch a camera snapshot from explicit ``camera_url`` or ``/api/v1/cameras/snap``."""
+        if self._camera_url:
+            return fetch_camera_url(
+                self._camera_url,
+                timeout_s=self._timeout_s,
+                transport=self._transport,
+            )
+        response = self._request("GET", "/api/v1/cameras/snap", allow_statuses=(204, 404))
+        if response.status_code in (204, 404) or not response.content:
+            return None
+        content_type = (
+            response.headers.get("content-type") or "image/jpeg"
+        ).split(";", 1)[0].strip().lower()
+        return CameraFrame(
+            content=response.content,
+            content_type=content_type if content_type.startswith("image/") else "image/jpeg",
         )
 
     def upload_gcode(

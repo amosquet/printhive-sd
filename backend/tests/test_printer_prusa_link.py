@@ -457,3 +457,51 @@ def test_filename_traversal_rejection(bad_filename: str) -> None:
         pytest.raises(PrinterCommandError),
     ):
         adapter.upload_gcode(bad_filename, b"G28\n")
+
+
+def test_prusa_link_camera_snapshot_and_override() -> None:
+    def snap_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/v1/cameras/snap":
+            return httpx.Response(200, content=b"\xff\xd8\xff\xe0JPEG", headers={"content-type": "image/jpeg"})
+        return httpx.Response(404)
+
+    with PrusaLinkAdapter.from_spec(_make_spec(), transport=httpx.MockTransport(snap_handler)) as a:
+        frame = a.fetch_camera_snapshot()
+        assert frame is not None
+        assert frame.content.startswith(b"\xff\xd8")
+        assert frame.content_type == "image/jpeg"
+
+    def missing_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(404)
+
+    with PrusaLinkAdapter.from_spec(_make_spec(), transport=httpx.MockTransport(missing_handler)) as a:
+        assert a.fetch_camera_snapshot() is None
+
+    def mjpeg_handler(request: httpx.Request) -> httpx.Response:
+        body = b"--frame\r\nContent-Type: image/jpeg\r\n\r\n\xff\xd8\xff\xe0CAM\xff\xd9\r\n--frame--\r\n"
+        return httpx.Response(
+            200,
+            content=body,
+            headers={"content-type": "multipart/x-mixed-replace; boundary=frame"},
+        )
+
+    spec_with_url = PrinterConnectionSpec(
+        printer_id="prusa-1",
+        provider="prusa_link",
+        config={"base_url": "http://prusa.local", "camera_url": "http://esp32.local/stream.mjpg"},
+        credentials={"api_key": "secret-key"},
+    )
+    with PrusaLinkAdapter.from_spec(spec_with_url, transport=httpx.MockTransport(mjpeg_handler)) as a:
+        frame = a.fetch_camera_snapshot()
+        assert frame is not None
+        assert frame.content == b"\xff\xd8\xff\xe0CAM\xff\xd9"
+
+    with pytest.raises(PrinterConfigError):
+        PrusaLinkAdapter.from_spec(
+            PrinterConnectionSpec(
+                printer_id="prusa-1",
+                provider="prusa_link",
+                config={"base_url": "http://prusa.local", "camera_url": "file:///etc/passwd"},
+                credentials={"api_key": "secret-key"},
+            )
+        )

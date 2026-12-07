@@ -12,7 +12,7 @@ from typing import Any
 
 import uvicorn
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field
 
 from .printer_gateway import load_connection_spec
@@ -198,6 +198,27 @@ def relay_upload(printer_id: str, body: RelayUploadRequest) -> dict[str, Any]:
     finally:
         adapter.close()
     return result.to_wire_dict()
+
+
+@app.get(
+    "/relay/printers/{printer_id}/camera/snapshot",
+    dependencies=[Depends(_require_bearer_auth)],
+)
+def relay_camera_snapshot(printer_id: str) -> Response:
+    """Fetch a single camera frame from a printer via its direct adapter."""
+    spec = _load_enabled_spec(printer_id)
+    adapter = build_adapter(spec)
+    try:
+        frame = adapter.fetch_camera_snapshot()
+    finally:
+        adapter.close()
+    if frame is None:
+        return Response(status_code=204)
+    return Response(
+        content=frame.content,
+        media_type=frame.content_type,
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 def main(argv: Sequence[str] | None = None) -> None:

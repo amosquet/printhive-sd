@@ -5,11 +5,13 @@ from __future__ import annotations
 import base64
 import binascii
 from typing import Any
+from urllib.parse import urljoin, urlparse
 
 import httpx
 
 from backend.printers.base import (
     BasePrinterAdapter,
+    CameraFrame,
     PrinterAuthError,
     PrinterCommandError,
     PrinterConfigError,
@@ -22,9 +24,12 @@ from backend.printers.base import (
     as_float,
     clamp_progress,
     dig,
+    fetch_camera_url,
+    fetch_http_snapshot,
     normalize_command,
     require_str,
     sanitize_filename,
+    validate_camera_url,
 )
 
 _PRINT_STATS_STATE_MAP: dict[str, PrinterState] = {
@@ -54,6 +59,7 @@ class KlipperAdapter(BasePrinterAdapter):
         auth_type: str = "none",
         root: str = "gcodes",
         upload_path: str | None = None,
+        camera_url: str | None = None,
         timeout_s: float = 10.0,
         headers: dict[str, str] | None = None,
         transport: httpx.BaseTransport | None = None,
@@ -62,10 +68,13 @@ class KlipperAdapter(BasePrinterAdapter):
         self.auth_type = auth_type
         self.root = root
         self.upload_path = upload_path
+        self.camera_url = camera_url
         self.timeout_s = timeout_s
+        self._headers = dict(headers or {})
+        self._transport = transport
         self._client = httpx.Client(
             base_url=self.base_url,
-            headers=headers or {},
+            headers=self._headers,
             timeout=self.timeout_s,
             transport=transport,
         )
@@ -113,11 +122,19 @@ class KlipperAdapter(BasePrinterAdapter):
         else:
             raise PrinterConfigError(f"Unsupported Klipper auth_type: {auth_type!r}")
 
+        raw_camera_url = config.get("camera_url")
+        camera_url: str | None = None
+        if isinstance(raw_camera_url, str) and raw_camera_url.strip():
+            camera_url = validate_camera_url(raw_camera_url)
+        elif raw_camera_url is not None and not isinstance(raw_camera_url, str):
+            raise PrinterConfigError("Klipper camera_url must be a string.")
+
         return cls(
             base_url=base_url,
             auth_type=auth_type,
             root=root,
             upload_path=upload_path,
+            camera_url=camera_url,
             timeout_s=timeout_s,
             headers=headers,
             transport=transport,
@@ -225,6 +242,41 @@ class KlipperAdapter(BasePrinterAdapter):
             current_file=current_file,
             raw=data,
         )
+
+    def fetch_camera_snapshot(self) -> CameraFrame | None:
+        """Fetch a camera frame from explicit ``camera_url`` or Moonraker ``/server/webcams/list``."""
+        if self.camera_url:
+            return fetch_camera_url(
+                self.camera_url,
+                timeout_s=self.timeout_s,
+                transport=self._transport,
+            )
+        try:
+            response = self._request("GET", "/server/webcams/list")
+        except PrinterCommandError:
+            return None
+        payload = self._parse_json_dict(response)
+        webcams = dig(payload, "result", "webcams")
+        if not isinstance(webcams, list):
+            webcams = dig(payload, "result", "webcam")
+        if not isinstance(webcams, list):
+            return None
+        base_netloc = urlparse(self.base_url).netloc
+        for cam in webcams:
+            if not isinstance(cam, dict) or cam.get("enabled") is False:
+                continue
+            raw_url = cam.get("snapshot_url") or cam.get("stream_url")
+            if not isinstance(raw_url, str) or not raw_url.strip():
+                continue
+            resolved = urljoin(f"{self.base_url}/", raw_url.strip())
+            same_origin = urlparse(resolved).netloc == base_netloc
+            return fetch_http_snapshot(
+                resolved,
+                headers=self._headers if same_origin else None,
+                timeout_s=self.timeout_s,
+                transport=self._transport,
+            )
+        return None
 
     def upload_gcode(
         self, filename: str, gcode: bytes, *, start_print: bool = False

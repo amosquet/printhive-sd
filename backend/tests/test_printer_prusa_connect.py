@@ -490,3 +490,39 @@ def test_config_validation_errors() -> None:
     # Invalid timeout_s
     with pytest.raises(PrinterConfigError):
         PrusaConnectAdapter.from_spec(_bearer_spec(timeout_s=-1))
+
+
+def test_prusa_connect_camera_snapshot_and_json_redirect() -> None:
+    def direct_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/v2/printers/prusa-mk4-01/camera/snap":
+            return httpx.Response(200, content=b"\xff\xd8\xff\xe0PNG", headers={"content-type": "image/png"})
+        return httpx.Response(404)
+
+    with PrusaConnectAdapter.from_spec(
+        _bearer_spec(), transport=httpx.MockTransport(direct_handler)
+    ) as a:
+        frame = a.fetch_camera_snapshot()
+        assert frame is not None
+        assert frame.content_type == "image/png"
+
+    def json_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/v2/printers/prusa-mk4-01/camera/snap":
+            return httpx.Response(200, json={"snapshot_url": "https://cdn.example/snap.jpg"})
+        if str(request.url) == "https://cdn.example/snap.jpg":
+            return httpx.Response(200, content=b"\xff\xd8\xff\xe0CDN", headers={"content-type": "image/jpeg"})
+        return httpx.Response(404)
+
+    with PrusaConnectAdapter.from_spec(
+        _bearer_spec(), transport=httpx.MockTransport(json_handler)
+    ) as a:
+        frame = a.fetch_camera_snapshot()
+        assert frame is not None
+        assert frame.content == b"\xff\xd8\xff\xe0CDN"
+
+    def none_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(204)
+
+    with PrusaConnectAdapter.from_spec(
+        _bearer_spec(), transport=httpx.MockTransport(none_handler)
+    ) as a:
+        assert a.fetch_camera_snapshot() is None

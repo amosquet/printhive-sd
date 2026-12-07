@@ -14,9 +14,11 @@ import httpx
 
 from .db import open_db
 from .printers import (
+    BambuCameraTransport,
     BambuFtpsTransport,
     BambuMqttTransport,
     BasePrinterAdapter,
+    CameraFrame,
     PrinterAdapter,
     PrinterAuthError,
     PrinterCommandError,
@@ -29,6 +31,7 @@ from .printers import (
     Telemetry,
     UploadResult,
     build_adapter,
+    fetch_camera_url,
     validate_connection_spec,
 )
 
@@ -162,6 +165,20 @@ class EdgeTunnelAdapter(BasePrinterAdapter):
     def fetch_telemetry(self) -> Telemetry:
         resp = self._request("GET", f"/relay/printers/{self.printer_id}/telemetry")
         return Telemetry.from_wire_dict(self._extract_json_dict(resp))
+
+    def fetch_camera_snapshot(self) -> CameraFrame | None:
+        resp = self._request(
+            "GET", f"/relay/printers/{self.printer_id}/camera/snapshot"
+        )
+        if resp.status_code == 204 or not resp.content:
+            return None
+        content_type = (
+            resp.headers.get("content-type") or "image/jpeg"
+        ).split(";", 1)[0].strip().lower()
+        return CameraFrame(
+            content=resp.content,
+            content_type=content_type if content_type.startswith("image/") else "image/jpeg",
+        )
 
     def send_command(
         self, command_type: str, payload: dict[str, Any] | None = None
@@ -309,6 +326,7 @@ def _adapter_from_spec(
     http_transport: httpx.BaseTransport | None = None,
     mqtt_transport: BambuMqttTransport | None = None,
     ftps_transport: BambuFtpsTransport | None = None,
+    camera_transport: BambuCameraTransport | None = None,
 ) -> PrinterAdapter:
     if spec.transport == "edge_tunnel":
         return EdgeTunnelAdapter(
@@ -321,6 +339,7 @@ def _adapter_from_spec(
         http_transport=http_transport,
         mqtt_transport=mqtt_transport,
         ftps_transport=ftps_transport,
+        camera_transport=camera_transport,
     )
 
 
@@ -332,6 +351,7 @@ def get_adapter_for_printer(
     http_transport: httpx.BaseTransport | None = None,
     mqtt_transport: BambuMqttTransport | None = None,
     ftps_transport: BambuFtpsTransport | None = None,
+    camera_transport: BambuCameraTransport | None = None,
 ) -> PrinterAdapter:
     """Resolve and instantiate the adapter for an enabled printer connection."""
     spec = load_connection_spec(printer_id, db_url, auth_token=auth_token)
@@ -344,7 +364,44 @@ def get_adapter_for_printer(
         http_transport=http_transport,
         mqtt_transport=mqtt_transport,
         ftps_transport=ftps_transport,
+        camera_transport=camera_transport,
     )
+
+
+def fetch_printer_camera_snapshot(
+    printer_id: str,
+    db_url: str,
+    auth_token: str | None = None,
+    *,
+    http_transport: httpx.BaseTransport | None = None,
+    mqtt_transport: BambuMqttTransport | None = None,
+    ftps_transport: BambuFtpsTransport | None = None,
+    camera_transport: BambuCameraTransport | None = None,
+) -> CameraFrame | None:
+    """Fetch a single camera frame from ``printers.camera_stream_url`` or the printer adapter."""
+    with open_db(db_url, auth_token=auth_token) as db:
+        row = db.execute(
+            "SELECT camera_stream_url FROM printers WHERE id = ?",
+            (printer_id,),
+        ).fetchone()
+    camera_url = (row[0] or "").strip() if row and isinstance(row[0], str) else ""
+    if camera_url:
+        return fetch_camera_url(camera_url, transport=http_transport)
+
+    spec = load_connection_spec(printer_id, db_url, auth_token=auth_token)
+    if spec is None:
+        return None
+    adapter = _adapter_from_spec(
+        spec,
+        http_transport=http_transport,
+        mqtt_transport=mqtt_transport,
+        ftps_transport=ftps_transport,
+        camera_transport=camera_transport,
+    )
+    try:
+        return adapter.fetch_camera_snapshot()
+    finally:
+        adapter.close()
 
 
 def refresh_printer(

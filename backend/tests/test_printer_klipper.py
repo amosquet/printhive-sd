@@ -350,3 +350,43 @@ def test_http_and_transport_error_mapping() -> None:
         pytest.raises(PrinterUnavailableError),
     ):
         a.fetch_telemetry()
+
+
+def test_klipper_camera_snapshot_from_webcams_list_and_mjpeg() -> None:
+    seen_headers: list[dict[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_headers.append(dict(request.headers))
+        if request.url.path == "/server/webcams/list":
+            return httpx.Response(
+                200,
+                json={
+                    "result": {
+                        "webcams": [
+                            {"name": "disabled", "enabled": False, "snapshot_url": "/no.jpg"},
+                            {"name": "cam1", "enabled": True, "snapshot_url": "/webcam/?action=snapshot"},
+                        ]
+                    }
+                },
+            )
+        if request.url.path == "/webcam/":
+            return httpx.Response(200, content=b"\xff\xd8\xff\xe0KLIPPER", headers={"content-type": "image/jpeg"})
+        return httpx.Response(404)
+
+    spec = PrinterConnectionSpec(
+        printer_id="klipper-1",
+        provider="klipper",
+        config={"base_url": "http://voron.local:7125", "auth_type": "api_key"},
+        credentials={"api_key": "moon-key"},
+    )
+    with KlipperAdapter.from_spec(spec, transport=httpx.MockTransport(handler)) as a:
+        frame = a.fetch_camera_snapshot()
+        assert frame is not None
+        assert frame.content == b"\xff\xd8\xff\xe0KLIPPER"
+        assert seen_headers[-1].get("x-api-key") == "moon-key"
+
+    def empty_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"result": {"webcams": []}})
+
+    with KlipperAdapter.from_spec(_make_spec(), transport=httpx.MockTransport(empty_handler)) as a:
+        assert a.fetch_camera_snapshot() is None

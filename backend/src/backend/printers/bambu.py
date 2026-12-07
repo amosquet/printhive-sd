@@ -8,16 +8,19 @@ import io
 import json
 import socket
 import ssl
+import struct
 import threading
 from collections.abc import Iterator
 from contextlib import contextmanager, suppress
 from pathlib import PurePosixPath
 from typing import Any, Protocol
+from urllib.parse import quote
 
 import paho.mqtt.client as mqtt
 
 from .base import (
     BasePrinterAdapter,
+    CameraFrame,
     PrinterAuthError,
     PrinterCommandError,
     PrinterConfigError,
@@ -28,10 +31,13 @@ from .base import (
     Telemetry,
     UploadResult,
     as_float,
+    capture_rtsp_snapshot,
     clamp_progress,
+    fetch_camera_url,
     normalize_command,
     require_str,
     sanitize_filename,
+    validate_camera_url,
 )
 
 _BAMBU_STATE_MAP: dict[str, PrinterState] = {
@@ -93,6 +99,21 @@ class BambuFtpsTransport(Protocol):
         tls_verify: bool,
         timeout_s: float,
     ) -> None: ...
+
+
+class BambuCameraTransport(Protocol):
+    """Transport abstraction for Bambu Lab LAN port-6000 JPEG camera frames."""
+
+    def capture_frame(
+        self,
+        *,
+        host: str,
+        port: int,
+        username: str,
+        password: str,
+        tls_verify: bool,
+        timeout_s: float,
+    ) -> CameraFrame | None: ...
 
 
 def _build_ssl_context(tls_verify: bool) -> ssl.SSLContext:
@@ -358,6 +379,59 @@ class ImplicitFtpsTransport:
                     ftp.close()
 
 
+def _recv_exact(sock: socket.socket, size: int) -> bytes:
+    buf = bytearray()
+    while len(buf) < size:
+        chunk = sock.recv(size - len(buf))
+        if not chunk:
+            raise PrinterUnavailableError("Bambu camera stream closed unexpectedly.")
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+class BambuLanCameraTransport:
+    """Default ``BambuCameraTransport`` for P1/A1 binary JPEG frames over TLS port 6000."""
+
+    def capture_frame(
+        self,
+        *,
+        host: str,
+        port: int,
+        username: str,
+        password: str,
+        tls_verify: bool,
+        timeout_s: float,
+    ) -> CameraFrame | None:
+        """Connect to port 6000 over TLS, send the 80-byte auth packet, and read one JPEG."""
+        ctx = _build_ssl_context(tls_verify)
+        user_bytes = username.encode("utf-8")[:32].ljust(32, b"\x00")
+        pass_bytes = password.encode("utf-8")[:32].ljust(32, b"\x00")
+        auth_packet = struct.pack("<IIII", 0x40, 0x3000, 0, 0) + user_bytes + pass_bytes
+        try:
+            with (
+                socket.create_connection((host, port), timeout=timeout_s) as raw_sock,
+                ctx.wrap_socket(raw_sock, server_hostname=host) as tls_sock,
+            ):
+                tls_sock.settimeout(timeout_s)
+                tls_sock.sendall(auth_packet)
+                header = _recv_exact(tls_sock, 16)
+                payload_size = struct.unpack("<IIII", header)[0]
+                if payload_size <= 0 or payload_size > 5 * 1024 * 1024:
+                    raise PrinterUnavailableError(
+                        f"Invalid Bambu camera frame size: {payload_size}"
+                    )
+                jpeg = _recv_exact(tls_sock, payload_size)
+                if not jpeg.startswith(b"\xff\xd8"):
+                    raise PrinterUnavailableError("Bambu camera frame is not a valid JPEG.")
+                return CameraFrame(content=jpeg, content_type="image/jpeg")
+        except PrinterUnavailableError:
+            raise
+        except (OSError, TimeoutError, ssl.SSLError) as exc:
+            raise PrinterUnavailableError(
+                f"Failed to read Bambu camera at {host}:{port}: {exc}"
+            ) from exc
+
+
 def _parse_port(value: Any, default: int, label: str) -> int:
     if value is None:
         return default
@@ -450,8 +524,12 @@ class BambuAdapter(BasePrinterAdapter):
         use_ams: bool = False,
         bed_leveling: bool = True,
         timeout_s: float = 10.0,
+        camera_url: str | None = None,
+        camera_protocol: str = "lan_jpeg",
+        camera_port: int = 6000,
         mqtt_transport: BambuMqttTransport | None = None,
         ftps_transport: BambuFtpsTransport | None = None,
+        camera_transport: BambuCameraTransport | None = None,
     ) -> None:
         self._host = host
         self._serial = serial
@@ -464,8 +542,12 @@ class BambuAdapter(BasePrinterAdapter):
         self._use_ams = use_ams
         self._bed_leveling = bed_leveling
         self._timeout_s = timeout_s
+        self._camera_url = camera_url
+        self._camera_protocol = camera_protocol
+        self._camera_port = camera_port
         self._mqtt: BambuMqttTransport = mqtt_transport or PahoMqttTransport()
         self._ftps: BambuFtpsTransport = ftps_transport or ImplicitFtpsTransport()
+        self._camera: BambuCameraTransport = camera_transport or BambuLanCameraTransport()
 
     @classmethod
     def from_spec(
@@ -474,6 +556,7 @@ class BambuAdapter(BasePrinterAdapter):
         *,
         mqtt_transport: BambuMqttTransport | None = None,
         ftps_transport: BambuFtpsTransport | None = None,
+        camera_transport: BambuCameraTransport | None = None,
     ) -> BambuAdapter:
         """Construct a ``BambuAdapter`` from a ``PrinterConnectionSpec``."""
         host = require_str(spec.config, "host", "Bambu printer host")
@@ -485,6 +568,26 @@ class BambuAdapter(BasePrinterAdapter):
         use_ams = bool(spec.config.get("use_ams", False))
         bed_leveling = bool(spec.config.get("bed_leveling", True))
         timeout_s = _parse_timeout(spec.config.get("timeout_s"), 10.0)
+
+        raw_camera_url = spec.config.get("camera_url")
+        camera_url: str | None = None
+        if isinstance(raw_camera_url, str) and raw_camera_url.strip():
+            camera_url = validate_camera_url(raw_camera_url)
+        elif raw_camera_url is not None and not isinstance(raw_camera_url, str):
+            raise PrinterConfigError("Bambu camera_url must be a string.")
+
+        raw_cam_proto = spec.config.get("camera_protocol", "lan_jpeg")
+        camera_protocol = (
+            raw_cam_proto.strip().lower()
+            if isinstance(raw_cam_proto, str) and raw_cam_proto.strip()
+            else "lan_jpeg"
+        )
+        if camera_protocol not in ("lan_jpeg", "rtsps", "none"):
+            raise PrinterConfigError(f"Unsupported Bambu camera_protocol: {camera_protocol!r}")
+        default_cam_port = 322 if camera_protocol == "rtsps" else 6000
+        camera_port = _parse_port(
+            spec.config.get("camera_port"), default_cam_port, "Bambu camera_port"
+        )
 
         username = _non_empty_str(spec.credentials.get("username")) or "bblp"
         access_code = _non_empty_str(spec.credentials.get("access_code")) or _non_empty_str(
@@ -505,8 +608,12 @@ class BambuAdapter(BasePrinterAdapter):
             use_ams=use_ams,
             bed_leveling=bed_leveling,
             timeout_s=timeout_s,
+            camera_url=camera_url,
+            camera_protocol=camera_protocol,
+            camera_port=camera_port,
             mqtt_transport=mqtt_transport,
             ftps_transport=ftps_transport,
+            camera_transport=camera_transport,
         )
 
     def _publish(self, payload: dict[str, Any]) -> None:
@@ -558,6 +665,26 @@ class BambuAdapter(BasePrinterAdapter):
             time_remaining_s=time_remaining_s,
             current_file=current_file,
             raw=report,
+        )
+
+    def fetch_camera_snapshot(self) -> CameraFrame | None:
+        """Capture a single camera frame via ``camera_url``, RTSPS (322), or LAN JPEG (6000)."""
+        if self._camera_url:
+            return fetch_camera_url(self._camera_url, timeout_s=self._timeout_s)
+        if self._camera_protocol == "none":
+            return None
+        if self._camera_protocol == "rtsps":
+            user = quote(self._username, safe="")
+            pw = quote(self._access_code, safe="")
+            url = f"rtsps://{user}:{pw}@{self._host}:{self._camera_port}/streaming/live/1"
+            return capture_rtsp_snapshot(url, timeout_s=self._timeout_s)
+        return self._camera.capture_frame(
+            host=self._host,
+            port=self._camera_port,
+            username=self._username,
+            password=self._access_code,
+            tls_verify=self._tls_verify,
+            timeout_s=self._timeout_s,
         )
 
     def upload_gcode(

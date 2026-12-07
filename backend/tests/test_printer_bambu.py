@@ -433,3 +433,46 @@ def test_ssl_context_and_mqtt_auth_helpers() -> None:
     assert _is_mqtt_auth_failure(135) is True
     assert _is_mqtt_auth_failure("Not authorized") is True
     assert _is_mqtt_auth_failure(0) is False
+
+
+def test_bambu_camera_snapshot_lan_jpeg_and_protocol_modes() -> None:
+    from backend.printers.base import CameraFrame
+
+    class FakeCameraTransport:
+        def __init__(self) -> None:
+            self.calls: list[dict[str, object]] = []
+
+        def capture_frame(self, **kwargs) -> CameraFrame | None:
+            self.calls.append(kwargs)
+            return CameraFrame(content=b"\xff\xd8\xff\xe0BAMBU", content_type="image/jpeg")
+
+    fake_cam = FakeCameraTransport()
+    spec = PrinterConnectionSpec(
+        printer_id="bambu-1",
+        provider="bambu",
+        config={"host": "192.168.1.50", "serial": "01P00A0001"},
+        credentials={"access_code": "12345678"},
+    )
+    with BambuAdapter.from_spec(spec, camera_transport=fake_cam) as adapter:
+        frame = adapter.fetch_camera_snapshot()
+        assert frame is not None
+        assert frame.content == b"\xff\xd8\xff\xe0BAMBU"
+        assert fake_cam.calls[0]["port"] == 6000
+
+    none_spec = PrinterConnectionSpec(
+        printer_id="bambu-2",
+        provider="bambu",
+        config={"host": "192.168.1.50", "serial": "01P00A0001", "camera_protocol": "none"},
+        credentials={"access_code": "12345678"},
+    )
+    with BambuAdapter.from_spec(none_spec, camera_transport=fake_cam) as adapter:
+        assert adapter.fetch_camera_snapshot() is None
+
+    bad_proto = PrinterConnectionSpec(
+        printer_id="bambu-3",
+        provider="bambu",
+        config={"host": "192.168.1.50", "serial": "01P00A0001", "camera_protocol": "bogus"},
+        credentials={"access_code": "12345678"},
+    )
+    with pytest.raises(PrinterConfigError):
+        BambuAdapter.from_spec(bad_proto)

@@ -4,11 +4,17 @@ from __future__ import annotations
 
 import httpx
 
-from .bambu import BambuAdapter, BambuFtpsTransport, BambuMqttTransport
+from .bambu import (
+    BambuAdapter,
+    BambuCameraTransport,
+    BambuFtpsTransport,
+    BambuMqttTransport,
+)
 from .base import (
     VALID_PROVIDERS,
     VALID_TRANSPORTS,
     BasePrinterAdapter,
+    CameraFrame,
     NormalizedCommand,
     PrinterAdapter,
     PrinterAuthError,
@@ -22,6 +28,9 @@ from .base import (
     PrinterUnavailableError,
     Telemetry,
     UploadResult,
+    fetch_camera_url,
+    redact_url_credentials,
+    validate_camera_url,
 )
 from .klipper import KlipperAdapter
 from .prusa_connect import PrusaConnectAdapter
@@ -34,6 +43,7 @@ def build_adapter(
     http_transport: httpx.BaseTransport | None = None,
     mqtt_transport: BambuMqttTransport | None = None,
     ftps_transport: BambuFtpsTransport | None = None,
+    camera_transport: BambuCameraTransport | None = None,
 ) -> PrinterAdapter:
     """Instantiate the direct printer adapter for a ``PrinterConnectionSpec``."""
     if spec.provider == "prusa_link":
@@ -44,7 +54,10 @@ def build_adapter(
         return KlipperAdapter.from_spec(spec, transport=http_transport)
     if spec.provider == "bambu":
         return BambuAdapter.from_spec(
-            spec, mqtt_transport=mqtt_transport, ftps_transport=ftps_transport
+            spec,
+            mqtt_transport=mqtt_transport,
+            ftps_transport=ftps_transport,
+            camera_transport=camera_transport,
         )
     raise PrinterConfigError(f"Unsupported printer provider: {spec.provider!r}")
 
@@ -63,9 +76,11 @@ __all__ = [
     "VALID_PROVIDERS",
     "VALID_TRANSPORTS",
     "BambuAdapter",
+    "BambuCameraTransport",
     "BambuFtpsTransport",
     "BambuMqttTransport",
     "BasePrinterAdapter",
+    "CameraFrame",
     "KlipperAdapter",
     "NormalizedCommand",
     "PrinterAdapter",
@@ -83,5 +98,8 @@ __all__ = [
     "Telemetry",
     "UploadResult",
     "build_adapter",
+    "fetch_camera_url",
+    "redact_url_credentials",
+    "validate_camera_url",
     "validate_connection_spec",
 ]

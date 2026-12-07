@@ -406,3 +406,67 @@ def test_create_printer_with_connection_and_dashboard_summary(operator_db, monke
         dash_one = next(p for p in dash_printers if p["id"] == "one")
         assert dash_one["connection"]["provider"] == "prusa_link"
         assert "secret-live-key" not in json.dumps(dash_printers)
+
+
+def test_operator_camera_config_redaction_and_snapshot_proxy(operator_db, monkeypatch):
+    from backend.printers.base import CameraFrame, PrinterUnavailableError
+
+    with TestClient(create_app(), base_url="http://testserver") as client:
+        # Snapshot requires operator auth
+        assert (
+            client.get("/api/operator/printers/prusa-core-one+/camera/snapshot").status_code
+            == 401
+        )
+        headers = _login(client)
+
+        # Invalid URL scheme -> 422
+        bad_cam = client.patch(
+            "/api/operator/printers/prusa-core-one+/camera",
+            headers=headers,
+            json={"camera_stream_url": "file:///etc/passwd"},
+        )
+        assert bad_cam.status_code == 422
+
+        # Set RTSP URL with credentials -> password redacted in response, _printer_rows, and audit_events
+        ok_cam = client.patch(
+            "/api/operator/printers/prusa-core-one+/camera",
+            headers=headers,
+            json={"camera_stream_url": "rtsp://maker:cam-secret@192.168.1.99:554/stream1"},
+        )
+        assert ok_cam.status_code == 200
+        assert ok_cam.json()["camera_stream_url"] == "rtsp://maker:***@192.168.1.99:554/stream1"
+        assert "cam-secret" not in json.dumps(ok_cam.json())
+
+        printers_list = client.get("/api/operator/printers").json()["printers"]
+        core_one = next(p for p in printers_list if p["id"] == "prusa-core-one+")
+        assert core_one["camera_stream_url"] == "rtsp://maker:***@192.168.1.99:554/stream1"
+        assert core_one["camera_snapshot_url"] == "/api/operator/printers/prusa-core-one+/camera/snapshot"
+        assert "cam-secret" not in json.dumps(printers_list)
+
+        # Snapshot 200 JPEG
+        monkeypatch.setattr(
+            printer_gateway,
+            "fetch_printer_camera_snapshot",
+            lambda *args, **kwargs: CameraFrame(content=b"\xff\xd8\xff\xe0OP", content_type="image/jpeg"),
+        )
+        snap_ok = client.get("/api/operator/printers/prusa-core-one+/camera/snapshot")
+        assert snap_ok.status_code == 200
+        assert snap_ok.content == b"\xff\xd8\xff\xe0OP"
+        assert snap_ok.headers["content-type"].startswith("image/jpeg")
+
+        # Snapshot 204 when no camera feed available
+        monkeypatch.setattr(
+            printer_gateway,
+            "fetch_printer_camera_snapshot",
+            lambda *args, **kwargs: None,
+        )
+        snap_none = client.get("/api/operator/printers/prusa-core-one+/camera/snapshot")
+        assert snap_none.status_code == 204
+
+        # Snapshot 502 when camera unreachable
+        def raise_unavail(*args, **kwargs):
+            raise PrinterUnavailableError("Camera offline")
+
+        monkeypatch.setattr(printer_gateway, "fetch_printer_camera_snapshot", raise_unavail)
+        snap_err = client.get("/api/operator/printers/prusa-core-one+/camera/snapshot")
+        assert snap_err.status_code == 502

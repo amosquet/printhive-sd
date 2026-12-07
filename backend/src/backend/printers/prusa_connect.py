@@ -13,6 +13,7 @@ import httpx
 
 from backend.printers.base import (
     BasePrinterAdapter,
+    CameraFrame,
     PrinterAuthError,
     PrinterCommandError,
     PrinterConfigError,
@@ -25,9 +26,12 @@ from backend.printers.base import (
     as_float,
     clamp_progress,
     dig,
+    fetch_camera_url,
+    fetch_http_snapshot,
     normalize_command,
     require_str,
     sanitize_filename,
+    validate_camera_url,
 )
 
 _DEFAULT_BASE_URL = "https://connect.prusa3d.com"
@@ -120,6 +124,7 @@ class PrusaConnectAdapter(BasePrinterAdapter):
         client_id: str | None = None,
         client_secret: str | None = None,
         access_token: str | None = None,
+        camera_url: str | None = None,
         timeout_s: float = _DEFAULT_TIMEOUT_S,
         transport: httpx.BaseTransport | None = None,
         clock: Callable[[], float] = time.time,
@@ -138,7 +143,9 @@ class PrusaConnectAdapter(BasePrinterAdapter):
             raise PrinterConfigError("base_url must not be empty.")
         self._token_url = token_url.strip() or _DEFAULT_TOKEN_URL
         self._api_prefix = _normalize_api_prefix(api_prefix)
+        self._camera_url = camera_url
         self._timeout_s = timeout_s
+        self._transport = transport
         self._clock = clock
 
         self._client_id = client_id
@@ -221,6 +228,13 @@ class PrusaConnectAdapter(BasePrinterAdapter):
         else:
             access_token = require_str(credentials, "access_token", "access_token")
 
+        raw_camera_url = config.get("camera_url")
+        camera_url: str | None = None
+        if isinstance(raw_camera_url, str) and raw_camera_url.strip():
+            camera_url = validate_camera_url(raw_camera_url)
+        elif raw_camera_url is not None and not isinstance(raw_camera_url, str):
+            raise PrinterConfigError("camera_url must be a string.")
+
         return cls(
             connect_printer_id=connect_printer_id,
             auth_type=auth_type,
@@ -230,6 +244,7 @@ class PrusaConnectAdapter(BasePrinterAdapter):
             client_id=client_id,
             client_secret=client_secret,
             access_token=access_token,
+            camera_url=camera_url,
             timeout_s=timeout_s,
             transport=transport,
         )
@@ -324,6 +339,7 @@ class PrusaConnectAdapter(BasePrinterAdapter):
         *,
         headers: dict[str, str] | None = None,
         allow_not_found_or_conflict: bool = False,
+        allow_statuses: tuple[int, ...] = (),
         **kwargs: Any,
     ) -> httpx.Response:
         """Send an authenticated API request with OAuth2 401 refresh-and-retry."""
@@ -344,6 +360,8 @@ class PrusaConnectAdapter(BasePrinterAdapter):
             raise PrinterUnavailableError(
                 f"Prusa Connect upstream error ({response.status_code})."
             )
+        if response.status_code in allow_statuses:
+            return response
         if allow_not_found_or_conflict and response.status_code in (404, 409):
             return response
         if response.status_code >= 400:
@@ -399,6 +417,37 @@ class PrusaConnectAdapter(BasePrinterAdapter):
             current_file=current_file,
             raw=data,
         )
+
+    def fetch_camera_snapshot(self) -> CameraFrame | None:
+        """Fetch a camera snapshot from explicit ``camera_url`` or Prusa Connect."""
+        if self._camera_url:
+            return fetch_camera_url(
+                self._camera_url,
+                timeout_s=self._timeout_s,
+                transport=self._transport,
+            )
+        response = self._request(
+            "GET",
+            self._printer_path("/camera/snap"),
+            allow_statuses=(204, 404),
+        )
+        if response.status_code in (204, 404) or not response.content:
+            return None
+        content_type = (
+            response.headers.get("content-type") or "image/jpeg"
+        ).split(";", 1)[0].strip().lower()
+        if content_type.startswith("image/"):
+            return CameraFrame(content=response.content, content_type=content_type)
+        if "json" in content_type:
+            payload = _parse_json_dict(response, allow_empty=True)
+            snap_url = _first_str(payload.get("url"), payload.get("snapshot_url"))
+            if snap_url:
+                return fetch_http_snapshot(
+                    snap_url,
+                    timeout_s=self._timeout_s,
+                    transport=self._transport,
+                )
+        return None
 
     def upload_gcode(
         self,

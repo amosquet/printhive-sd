@@ -779,3 +779,72 @@ def test_get_adapter_and_dispatch_command_unconfigured(tmp_path: Path) -> None:
         get_adapter_for_printer("missing", db_url)
     with pytest.raises(PrinterUnavailableError):
         dispatch_command("missing", "pause", {}, db_url)
+
+
+def test_gateway_and_edge_relay_camera_snapshot(tmp_path: Path, monkeypatch) -> None:
+    from fastapi.testclient import TestClient
+
+    from backend import edge_relay
+    from backend.printer_gateway import fetch_printer_camera_snapshot
+    from backend.printers.base import CameraFrame
+
+    db_url = _setup_db(tmp_path)
+    monkeypatch.setenv("TURSO_DATABASE_URL", db_url)
+    monkeypatch.setenv("EDGE_RELAY_TOKEN", "relay-cam-secret")
+    _seed_printer(db_url, "cam-direct")
+    _seed_printer(db_url, "cam-tunnel")
+
+    # 1. Explicit printers.camera_stream_url override
+    with open_db(db_url) as db:
+        db.execute(
+            "UPDATE printers SET camera_stream_url = ? WHERE id = ?",
+            ("http://cam.local/snap.jpg", "cam-direct"),
+        )
+
+    def http_cam_handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == "http://cam.local/snap.jpg":
+            return httpx.Response(200, content=b"\xff\xd8\xff\xe0URL", headers={"content-type": "image/jpeg"})
+        return httpx.Response(404)
+
+    frame = fetch_printer_camera_snapshot(
+        "cam-direct", db_url, http_transport=httpx.MockTransport(http_cam_handler)
+    )
+    assert frame is not None
+    assert frame.content == b"\xff\xd8\xff\xe0URL"
+
+    # 2. Edge tunnel -> edge_relay.app -> adapter.fetch_camera_snapshot()
+    upsert_connection_spec(
+        PrinterConnectionSpec(
+            printer_id="cam-tunnel",
+            provider="prusa_link",
+            transport="edge_tunnel",
+            config={"base_url": "http://prusa.local", "auth_type": "api_key"},
+            credentials={"api_key": "k"},
+        ),
+        db_url,
+    )
+
+    class StubRelayAdapter:
+        def fetch_camera_snapshot(self) -> CameraFrame | None:
+            return CameraFrame(content=b"\xff\xd8\xff\xe0RELAY", content_type="image/jpeg")
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(edge_relay, "build_adapter", lambda spec: StubRelayAdapter())
+    relay_client = TestClient(edge_relay.app)
+
+    def relay_transport(request: httpx.Request) -> httpx.Response:
+        resp = relay_client.request(
+            request.method,
+            str(request.url.path),
+            headers=dict(request.headers),
+            content=request.content,
+        )
+        return httpx.Response(resp.status_code, content=resp.content, headers=dict(resp.headers))
+
+    tunneled = fetch_printer_camera_snapshot(
+        "cam-tunnel", db_url, http_transport=httpx.MockTransport(relay_transport)
+    )
+    assert tunneled is not None
+    assert tunneled.content == b"\xff\xd8\xff\xe0RELAY"
