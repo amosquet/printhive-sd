@@ -1,0 +1,250 @@
+"""Tests for GET /api/my-prints print status tracking endpoint."""
+
+from __future__ import annotations
+
+import json
+from datetime import UTC, datetime, timedelta
+from hashlib import sha256
+from uuid import uuid4
+
+import pytest
+from fastapi.testclient import TestClient
+
+from backend.db import apply_drizzle_migrations, open_db
+from backend.operator_api import _digest_hex, _utc_iso, seed_operator_defaults
+from backend.submissions import create_app
+
+
+@pytest.fixture
+def my_prints_db(tmp_path, monkeypatch):
+    db_path = tmp_path / "my_prints_test.db"
+    url = f"file:{db_path}"
+    apply_drizzle_migrations(url)
+    monkeypatch.setenv("TURSO_DATABASE_URL", url)
+    monkeypatch.delenv("TURSO_AUTH_TOKEN", raising=False)
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    with open_db(url) as db:
+        seed_operator_defaults(db)
+    return url
+
+
+def _insert_submission(
+    db,
+    *,
+    title: str,
+    email: str,
+    member_id: str | None = None,
+    status: str = "submitted",
+    cubby: str | None = None,
+    created_at: str | None = None,
+) -> tuple[str, str]:
+    sub_id = str(uuid4())
+    part_id = str(uuid4())
+    ts = created_at or _utc_iso()
+    db.execute(
+        """INSERT INTO print_submissions
+               (id, member_id, title, email, notes, request_hash, status, priority, cubby, created_at, updated_at)
+           VALUES (?, ?, ?, ?, '', ?, ?, 0, ?, ?, ?)""",
+        (
+            sub_id,
+            member_id,
+            title,
+            email,
+            sha256(sub_id.encode()).hexdigest(),
+            status,
+            cubby,
+            ts,
+            ts,
+        ),
+    )
+    db.execute(
+        """INSERT INTO print_submission_parts
+               (id, submission_id, position, filename, file_size_bytes,
+                file_sha256, model, profile, material, color, supports,
+                units, scale_percent, copies, mirror, rotation, created_at)
+           VALUES (?, ?, 0, 'part.stl', 3, ?, ?, 'standard', 'PLA', 'black', 'operator',
+                   'mm', 100, 2, 0, '[1,0,0,0,1,0,0,0,1]', ?)""",
+        (
+            part_id,
+            sub_id,
+            sha256(b"STL").hexdigest(),
+            b"STL",
+            ts,
+        ),
+    )
+    return sub_id, part_id
+
+
+def test_unauthenticated_empty_and_ids_lifecycle_derivation(my_prints_db):
+    base_time = datetime.now(UTC)
+    with open_db(my_prints_db) as db:
+        sub_submitted, _ = _insert_submission(
+            db,
+            title="Fresh upload",
+            email="student@purdue.edu",
+            created_at=_utc_iso(base_time - timedelta(minutes=6)),
+        )
+        sub_slicing, part_slicing = _insert_submission(
+            db,
+            title="Currently slicing",
+            email="student@purdue.edu",
+            created_at=_utc_iso(base_time - timedelta(minutes=5)),
+        )
+        db.execute(
+            """INSERT INTO part_slices (id, part_id, printer_model_key, status)
+               VALUES (?, ?, 'prusa-core-one+', 'processing')""",
+            (str(uuid4()), part_slicing),
+        )
+
+        sub_queued, part_queued = _insert_submission(
+            db,
+            title="Sliced and ready",
+            email="student@purdue.edu",
+            created_at=_utc_iso(base_time - timedelta(minutes=4)),
+        )
+        db.execute(
+            """INSERT INTO part_slices (id, part_id, printer_model_key, status, duration_s)
+               VALUES (?, ?, 'prusa-core-one+', 'completed', 900.0)""",
+            (str(uuid4()), part_queued),
+        )
+
+        sub_printing, part_printing = _insert_submission(
+            db,
+            title="Printing now",
+            email="student@purdue.edu",
+            created_at=_utc_iso(base_time - timedelta(minutes=3)),
+        )
+        slice_printing = str(uuid4())
+        db.execute(
+            """INSERT INTO part_slices (id, part_id, printer_model_key, status, duration_s)
+               VALUES (?, ?, 'prusa-core-one+', 'completed', 1200.0)""",
+            (slice_printing, part_printing),
+        )
+        batch_printing = str(uuid4())
+        db.execute(
+            """UPDATE printers
+               SET status = 'printing', progress_pct = 62.4, telemetry = ?
+               WHERE id = 'prusa-core-one+'""",
+            (json.dumps({"progress_pct": 62.4}),),
+        )
+        db.execute(
+            """INSERT INTO dispatch_batches
+                   (id, printer_id, printer_model_key, title, material, color,
+                    profile, state, submitted_at, started_at)
+               VALUES (?, 'prusa-core-one+', 'prusa-core-one+', 'Batch', 'PLA', 'black',
+                       'standard', 'printing', ?, ?)""",
+            (batch_printing, _utc_iso(), _utc_iso()),
+        )
+        db.execute(
+            """INSERT INTO dispatch_batch_items (batch_id, part_id, copy_index, part_slice_id)
+               VALUES (?, ?, 0, ?)""",
+            (batch_printing, part_printing, slice_printing),
+        )
+
+        sub_ready, part_ready = _insert_submission(
+            db,
+            title="Cleared to cubby",
+            email="student@purdue.edu",
+            created_at=_utc_iso(base_time - timedelta(minutes=2)),
+        )
+        slice_ready = str(uuid4())
+        db.execute(
+            """INSERT INTO part_slices (id, part_id, printer_model_key, status, duration_s)
+               VALUES (?, ?, 'bambu-h2d-pro', 'completed', 600.0)""",
+            (slice_ready, part_ready),
+        )
+        batch_ready = str(uuid4())
+        db.execute(
+            """INSERT INTO dispatch_batches
+                   (id, printer_id, printer_model_key, title, material, color,
+                    profile, state, submitted_at, finished_at)
+               VALUES (?, 'bambu-h2d-pro', 'bambu-h2d-pro', 'Ready batch', 'PLA', 'black',
+                       'standard', 'completed', ?, ?)""",
+            (batch_ready, _utc_iso(), _utc_iso()),
+        )
+        db.execute(
+            """INSERT INTO dispatch_batch_items
+                   (batch_id, part_id, copy_index, part_slice_id, outcome, cubby_code)
+               VALUES (?, ?, 0, ?, 'success', 'A-03')""",
+            (batch_ready, part_ready, slice_ready),
+        )
+
+        sub_failed, part_failed = _insert_submission(
+            db,
+            title="Broken mesh",
+            email="student@purdue.edu",
+            created_at=_utc_iso(base_time - timedelta(minutes=1)),
+        )
+        db.execute(
+            """INSERT INTO part_slices (id, part_id, printer_model_key, status, error)
+               VALUES (?, ?, 'prusa-core-one+', 'failed', 'Non-manifold geometry')""",
+            (str(uuid4()), part_failed),
+        )
+
+    with TestClient(create_app()) as client:
+        empty = client.get("/api/my-prints")
+        assert empty.status_code == 200
+        assert empty.json() == {"prints": []}
+
+        ids_param = f"{sub_submitted},{sub_slicing},{sub_queued},{sub_printing},{sub_ready},{sub_failed}"
+        res = client.get(f"/api/my-prints?ids={ids_param}")
+        assert res.status_code == 200
+        by_id = {p["id"]: p for p in res.json()["prints"]}
+        assert by_id[sub_submitted]["status"] == "submitted"
+        assert by_id[sub_slicing]["status"] == "slicing"
+        assert by_id[sub_queued]["status"] == "queued"
+        assert by_id[sub_queued]["slice_status"] == "ready"
+        assert by_id[sub_queued]["est_duration_seconds"] == 1800
+        assert by_id[sub_printing]["status"] == "printing"
+        assert by_id[sub_printing]["progress"] == 62
+        assert by_id[sub_printing]["printer"] == "Prusa Core ONE+"
+        assert by_id[sub_ready]["status"] == "ready"
+        assert by_id[sub_ready]["cubby"] == "A-03"
+        assert by_id[sub_ready]["progress"] == 100
+        assert by_id[sub_failed]["status"] == "failed"
+        assert by_id[sub_failed]["slice_status"] == "failed"
+        assert by_id[sub_failed]["slice_error"] == "Non-manifold geometry"
+
+
+def test_authenticated_session_returns_member_submissions(my_prints_db):
+    member_id = str(uuid4())
+    session_token = "student-session-token"
+    now_iso = _utc_iso()
+    expires_iso = _utc_iso(datetime.now(UTC) + timedelta(hours=2))
+
+    with open_db(my_prints_db) as db:
+        db.execute(
+            "INSERT INTO members (id, contact_email, created_at, updated_at) VALUES (?, ?, ?, ?)",
+            (member_id, "member@purdue.edu", now_iso, now_iso),
+        )
+        db.execute(
+            """INSERT INTO member_identities
+                   (provider, subject, member_id, display_name, verified_email, organizer, active)
+               VALUES ('purduehackers', 'phid-sub-1', ?, 'Member', 'member@purdue.edu', 0, 1)""",
+            (member_id,),
+        )
+        db.execute(
+            """INSERT INTO member_sessions
+                   (token_hash, provider, subject, organizer, expires_at, created_at)
+               VALUES (?, 'purduehackers', 'phid-sub-1', 0, ?, ?)""",
+            (_digest_hex(session_token), expires_iso, now_iso),
+        )
+        sub_owned, _ = _insert_submission(
+            db,
+            title="Member owned print",
+            email="member@purdue.edu",
+            member_id=member_id,
+        )
+        _insert_submission(
+            db,
+            title="Somebody else",
+            email="other@purdue.edu",
+            member_id=None,
+        )
+
+    with TestClient(create_app()) as client:
+        client.cookies.set("printhive_operator", session_token)
+        res = client.get("/api/my-prints")
+        assert res.status_code == 200
+        prints = res.json()["prints"]
+        assert [p["id"] for p in prints] == [sub_owned]

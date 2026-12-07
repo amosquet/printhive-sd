@@ -3,16 +3,23 @@
  * print queued), S6 (My print · Printing) and S7 (My print · Ready for
  * pickup).
  *
- * The submit flow appends every submitted print to localStorage under
- * `printhive:myPrints`; this script lists them as clickable "My prints"
- * rows (the page shows only your own prints), and shows the selected
- * print's banner plus inspector panel (status steps, why/slicing/pickup
- * boxes). Purple dashed demo buttons advance the selected print
- * queued → printing → ready so the Figma screens can be previewed without
- * a backend.
+ * Reads live print status from GET /api/my-prints (by signed-in session or
+ * locally stored submission UUIDs) and falls back to `localStorage` under
+ * `printhive:myPrints` so receipts appear immediately after submitting and can
+ * still be stepped through with the demo buttons.
  */
 
-export type MyPrintStatus = 'submitted' | 'queued' | 'printing' | 'ready' | 'canceled';
+import { resolveApiBase } from './operator-api-base';
+
+export type MyPrintStatus =
+	| 'submitted'
+	| 'slicing'
+	| 'queued'
+	| 'printing'
+	| 'ready'
+	| 'picked_up'
+	| 'failed'
+	| 'canceled';
 
 export interface MyPrint {
 	title: string;
@@ -31,10 +38,76 @@ export interface MyPrint {
 	finishedAt: string;
 	cubby: string;
 	submittedAt: number;
+	sliceStatus?: string | null;
+	sliceError?: string | null;
+	partCount?: number;
+	totalCopies?: number;
+}
+
+export const PRINT_STATUS_STEPS = ['Confirmed', 'Sliced', 'Queued', 'Printing', 'Ready'] as const;
+export type StepState = 'done' | 'current' | 'upcoming' | 'failed' | 'canceled';
+export interface PrintStatusStep {
+	label: (typeof PRINT_STATUS_STEPS)[number];
+	state: StepState;
 }
 
 export const MY_PRINTS_STORAGE_KEY = 'printhive:myPrints';
 const LEGACY_STORAGE_KEY = 'printhive:myPrint';
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export function getPrintStatusSteps(status: MyPrintStatus, sliceStatus?: string | null): PrintStatusStep[] {
+	const states: StepState[] = (() => {
+		switch (status) {
+			case 'submitted':
+			case 'slicing':
+				return ['done', 'current', 'upcoming', 'upcoming', 'upcoming'];
+			case 'queued':
+				return ['done', 'done', 'current', 'upcoming', 'upcoming'];
+			case 'printing':
+				return ['done', 'done', 'done', 'current', 'upcoming'];
+			case 'ready':
+			case 'picked_up':
+				return ['done', 'done', 'done', 'done', 'done'];
+			case 'failed':
+				return sliceStatus === 'ready'
+					? ['done', 'done', 'done', 'failed', 'upcoming']
+					: ['done', 'failed', 'upcoming', 'upcoming', 'upcoming'];
+			case 'canceled':
+				return sliceStatus === 'ready'
+					? ['done', 'done', 'canceled', 'upcoming', 'upcoming']
+					: ['done', 'canceled', 'upcoming', 'upcoming', 'upcoming'];
+		}
+	})();
+	return PRINT_STATUS_STEPS.map((label, index) => ({ label, state: states[index]! }));
+}
+
+export function renderStatusBar(print: Pick<MyPrint, 'status' | 'sliceStatus'>, compact = false): string {
+	const steps = getPrintStatusSteps(print.status, print.sliceStatus);
+	const stateText: Record<StepState, string> = {
+		done: 'done',
+		current: 'in progress',
+		upcoming: 'upcoming',
+		failed: 'failed',
+		canceled: 'canceled',
+	};
+	const items: string[] = [];
+	steps.forEach((step, index) => {
+		if (index > 0) {
+			const prevDone = steps[index - 1]!.state === 'done';
+			const activeConnector = prevDone && step.state !== 'upcoming';
+			items.push(`<li class="step-connector${activeConnector ? ' done' : ''}" aria-hidden="true"></li>`);
+		}
+		const cls = step.state === 'upcoming' ? 'step' : `step ${step.state}`;
+		const circle = step.state === 'done' ? '✓' : step.state === 'failed' || step.state === 'canceled' ? '✕' : `${index + 1}`;
+		const ariaCurrent = step.state === 'current' ? ' aria-current="step"' : '';
+		const labelClass = compact ? 'step-label sr-only' : 'step-label';
+		const tooltip = `${step.label} — ${stateText[step.state]}`;
+		items.push(
+			`<li class="${cls}"${ariaCurrent} title="${tooltip}"><span class="step-circle">${circle}</span><span class="${labelClass}">${step.label}</span></li>`,
+		);
+	});
+	return `<ol class="steps${compact ? ' steps-compact' : ''}" aria-label="Print progress">${items.join('')}</ol>`;
+}
 
 export function loadMyPrints(): MyPrint[] {
 	try {
@@ -70,12 +143,14 @@ function $(id: string): HTMLElement {
 
 // ---------- my prints rows (clickable) ----------
 
-type BadgeTone = 'green' | 'yellow' | 'amber' | 'gray';
+type BadgeTone = 'green' | 'yellow' | 'amber' | 'gray' | 'red';
 
 function myPrintBadges(print: MyPrint): { text: string; tone: BadgeTone }[] {
 	switch (print.status) {
 		case 'submitted':
-			return [{ text: 'Submitted', tone: 'green' }];
+			return [{ text: 'Confirmed', tone: 'green' }];
+		case 'slicing':
+			return [{ text: 'Slicing', tone: 'amber' }];
 		case 'printing':
 			return [
 				{ text: 'Printing', tone: 'amber' },
@@ -83,11 +158,15 @@ function myPrintBadges(print: MyPrint): { text: string; tone: BadgeTone }[] {
 			];
 		case 'ready':
 			return [{ text: '✓ Ready', tone: 'green' }];
+		case 'picked_up':
+			return [{ text: '✓ Picked up', tone: 'green' }];
+		case 'failed':
+			return [{ text: 'Failed', tone: 'red' }];
 		case 'canceled':
 			return [{ text: 'Canceled', tone: 'gray' }];
 		default:
 			return [
-				{ text: `Starts ~${print.estReady.replace(/^~/, '')}` , tone: 'green' },
+				{ text: print.estReady ? `Starts ~${print.estReady.replace(/^~/, '')}` : 'Queued', tone: 'green' },
 				{ text: 'YOUR PRINT', tone: 'yellow' },
 			];
 	}
@@ -96,22 +175,28 @@ function myPrintBadges(print: MyPrint): { text: string; tone: BadgeTone }[] {
 function myPrintMeta(print: MyPrint): string {
 	switch (print.status) {
 		case 'submitted':
-			return `${print.material} ${print.color} · ${print.profileName}`;
+			return `${print.material} ${print.color} · ${print.profileName} · Waiting for slicer`;
+		case 'slicing':
+			return `${print.material} ${print.color} · ${print.profileName} · Slicing on server`;
 		case 'ready':
-			return `Finished ${print.finishedAt} on ${print.printer} · Plate cleared by attendant · ${print.cubby}`;
+			return `Finished ${print.finishedAt || 'recently'} on ${print.printer} · Plate cleared · ${print.cubby || 'The Hive'}`;
+		case 'picked_up':
+			return `Picked up · ${print.printer} · ${print.material} ${print.color}`;
 		case 'printing':
-			return `${print.printer} · ${print.material} ${print.color} · Est. ready ${print.estReady}`;
+			return `${print.printer} · ${print.material} ${print.color}${print.estReady ? ` · Est. ready ${print.estReady}` : ''}`;
+		case 'failed':
+			return `${print.material} ${print.color} · ${print.sliceError ? print.sliceError : 'Print could not finish'}`;
 		case 'canceled':
 			return `${print.printer} · ${print.material} ${print.color} · Request canceled`;
 		default:
-			return `${print.printer} · ${print.material} ${print.color} · Est. ready ${print.estReady}`;
+			return `${print.printer} · ${print.material} ${print.color}${print.estReady ? ` · Est. ready ${print.estReady}` : ''}`;
 	}
 }
 
 function renderMyPrintRow(print: MyPrint, selectedId: string | null): string {
 	const badges = myPrintBadges(print).map((b) => `<span class="badge badge-${b.tone}">${esc(b.text)}</span>`).join('');
 	const classes = ['job-row', 'yours'];
-	if (print.status === 'ready') classes.push('ready');
+	if (print.status === 'ready' || print.status === 'picked_up') classes.push('ready');
 	const side = print.status === 'printing'
 		? `<div class="job-side"><div class="job-progress"><div class="progress-track" role="img" aria-label="${print.progress}% complete"><span style="width:${print.progress}%"></span></div><span class="job-pct">${print.progress}%</span></div></div>`
 		: `<div class="job-side"><span class="details-link">Details ›</span></div>`;
@@ -119,7 +204,8 @@ function renderMyPrintRow(print: MyPrint, selectedId: string | null): string {
   <div class="job-badges">${badges}</div>
   <div class="job-info">
     <p class="job-title">${esc(print.title)} · ${esc(print.ref)}</p>
-    <p class="job-meta${print.status === 'ready' ? ' green' : ''}">${esc(myPrintMeta(print))}</p>
+    <p class="job-meta${print.status === 'ready' || print.status === 'picked_up' ? ' green' : ''}">${esc(myPrintMeta(print))}</p>
+    ${renderStatusBar(print, true)}
   </div>
   ${side}
 </button>`;
@@ -137,60 +223,66 @@ function renderMyPrintsSection(prints: MyPrint[], selectedId: string | null): st
 function renderBanner(print: MyPrint): string {
 	switch (print.status) {
 		case 'submitted':
-			return `<div class="banner banner-green" role="status">The print server received “${esc(print.title)}”.</div>`;
+			return `<div class="banner banner-green" role="status">✓ Confirmed — “${esc(print.title)}” is queued for server slicing.${print.email ? ` Updates will go to ${esc(print.email)}.` : ''}</div>`;
+		case 'slicing':
+			return `<div class="banner banner-neutral" role="status">Slicing “${esc(print.title)}” on the server with Orca Slicer.</div>`;
 		case 'printing':
-			return `<div class="banner banner-neutral" role="status">Your print started at ${esc(print.startedAt)} on ${esc(print.printer)}.</div>`;
+			return `<div class="banner banner-neutral" role="status">Your print started${print.startedAt ? ` at ${esc(print.startedAt)}` : ''} on ${esc(print.printer)}.</div>`;
 		case 'ready':
-			return `<div class="banner banner-green" role="status">Your print “${esc(print.title)}” is ready for pickup at The Hive — ${esc(print.cubby)}.</div>`;
+			return `<div class="banner banner-green" role="status">Your print “${esc(print.title)}” is ready for pickup at The Hive${print.cubby ? ` — ${esc(print.cubby)}` : ''}.</div>`;
+		case 'picked_up':
+			return `<div class="banner banner-green" role="status">“${esc(print.title)}” has been picked up.</div>`;
+		case 'failed':
+			return `<div class="banner banner-red" role="status">“${esc(print.title)}” failed.${print.sliceError ? ` ${esc(print.sliceError)}` : ' Please review settings and submit again.'}</div>`;
 		case 'canceled':
 			return `<div class="banner banner-red" role="status">Your print request for “${esc(print.title)}” was canceled. You can submit it again any time.</div>`;
 		default:
-			return `<div class="banner banner-green" role="status">✓ Email confirmed — “${esc(print.title)}” was added to the queue. Updates will be emailed to ${esc(print.email)}.</div>`;
+			return `<div class="banner banner-green" role="status">✓ Sliced &amp; queued — “${esc(print.title)}” was added to the queue.${print.email ? ` Updates will be emailed to ${esc(print.email)}.` : ''}</div>`;
 	}
-}
-
-const STEP_LABELS = ['Confirmed', 'Sliced', 'Queued', 'Printing', 'Ready'];
-
-function renderSteps(current: number, canceled = false): string {
-	// current = index of the in-progress step (-2 when all done)
-	const items: string[] = [];
-	STEP_LABELS.forEach((label, i) => {
-		if (i > 0) items.push(`<li class="step-connector${current === -2 || i <= current ? ' done' : ''}" aria-hidden="true"></li>`);
-		let cls = 'step';
-		let circle = `${i + 1}`;
-		if (i < current || current === -2) {
-			cls += ' done';
-			circle = '✓';
-		} else if (i === current) {
-			cls += canceled ? ' canceled' : ' current';
-			if (canceled) circle = '✕';
-		}
-		items.push(`<li class="${cls}"><span class="step-circle">${circle}</span><span class="step-label">${label}</span></li>`);
-	});
-	return `<ol class="steps">${items.join('')}</ol>`;
 }
 
 function statusBadge(print: MyPrint): string {
 	switch (print.status) {
 		case 'submitted':
-			return '<span class="badge badge-green">Submitted</span>';
+			return '<span class="badge badge-green">Confirmed</span>';
+		case 'slicing':
+			return '<span class="badge badge-amber">Slicing</span>';
 		case 'printing':
 			return `<span class="badge badge-amber">Printing · ${print.progress}%</span>`;
 		case 'ready':
-			return `<span class="badge badge-green">✓ Ready for pickup</span>`;
+			return '<span class="badge badge-green">✓ Ready for pickup</span>';
+		case 'picked_up':
+			return '<span class="badge badge-green">✓ Picked up</span>';
+		case 'failed':
+			return '<span class="badge badge-red">Failed</span>';
 		case 'canceled':
-			return `<span class="badge badge-gray" style="background:var(--red-soft);color:var(--red)">Canceled</span>`;
+			return '<span class="badge badge-red">Canceled</span>';
 		default:
-			return `<span class="badge badge-green">Queued · #${print.queuePosition}</span>`;
+			return `<span class="badge badge-green">Queued${print.queuePosition ? ` · #${print.queuePosition}` : ''}</span>`;
 	}
 }
 
 function renderPanelBody(print: MyPrint): string {
-	if (print.status === 'submitted') {
-		return '<p class="panel-note">Your files and print settings have been saved. Live print status is currently unavailable.</p>';
+	const statusBar = renderStatusBar(print);
+	if (print.status === 'submitted' || print.status === 'slicing') {
+		const heading = print.status === 'slicing' ? 'Slicing on server with Orca Slicer' : 'Confirmed — waiting for server slicer';
+		const detail =
+			print.status === 'slicing'
+				? 'Generating machine G-code and print duration estimate for printer scheduling.'
+				: 'Your model files and settings are saved. The slicing worker will prepare your G-code next.';
+		return `${statusBar}
+<div class="slice-box">
+  <p class="box-title">${heading}</p>
+  <p>${detail}</p>
+  <p>${esc(print.profileName)} profile · ${esc(print.material)} ${esc(print.color)}${print.estTime && print.estTime !== '—' ? ` · Est. ${esc(print.estTime)}` : ''}</p>
+</div>
+<div class="panel-actions">
+  <a class="button primary" href="/submit">Submit another print</a>
+  <a class="button secondary" href="/">Back to queue</a>
+</div>`;
 	}
 	if (print.status === 'printing') {
-		return `${renderSteps(3)}
+		return `${statusBar}
 <div class="camera" aria-label="Live camera placeholder">
   <span class="camera-label">Live camera · ${esc(print.printer)}</span>
   <span class="camera-live">● LIVE</span>
@@ -201,28 +293,37 @@ function renderPanelBody(print: MyPrint): string {
   <div class="tele-card"><span>Progress</span><strong>${print.progress}%</strong></div>
   <div class="tele-card"><span>Nozzle</span><strong>220°C</strong></div>
   <div class="tele-card"><span>Bed</span><strong>65°C</strong></div>
-  <div class="tele-card"><span>Est. ready</span><strong>${esc(print.estReady)}</strong></div>
+  <div class="tele-card"><span>Est. ready</span><strong>${esc(print.estReady || '—')}</strong></div>
 </div>
-<p class="panel-note">Printer status updates every 10 seconds. You’ll get an email when your print is ready.</p>
-<button type="button" class="button demo" disabled title="The attendant (operator) screens are out of scope for this prototype">Demo: print finishes → see the attendant’s screen</button>
+<p class="panel-note">Printer status updates every 15 seconds. You’ll get an email when your print is ready.</p>
+<button type="button" class="button demo" disabled title="Use the Operator Dashboard to clear finished plates">Demo: print finishes → see the attendant’s screen</button>
 <button type="button" class="button demo" data-action="demo-ready">Demo: skip to “ready for pickup”</button>`;
 	}
-	if (print.status === 'ready') {
-		return `${renderSteps(-2)}
+	if (print.status === 'ready' || print.status === 'picked_up') {
+		return `${statusBar}
 <div class="pickup-box">
-  <p class="box-title">Where to pick up your part</p>
-  <p>• Location: The Hive — 3D print pickup shelf, ${esc(print.cubby)}</p>
-  <p>• Your bag is tagged ${esc(print.ref)} (${esc(print.email)})</p>
-  <p>• Print time: ${esc(print.estTime)} · ${esc(print.material)} ${esc(print.color)}</p>
+  <p class="box-title">${print.status === 'picked_up' ? 'Print picked up' : 'Where to pick up your part'}</p>
+  <p>• Location: The Hive — 3D print pickup shelf${print.cubby ? `, ${esc(print.cubby)}` : ''}</p>
+  <p>• Tagged ${esc(print.ref)}${print.email ? ` (${esc(print.email)})` : ''}</p>
+  <p>• ${print.estTime && print.estTime !== '—' ? `Print time: ${esc(print.estTime)} · ` : ''}${esc(print.material)} ${esc(print.color)}</p>
 </div>
 <div class="panel-actions">
   <a class="button primary" href="/submit">Submit another print</a>
   <a class="button secondary" href="/">Back to queue</a>
+</div>`;
+	}
+	if (print.status === 'failed') {
+		return `${statusBar}
+<div class="banner banner-red" role="status">
+  ${print.sliceError ? esc(print.sliceError) : 'This print could not be completed. Adjust settings or inspect your model and try again.'}
 </div>
-<p class="panel-note">End of the student flow. Restart from “Queue (home)”.</p>`;
+<div class="panel-actions">
+  <a class="button primary" href="/submit">Submit a revised print</a>
+  <a class="button secondary" href="/">Back to queue</a>
+</div>`;
 	}
 	if (print.status === 'canceled') {
-		return `${renderSteps(2, true)}
+		return `${statusBar}
 <div class="slice-box">
   <p class="box-title">Print request canceled</p>
   <p>“${esc(print.title)}” ${esc(print.ref)} was removed from the queue. Nothing was printed and no charge applies.</p>
@@ -232,12 +333,12 @@ function renderPanelBody(print: MyPrint): string {
   <a class="button secondary" href="/">Back to queue</a>
 </div>`;
 	}
-	return `${renderSteps(2)}
+	return `${statusBar}
 <div class="why-box">
   <p class="box-title">Why your print is in this spot</p>
-  <p>• Shares a build plate with “Cable clip ×2” — both are ${esc(print.material)} ${esc(print.color)}, so they print together (FR-11).</p>
-  <p>• Est. finish ${esc(print.estReady)} is inside the 2–6 PM staffed shift, so an attendant can remove it (FR-10).</p>
-  <p>• Order uses each job’s priority plus time waiting in the queue (FR-17).</p>
+  <p>• Batches with compatible ${esc(print.material)} ${esc(print.color)} parts share a build plate when bed space allows (FR-11).</p>
+  <p>• Scheduled inside staffed HIVE shifts so an attendant can clear the bed when finished (FR-10).</p>
+  <p>• Order uses submission priority plus time waiting in the queue (FR-17).</p>
 </div>
 <div class="slice-box">
   <p class="box-title">Slicing result</p>
@@ -265,7 +366,7 @@ function renderEmptyPanel(): string {
 <div class="panel-title-row"><h2 class="panel-title">No print yet</h2></div>
 <div class="slice-box">
   <p class="box-title">Nothing in your queue</p>
-  <p>Submit a print and it will show up here — queued, then printing, then ready for pickup.</p>
+  <p>Submit a print and it will show up here — confirmed, sliced, queued, printing, then ready for pickup.</p>
 </div>
 <div class="panel-actions">
   <a class="button primary" href="/submit">Submit a print</a>
@@ -273,11 +374,135 @@ function renderEmptyPanel(): string {
 </div>`;
 }
 
-// ---------- state ----------
+// ---------- live sync + state ----------
 
 let selectedRef: string | null = null;
+const demoTouched = new Set<string>();
+
+function formatDurationSeconds(seconds: number | null | undefined): string {
+	if (typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds <= 0) return '—';
+	const totalMinutes = Math.max(1, Math.round(seconds / 60));
+	const hours = Math.floor(totalMinutes / 60);
+	const mins = totalMinutes % 60;
+	if (!hours) return `${totalMinutes} min`;
+	return mins ? `${hours} h ${mins} m` : `${hours} h`;
+}
+
+function formatTimeLabel(iso: string | null | undefined): string {
+	if (!iso) return '';
+	const date = new Date(iso);
+	if (Number.isNaN(date.getTime())) return '';
+	return new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' }).format(date);
+}
+
+function isLoopbackHost(host: string): boolean {
+	return host === 'localhost' || host === '127.0.0.1';
+}
+
+function apiBaseUrl(): string {
+	const configured =
+		typeof import.meta !== 'undefined' && import.meta.env
+			? import.meta.env.PUBLIC_PRINT_API_URL ?? import.meta.env.PUBLIC_API_BASE_URL
+			: undefined;
+	const hostname = typeof window !== 'undefined' ? window.location.hostname : 'localhost';
+	const resolved = resolveApiBase(configured, hostname);
+	try {
+		const parsed = new URL(resolved);
+		if (isLoopbackHost(parsed.hostname) && isLoopbackHost(hostname)) {
+			parsed.hostname = hostname;
+		}
+		return parsed.toString().replace(/\/$/, '');
+	} catch {
+		return resolved;
+	}
+}
+
+interface ServerPrintRecord {
+	id: string;
+	title: string;
+	email: string;
+	status: MyPrintStatus;
+	slice_status: string | null;
+	slice_error: string | null;
+	profile_name: string;
+	material: string;
+	color: string;
+	printer: string;
+	cubby: string;
+	progress: number;
+	est_duration_seconds: number | null;
+	part_count: number;
+	total_copies: number;
+	started_at: string | null;
+	finished_at: string | null;
+	created_at: string;
+}
+
+function mergeServerPrints(local: MyPrint[], server: ServerPrintRecord[]): MyPrint[] {
+	const localById = new Map(local.map((item) => [item.ref, item]));
+	const merged: MyPrint[] = [];
+	const seenIds = new Set<string>();
+
+	for (const srv of server) {
+		seenIds.add(srv.id);
+		const existing = localById.get(srv.id);
+		if (existing && demoTouched.has(srv.id)) {
+			merged.push(existing);
+			continue;
+		}
+		const createdMs = Date.parse(srv.created_at);
+		merged.push({
+			title: srv.title,
+			ref: srv.id,
+			email: srv.email,
+			profileName: srv.profile_name,
+			material: srv.material,
+			color: srv.color,
+			printer: srv.printer,
+			estTime: formatDurationSeconds(srv.est_duration_seconds),
+			status: srv.status,
+			progress: srv.progress,
+			queuePosition: existing?.queuePosition ?? 0,
+			startedAt: formatTimeLabel(srv.started_at) || existing?.startedAt || '',
+			estReady: existing?.estReady ?? '',
+			finishedAt: formatTimeLabel(srv.finished_at) || existing?.finishedAt || '',
+			cubby: srv.cubby || existing?.cubby || '',
+			submittedAt: Number.isFinite(createdMs) ? createdMs : existing?.submittedAt ?? Date.now(),
+			sliceStatus: srv.slice_status,
+			sliceError: srv.slice_error,
+			partCount: srv.part_count,
+			totalCopies: srv.total_copies,
+		});
+	}
+
+	for (const item of local) {
+		if (!seenIds.has(item.ref)) merged.push(item);
+	}
+	return merged;
+}
+
+async function refreshFromBackend(): Promise<void> {
+	const local = loadMyPrints();
+	const ids = local.map((item) => item.ref).filter((ref) => UUID_RE.test(ref)).slice(0, 25);
+	const query = ids.length ? `?ids=${encodeURIComponent(ids.join(','))}` : '';
+	try {
+		const res = await fetch(`${apiBaseUrl()}/api/my-prints${query}`, {
+			credentials: 'include',
+			cache: 'no-store',
+		});
+		if (!res.ok) return;
+		const payload = (await res.json()) as { prints?: ServerPrintRecord[] };
+		if (!Array.isArray(payload.prints)) return;
+		const merged = mergeServerPrints(loadMyPrints(), payload.prints);
+		saveMyPrints(merged);
+		render(merged);
+	} catch {
+		/* Keep localStorage view if backend is unreachable. */
+	}
+}
 
 function advance(prints: MyPrint[], ref: string, patch: Partial<MyPrint>): void {
+	demoTouched.add(ref);
 	const next = prints.map((p) => (p.ref === ref ? { ...p, ...patch } : p));
 	saveMyPrints(next);
 	selectedRef = ref;
@@ -286,7 +511,7 @@ function advance(prints: MyPrint[], ref: string, patch: Partial<MyPrint>): void 
 
 function render(prints: MyPrint[]): void {
 	if (!selectedRef || !prints.some((p) => p.ref === selectedRef)) {
-		selectedRef = prints.length ? prints[prints.length - 1]!.ref : null;
+		selectedRef = prints.length ? prints[0]!.ref : null;
 	}
 	const selected = prints.find((p) => p.ref === selectedRef) ?? null;
 
@@ -352,6 +577,10 @@ function estReadyFromNow(print: MyPrint): string {
 function init(): void {
 	if (typeof document === 'undefined' || !document.getElementById('my-print')) return; // not the my-prints page (e.g. imported by /submit)
 	render(loadMyPrints());
+	void refreshFromBackend();
+	window.setInterval(() => {
+		void refreshFromBackend();
+	}, 15_000);
 }
 
 init();

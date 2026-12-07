@@ -136,7 +136,7 @@ export async function parseModelFile(blob: Blob, name: string, triangle?: (verti
 /** Retain all source triangles. Small files never allocate the maximum mesh budget. */
 export async function readFullMesh(file: Blob, name: string, limits: Limits) {
   if (!(file instanceof Blob) || file.size > MAX_FILE_SIZE)
-    throw new PreviewError('mesh_limit', 'Choose a model file up to 50 MB.');
+    throw new PreviewError('mesh_limit', 'Choose a model file up to 500 MB.');
   const chunks: Float32Array[] = [];
   let chunk = new Float32Array(32768 * 9), used = 0;
   const info = await parseModelFile(file, name, (vertices, index) => {

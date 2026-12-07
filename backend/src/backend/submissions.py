@@ -29,13 +29,14 @@ from starlette.datastructures import UploadFile
 from .db import get_database_config, open_db
 from .member_auth import get_current_member
 from .member_auth import router as auth_router
+from .my_prints_api import router as my_prints_router
 from .operator_api import SESSION_COOKIE, seed_operator_defaults
 from .operator_api import router as operator_router
 from .operator_settings import router as settings_router
 from .operator_settings import seed_material_defaults
 
 MAX_FILES = 10
-MAX_FILE_BYTES = 50 * 1024 * 1024
+MAX_FILE_BYTES = 500 * 1024 * 1024
 MAX_METADATA_BYTES = 32 * 1024
 MAX_REQUEST_BYTES = MAX_FILES * MAX_FILE_BYTES + 256 * 1024
 LOG = logging.getLogger(__name__)
@@ -218,6 +219,7 @@ def create_app() -> FastAPI:
     app.include_router(operator_router)
     app.include_router(auth_router)
     app.include_router(settings_router)
+    app.include_router(my_prints_router)
 
     @app.post("/api/prints", response_model=Receipt, status_code=201)
     async def submit_print(request: Request) -> Receipt:
@@ -283,7 +285,7 @@ def create_app() -> FastAPI:
                 if not upload.size:
                     raise HTTPException(422, "Upload non-empty model files.")
                 if upload.size > MAX_FILE_BYTES:
-                    raise HTTPException(413, "Each model must be 50 MB or smaller.")
+                    raise HTTPException(413, "Each model must be 500 MB or smaller.")
             try:
                 return await run_in_threadpool(
                     store_submission, database_url, details, files, auth_token, member_id

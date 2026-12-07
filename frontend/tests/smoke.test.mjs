@@ -4,7 +4,7 @@ import test from "node:test";
 
 import { MAX_FILE_SIZE, MAX_BATCH_SIZE, canContinue, validateFiles, formatMiB } from "../src/scripts/file-validation.js";
 import { PROFILES, MATERIALS, defaultPartSettings, resolvePartSettings, partScale, partSupportAngle } from "../src/scripts/print-settings.ts";
-import { parseEstMinutes } from "../src/scripts/queue-page.ts";
+import { PRINT_STATUS_STEPS, getPrintStatusSteps, parseEstMinutes, renderStatusBar } from "../src/scripts/queue-page.ts";
 import { resolveApiBase, shouldRedirectUnauthorized } from "../src/scripts/operator-api-base.ts";
 import { accountDisplayName, afterSignIn, hiveSignInDestination } from "../src/scripts/auth-api.ts";
 import { failureReasonLabel, printerProgressPercent, printerStateLabel } from "../src/scripts/operator-ui.ts";
@@ -152,7 +152,7 @@ test("unsupported, oversized, empty and over-batch files produce separate errors
 	assert.equal(unsupported.ok, false);
 	assert.match(unsupported.error, /unsupported format/);
 	assert.equal(oversized.ok, false);
-	assert.match(oversized.error, /larger than 50 MB/);
+	assert.match(oversized.error, /larger than 500 MB/);
 	assert.equal(empty.ok, false);
 	assert.match(empty.error, /empty/);
 	assert.equal(tooMany.ok, false);
@@ -212,4 +212,57 @@ test("est. time strings parse to minutes, including minutes-only formats", () =>
 	assert.equal(parseEstMinutes("1 h 5 m"), 65);
 	assert.equal(parseEstMinutes("—"), null);
 	assert.equal(parseEstMinutes(""), null);
+});
+
+test("S5 my-prints shipping status bar covers all lifecycle states", () => {
+	assert.deepEqual([...PRINT_STATUS_STEPS], ["Confirmed", "Sliced", "Queued", "Printing", "Ready"]);
+
+	assert.deepEqual(
+		getPrintStatusSteps("submitted").map((s) => s.state),
+		["done", "current", "upcoming", "upcoming", "upcoming"],
+	);
+	assert.deepEqual(
+		getPrintStatusSteps("slicing").map((s) => s.state),
+		["done", "current", "upcoming", "upcoming", "upcoming"],
+	);
+	assert.deepEqual(
+		getPrintStatusSteps("queued").map((s) => s.state),
+		["done", "done", "current", "upcoming", "upcoming"],
+	);
+	assert.deepEqual(
+		getPrintStatusSteps("printing").map((s) => s.state),
+		["done", "done", "done", "current", "upcoming"],
+	);
+	assert.deepEqual(
+		getPrintStatusSteps("ready").map((s) => s.state),
+		["done", "done", "done", "done", "done"],
+	);
+	assert.deepEqual(
+		getPrintStatusSteps("picked_up").map((s) => s.state),
+		["done", "done", "done", "done", "done"],
+	);
+	assert.deepEqual(
+		getPrintStatusSteps("failed", "failed").map((s) => s.state),
+		["done", "failed", "upcoming", "upcoming", "upcoming"],
+	);
+	assert.deepEqual(
+		getPrintStatusSteps("failed", "ready").map((s) => s.state),
+		["done", "done", "done", "failed", "upcoming"],
+	);
+	assert.deepEqual(
+		getPrintStatusSteps("canceled", "ready").map((s) => s.state),
+		["done", "done", "canceled", "upcoming", "upcoming"],
+	);
+
+	const queuedHtml = renderStatusBar({ status: "queued" });
+	assert.match(queuedHtml, /aria-current="step"/);
+	assert.match(queuedHtml, /✓/);
+	assert.match(queuedHtml, /Queued/);
+	assert.doesNotMatch(queuedHtml, /sr-only/);
+
+	const compactFailed = renderStatusBar({ status: "failed", sliceStatus: "failed" }, true);
+	assert.match(compactFailed, /steps-compact/);
+	assert.match(compactFailed, /sr-only/);
+	assert.match(compactFailed, /title="/);
+	assert.match(compactFailed, /✕/);
 });
