@@ -313,3 +313,96 @@ def test_operator_refresh_and_dispatch_pending_endpoints(operator_db, monkeypatc
         assert len(res["results"]) == 1
         assert res["results"][0]["status"] == "acknowledged"
         assert dispatched == [("hold", {})]
+
+
+def test_create_printer_with_connection_and_dashboard_summary(operator_db, monkeypatch):
+    monkeypatch.setattr(
+        printer_gateway,
+        "refresh_printer",
+        lambda *args, **kwargs: None,
+    )
+    monkeypatch.setattr(
+        printer_gateway,
+        "refresh_all_printers",
+        lambda *args, **kwargs: {},
+    )
+
+    with TestClient(create_app(), base_url="http://testserver") as client:
+        headers = _login(client)
+
+        # Invalid connection config -> 422 and no orphan printer row created
+        bad = client.post(
+            "/api/operator/printers",
+            headers=headers,
+            json={
+                "id": "orphan-test",
+                "display_name": "Orphan Test",
+                "manufacturer": "Prusa Research",
+                "connection": {
+                    "provider": "prusa_link",
+                    "transport": "direct",
+                    "config": {},
+                    "credentials": {},
+                },
+            },
+        )
+        assert bad.status_code == 422
+        with open_db(operator_db) as db:
+            assert (
+                db.execute(
+                    "SELECT 1 FROM printers WHERE id = 'orphan-test'"
+                ).fetchone()
+                is None
+            )
+
+        created = client.post(
+            "/api/operator/printers",
+            headers=headers,
+            json={
+                "id": "one",
+                "display_name": "Prusa Core ONE (one)",
+                "model_key": "prusa-core-one+",
+                "manufacturer": "Prusa Research",
+                "build_width_mm": 250,
+                "build_depth_mm": 220,
+                "build_height_mm": 270,
+                "connection": {
+                    "provider": "prusa_link",
+                    "transport": "direct",
+                    "config": {"base_url": "http://172.20.10.9", "auth_type": "api_key"},
+                    "credentials": {"api_key": "secret-live-key"},
+                },
+            },
+        )
+        assert created.status_code == 201
+        printer = created.json()["printer"]
+        assert printer["id"] == "one"
+        assert printer["connection"] == {
+            "provider": "prusa_link",
+            "transport": "direct",
+            "enabled": True,
+        }
+        assert "secret-live-key" not in json.dumps(created.json())
+
+        # Duplicate ID -> 409
+        dup = client.post(
+            "/api/operator/printers",
+            headers=headers,
+            json={
+                "id": "one",
+                "display_name": "Duplicate",
+                "manufacturer": "Prusa Research",
+            },
+        )
+        assert dup.status_code == 409
+
+        # Appears in both /api/operator/printers and /api/operator/dashboard
+        printers_list = client.get("/api/operator/printers").json()["printers"]
+        one = next(p for p in printers_list if p["id"] == "one")
+        assert one["connection"]["provider"] == "prusa_link"
+        assert "secret-live-key" not in json.dumps(printers_list)
+
+        dash_printers = client.get("/api/operator/dashboard").json()["printers"]
+        dash_one = next(p for p in dash_printers if p["id"] == "one")
+        assert dash_one["connection"]["provider"] == "prusa_link"
+        assert "secret-live-key" not in json.dumps(dash_printers)

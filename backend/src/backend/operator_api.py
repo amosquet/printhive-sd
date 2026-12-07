@@ -8,6 +8,7 @@ import hmac
 import json
 import logging
 import os
+import re
 import secrets
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any, Literal
@@ -193,6 +194,40 @@ class PrinterConnectionRequest(BaseModel):
     credentials: dict[str, Any] = Field(default_factory=dict)
     enabled: bool = True
     preserve_credentials: bool = False
+
+
+class CreatePrinterRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    id: str | None = Field(default=None, max_length=64)
+    display_name: Annotated[
+        str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)
+    ]
+    model_key: Annotated[
+        str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)
+    ] = "custom"
+    manufacturer: Annotated[
+        str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)
+    ]
+    build_width_mm: float = Field(default=250.0, gt=0, le=2000)
+    build_depth_mm: float = Field(default=220.0, gt=0, le=2000)
+    build_height_mm: float = Field(default=270.0, gt=0, le=2000)
+    connection: PrinterConnectionRequest | None = None
+
+
+_PRINTER_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._+-]{0,63}$")
+
+
+def _resolve_printer_id(raw_id: str | None, display_name: str) -> str:
+    if raw_id is not None and raw_id.strip():
+        candidate = raw_id.strip().lower()
+    else:
+        candidate = re.sub(r"[^a-z0-9]+", "-", display_name.lower()).strip("-")
+    if not candidate or not _PRINTER_ID_RE.match(candidate):
+        raise HTTPException(
+            422,
+            "Printer ID must start with a letter or digit and use only a-z, 0-9, ., _, +, or -.",
+        )
+    return candidate
 
 
 class EdgeTelemetryRequest(BaseModel):
@@ -397,21 +432,24 @@ def logout(
 def _printer_rows(db) -> list[dict[str, Any]]:
     rows = _dicts(
         db.execute(
-            """SELECT id,
-                      name AS display_name,
-                      manufacturer,
-                      bed_x_mm AS build_width_mm,
-                      bed_y_mm AS build_depth_mm,
-                      bed_z_mm AS build_height_mm,
-                      status AS state,
-                      held,
-                      bed_clear AS bed_cleared,
-                      active_batch_id AS current_plate_id,
-                      relay_connected,
-                      progress_pct,
-                      telemetry,
-                      last_telemetry_at,
-                      version,
+            """SELECT printers.id,
+                      printers.name AS display_name,
+                      printers.manufacturer,
+                      printers.bed_x_mm AS build_width_mm,
+                      printers.bed_y_mm AS build_depth_mm,
+                      printers.bed_z_mm AS build_height_mm,
+                      printers.status AS state,
+                      printers.held,
+                      printers.bed_clear AS bed_cleared,
+                      printers.active_batch_id AS current_plate_id,
+                      printers.relay_connected,
+                      printers.progress_pct,
+                      printers.telemetry,
+                      printers.last_telemetry_at,
+                      printers.version,
+                      pc.provider AS connection_provider,
+                      pc.transport AS connection_transport,
+                      pc.enabled AS connection_enabled,
                       (SELECT cb.title FROM dispatch_batches cb
                         WHERE cb.id = printers.active_batch_id) AS current_job_title,
                       (SELECT cb.material FROM dispatch_batches cb
@@ -429,7 +467,8 @@ def _printer_rows(db) -> list[dict[str, Any]]:
                         WHERE lb.printer_id = printers.id AND lb.state = 'completed'
                         ORDER BY lb.finished_at DESC LIMIT 1) AS last_job_finished_at
                FROM printers
-               ORDER BY name"""
+               LEFT JOIN printer_connections pc ON pc.printer_id = printers.id
+               ORDER BY printers.name"""
         )
     )
     for row in rows:
@@ -437,6 +476,18 @@ def _printer_rows(db) -> list[dict[str, Any]]:
         row["bed_cleared"] = bool(row["bed_cleared"])
         row["relay_connected"] = bool(row["relay_connected"])
         row["telemetry"] = _json_load(row["telemetry"], {})
+        provider = row.pop("connection_provider")
+        transport = row.pop("connection_transport")
+        enabled = row.pop("connection_enabled")
+        row["connection"] = (
+            {
+                "provider": provider,
+                "transport": transport,
+                "enabled": bool(enabled),
+            }
+            if provider
+            else None
+        )
     return rows
 
 
@@ -539,6 +590,90 @@ def printers(
     _refresh_configured_printers(db_url, auth_token)
     with open_db(db_url, auth_token=auth_token) as db:
         return {"printers": _printer_rows(db), "server_time": _utc_iso()}
+
+
+@router.post("/operator/printers", status_code=201)
+def create_printer(
+    payload: CreatePrinterRequest,
+    request: Request,
+    operator: Annotated[dict[str, Any], Depends(mutation_operator)],
+) -> dict[str, Any]:
+    from .printer_gateway import refresh_printer, upsert_connection_spec
+    from .printers import (
+        PrinterConfigError,
+        PrinterConnectionSpec,
+        validate_connection_spec,
+    )
+
+    printer_id = _resolve_printer_id(payload.id, payload.display_name)
+    spec: PrinterConnectionSpec | None = None
+    if payload.connection is not None:
+        spec = PrinterConnectionSpec(
+            printer_id=printer_id,
+            provider=payload.connection.provider,
+            transport=payload.connection.transport,
+            config=payload.connection.config,
+            credentials=payload.connection.credentials,
+            enabled=payload.connection.enabled,
+        )
+        try:
+            validate_connection_spec(spec)
+        except PrinterConfigError as error:
+            raise HTTPException(422, str(error)) from error
+
+    db_url, auth_token = _database_config(request)
+    now_iso = _utc_iso()
+    with open_db(db_url, auth_token=auth_token) as db:
+        existing = db.execute(
+            "SELECT 1 FROM printers WHERE id = ?", (printer_id,)
+        ).fetchone()
+        if existing is not None:
+            raise HTTPException(409, "A printer with this ID already exists.")
+        db.execute(
+            """INSERT INTO printers
+                   (id, name, model_key, manufacturer, bed_x_mm, bed_y_mm, bed_z_mm, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                printer_id,
+                payload.display_name,
+                payload.model_key,
+                payload.manufacturer,
+                payload.build_width_mm,
+                payload.build_depth_mm,
+                payload.build_height_mm,
+                now_iso,
+            ),
+        )
+        db.execute(
+            """INSERT INTO audit_events
+                   (member_id, event_type, entity_type, entity_id, details, created_at)
+               VALUES (?, 'printer_created', 'printer', ?, ?, ?)""",
+            (
+                operator["id"],
+                printer_id,
+                json.dumps(
+                    {
+                        "display_name": payload.display_name,
+                        "provider": spec.provider if spec else None,
+                    }
+                ),
+                now_iso,
+            ),
+        )
+
+    if spec is not None:
+        upsert_connection_spec(spec, db_url, auth_token=auth_token)
+        try:
+            refresh_printer(printer_id, db_url, auth_token=auth_token)
+        except Exception:
+            LOG.debug("initial refresh failed for %s", printer_id, exc_info=True)
+
+    with open_db(db_url, auth_token=auth_token) as db:
+        printer = next(
+            (row for row in _printer_rows(db) if row["id"] == printer_id),
+            None,
+        )
+    return {"printer": printer}
 
 
 @router.get("/operator/clearance-tasks/{plate_id}")
