@@ -131,10 +131,14 @@ import OperatorLayout from "../../layouts/OperatorLayout.astro";
 						<div class="filament-summary">
 							<div class="summary-stat">
 								<span class="summary-label">Filament</span>
-								<strong id="filament-grams">— g</strong>
-								<span id="filament-meters" class="operator-muted">— m</span>
-								<span id="filament-support-note" class="operator-muted"></span>
-								<span id="filament-source" class="summary-source"></span>
+								<div class="filament-primary">
+									<strong id="filament-grams">— g</strong>
+									<span id="filament-meters" class="operator-muted">— m</span>
+								</div>
+								<div class="filament-sub">
+									<span id="filament-support-note" class="operator-muted"></span>
+									<span id="filament-source" class="summary-source"></span>
+								</div>
 							</div>
 							<div class="summary-stat">
 								<span class="summary-label">Material</span>
@@ -197,13 +201,13 @@ import OperatorLayout from "../../layouts/OperatorLayout.astro";
 							</div>
 							<label class="mod-note-label">
 								<span>Operator note (optional)</span>
-								<textarea id="mod-note" rows="2" maxlength="2000" placeholder="Note visible to student on approval…"></textarea>
+								<textarea id="mod-note" rows="1" maxlength="2000" placeholder="Note visible to student on approval…"></textarea>
 							</label>
 						</div>
 
 						<div class="screening-actions">
 							<button type="button" id="approve-btn" class="button primary">Add to queue</button>
-							<button type="button" id="reject-open-btn" class="button danger">Reject with message</button>
+							<button type="button" id="reject-open-btn" class="button danger">Reject…</button>
 							<span id="action-feedback" class="operator-muted" aria-live="polite"></span>
 						</div>
 					</aside>
