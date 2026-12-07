@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
+from hashlib import sha256
+from pathlib import Path
 from typing import Annotated, Any, Literal
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from . import printer_gateway
 from .db import open_db
 from .operator_api import (
     _database_config,
@@ -21,6 +25,7 @@ from .operator_api import (
     mutation_operator,
 )
 from .operator_settings import _list_materials_with_colors, resolve_color_code
+from .printers.base import PrinterConfigError, PrinterError
 
 router = APIRouter(prefix="/api", tags=["operator-approvals"])
 
@@ -69,6 +74,13 @@ class RejectSubmissionRequest(BaseModel):
         if not cleaned:
             raise ValueError("Rejection message cannot be blank.")
         return cleaned
+
+
+class DispatchSubmissionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    printer_id: str = Field(..., min_length=1, max_length=128)
+    start_print: bool = True
 
 
 def _color_lookup(materials: list[dict[str, Any]]) -> dict[tuple[str, str], str]:
@@ -239,6 +251,7 @@ def list_approvals(
     _operator: Annotated[dict[str, Any], Depends(current_operator)],
     status: Literal["pending", "approved", "rejected", "all"] = Query(default="pending"),
 ) -> dict[str, Any]:
+
     db_url, auth_token = _database_config(request)
     with open_db(db_url, auth_token=auth_token) as db:
         materials = _list_materials_with_colors(db)
@@ -285,6 +298,7 @@ def get_approval_detail(
     request: Request,
     _operator: Annotated[dict[str, Any], Depends(current_operator)],
 ) -> dict[str, Any]:
+
     db_url, auth_token = _database_config(request)
     with open_db(db_url, auth_token=auth_token) as db:
         sub = _fetch_submission_detail(db, submission_id)
@@ -305,6 +319,7 @@ def get_approval_part_model(
     request: Request,
     _operator: Annotated[dict[str, Any], Depends(current_operator)],
 ) -> Response:
+
     db_url, auth_token = _database_config(request)
     with open_db(db_url, auth_token=auth_token) as db:
         row = _dict_one(
@@ -335,6 +350,7 @@ def approve_submission(
     request: Request,
     operator: Annotated[dict[str, Any], Depends(mutation_operator)],
 ) -> dict[str, Any]:
+
     db_url, auth_token = _database_config(request)
     now_iso = _utc_iso()
     operator_note = body.operator_note.strip() if body.operator_note else None
@@ -540,6 +556,7 @@ def reject_submission(
     request: Request,
     operator: Annotated[dict[str, Any], Depends(mutation_operator)],
 ) -> dict[str, Any]:
+
     db_url, auth_token = _database_config(request)
     now_iso = _utc_iso()
 
@@ -626,5 +643,199 @@ def reject_submission(
 
     return {
         "submission": updated,
+        "server_time": now_iso,
+    }
+
+
+@router.post("/operator/approvals/{submission_id}/dispatch")
+def dispatch_approved_submission(
+    submission_id: str,
+    body: DispatchSubmissionRequest,
+    request: Request,
+    operator: Annotated[dict[str, Any], Depends(mutation_operator)],
+) -> dict[str, Any]:
+    from .slice_worker import UnsupportedJob, slice_part_for_printer
+
+    db_url, auth_token = _database_config(request)
+    now_iso = _utc_iso()
+
+    with open_db(db_url, auth_token=auth_token) as db:
+        sub = _dict_one(
+            db.execute(
+                """SELECT id, title, email, status, approval_status, created_at
+                   FROM print_submissions
+                   WHERE id = ?""",
+                (submission_id,),
+            )
+        )
+        if sub is None:
+            raise HTTPException(404, "Submission not found.")
+        if sub["approval_status"] != "approved":
+            raise HTTPException(409, "Submission must be approved before dispatching to a printer.")
+
+        printer = _dict_one(
+            db.execute(
+                """SELECT id, name, model_key, status
+                   FROM printers
+                   WHERE id = ?""",
+                (body.printer_id,),
+            )
+        )
+        if printer is None:
+            raise HTTPException(404, "Target printer not found.")
+
+        part = _dict_one(
+            db.execute(
+                """SELECT id, filename, material, color, profile
+                   FROM print_submission_parts
+                   WHERE submission_id = ?
+                   ORDER BY position ASC
+                   LIMIT 1""",
+                (submission_id,),
+            )
+        )
+        if part is None:
+            raise HTTPException(400, "Submission has no parts to print.")
+
+        try:
+            adapter = printer_gateway.get_adapter_for_printer(db, body.printer_id)
+        except PrinterConfigError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+        part_id = str(part["id"])
+        model_key = str(printer["model_key"])
+        slice_row = _dict_one(
+            db.execute(
+                """SELECT id, gcode, duration_s, filament_mm
+                   FROM part_slices
+                   WHERE part_id = ? AND printer_model_key = ? AND status = 'completed'
+                         AND gcode IS NOT NULL""",
+                (part_id, model_key),
+            )
+        )
+        if slice_row is not None and slice_row["gcode"] is not None:
+            slice_id = str(slice_row["id"])
+            gcode_bytes = bytes(slice_row["gcode"])
+            duration_s = float(slice_row["duration_s"] or 0.0)
+            filament_mm = float(slice_row["filament_mm"] or 0.0)
+        else:
+            try:
+                sliced = slice_part_for_printer(db, part_id, model_key)
+            except UnsupportedJob as exc:
+                raise HTTPException(400, str(exc)) from exc
+            except Exception as exc:
+                raise HTTPException(502, f"Slicing failed: {exc}") from exc
+            gcode_bytes = bytes(sliced["gcode"])
+            duration_s = float(sliced["duration_s"])
+            filament_mm = float(sliced["filament_mm"])
+            latest_slice = _dict_one(
+                db.execute(
+                    "SELECT id FROM part_slices WHERE part_id = ? AND printer_model_key = ?",
+                    (part_id, model_key),
+                )
+            )
+            slice_id = str(latest_slice["id"]) if latest_slice else None
+
+        stem = "".join(
+            ch if (ch.isalnum() or ch in ("-", "_")) else "_"
+            for ch in Path(str(part["filename"])).stem
+        ).strip("_") or "print"
+        gcode_filename = f"{stem}_{submission_id[:8]}.gcode"
+
+        try:
+            upload_res = adapter.upload_gcode(
+                gcode_filename, gcode_bytes, start_print=body.start_print
+            )
+        except PrinterError as exc:
+            raise HTTPException(502, f"Printer upload failed: {exc}") from exc
+        finally:
+            close_fn = getattr(adapter, "close", None)
+            if callable(close_fn):
+                close_fn()
+
+        batch_id = str(uuid4())
+        batch_state = "printing" if body.start_print else "ready"
+        sub_status = "printing" if body.start_print else "queued"
+        part_status = "printing" if body.start_print else "queued"
+        db.execute(
+            """INSERT INTO dispatch_batches (
+                   id, printer_id, printer_model_key, title, material, color, profile,
+                   state, initial_priority, duration_s, merged_gcode_sha256,
+                   submitted_at, started_at, created_at, updated_at
+               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)""",
+            (
+                batch_id,
+                body.printer_id,
+                model_key,
+                sub["title"],
+                part["material"],
+                part["color"],
+                part["profile"],
+                batch_state,
+                duration_s,
+                sha256(gcode_bytes).hexdigest(),
+                sub["created_at"],
+                now_iso if body.start_print else None,
+                now_iso,
+                now_iso,
+            ),
+        )
+        db.execute(
+            """INSERT INTO dispatch_batch_items (
+                   batch_id, part_id, copy_index, part_slice_id, width_mm, height_mm, rotated_90
+               ) VALUES (?, ?, 0, ?, 0, 0, 0)""",
+            (batch_id, part_id, slice_id),
+        )
+        db.execute(
+            """UPDATE print_submissions
+               SET status = ?, updated_at = ?
+               WHERE id = ?""",
+            (sub_status, now_iso, submission_id),
+        )
+        db.execute(
+            """UPDATE print_submission_parts
+               SET lifecycle_status = ?, version = version + 1, updated_at = ?
+               WHERE id = ?""",
+            (part_status, now_iso, part_id),
+        )
+        if body.start_print:
+            db.execute(
+                """UPDATE printers
+                   SET status = 'printing', active_batch_id = ?, updated_at = ?
+                   WHERE id = ?""",
+                (batch_id, now_iso, body.printer_id),
+            )
+        db.execute(
+            """INSERT INTO audit_events (
+                   member_id, event_type, entity_type, entity_id, details, created_at
+               ) VALUES (NULL, 'submission_dispatched', 'submission', ?, ?, ?)""",
+            (
+                submission_id,
+                json.dumps(
+                    {
+                        "reviewed_by": operator["display_name"],
+                        "printer_id": body.printer_id,
+                        "batch_id": batch_id,
+                        "remote_path": upload_res.remote_path,
+                        "started": upload_res.started,
+                    }
+                ),
+                now_iso,
+            ),
+        )
+        db.commit()
+        try:
+            printer_gateway.refresh_printer(db, body.printer_id)
+        except PrinterError as exc:
+            logging.getLogger(__name__).warning("Post-dispatch refresh skipped: %s", exc)
+
+    return {
+        "batch_id": batch_id,
+        "printer_id": body.printer_id,
+        "printer_name": printer["name"],
+        "remote_path": upload_res.remote_path,
+        "started": upload_res.started,
+        "duration_s": duration_s,
+        "filament_mm": filament_mm,
         "server_time": now_iso,
     }

@@ -66,6 +66,18 @@ delivery.
 automatically against a temporary local libSQL database initialized from
 `frontend/drizzle/`.
 
+## 3D Printer API Integrations
+
+`src/backend/printers/` provides a unified `PrinterAdapter` contract across four
+printer protocols, configured per printer in `printer_connections` (migration `0003`):
+
+- `prusa_link` (`printers/prusa_link.py`): PrusaLink OpenAPI v1 over LAN (`X-Api-Key` or HTTP Digest auth).
+- `prusa_connect` (`printers/prusa_connect.py`): Prusa Connect cloud API (OAuth2 `client_credentials` with token caching or static Bearer token).
+- `klipper` (`printers/klipper.py`): Moonraker HTTP API (`none`, `X-Api-Key`, or Bearer auth; `/printer/objects/query`, `/server/files/upload`, `/printer/print/*`).
+- `bambu` (`printers/bambu.py`): Supports both Bambu Lab LAN mode (`mode: "lan"`, MQTT/TLS `8883` + Implicit FTPS `990` + port `6000` / RTSPS `322` camera) and Bambu Lab Cloud mode (`mode: "cloud"`, `us.mqtt.bambulab.com:8883` / `cn.mqtt.bambulab.com:8883` using `u_{uid}` + `access_token`, plus `/api/operator/bambu-cloud/login` and `/devices`).
+
+`src/backend/printer_gateway.py` routes each printer either `direct` from the backend or via `edge_tunnel` to `printhive-edge-relay` (`python -m backend.edge_relay --port 9700`, authenticated with `EDGE_RELAY_TOKEN`). Operator endpoints under `/api/operator/printers/{printer_id}/connection`, `/refresh`, and `/dispatch-pending` manage connection specs (with redacted credentials) and on-demand telemetry/command dispatch.
+
 ## Local upload-to-scheduler demo
 
 Set up the submission API first (`backend/.env` and `frontend/.env` with

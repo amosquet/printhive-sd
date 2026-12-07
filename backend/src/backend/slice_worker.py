@@ -11,11 +11,13 @@ import argparse
 import json
 import logging
 import math
+import struct
 import time
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import Any
 from uuid import UUID, uuid4
 
 from dotenv import load_dotenv
@@ -26,7 +28,9 @@ from backend.batching.slicer import (
     MACHINE_PRESETS,
     SliceError,
     SlicerUnavailableError,
+    default_profiles_dir,
     find_orca_slicer,
+    machine_preset_for_printer,
     normalize_printer_name,
     slice_stl,
 )
@@ -90,13 +94,19 @@ def _validate_part(filename: str, settings: dict) -> PartSettings:
     return part
 
 
-def _enqueue_pending_slices(db, printer: str, now_iso: str) -> None:
+def _enqueue_pending_slices(
+    db, printer: str, now_iso: str, *, require_approval: bool = False
+) -> None:
+    approval_clause = "AND s.approval_status = 'approved'" if require_approval else ""
     rows = db.execute(
-        """SELECT p.id
+        f"""SELECT p.id
            FROM print_submission_parts p
+           JOIN print_submissions s ON s.id = p.submission_id
            LEFT JOIN part_slices ps
              ON ps.part_id = p.id AND ps.printer_model_key = ?
-           WHERE ps.id IS NULL""",
+           WHERE ps.id IS NULL
+             AND s.approval_status != 'rejected'
+             {approval_clause}""",
         (printer,),
     ).fetchall()
     for (part_id,) in rows:
@@ -109,6 +119,238 @@ def _enqueue_pending_slices(db, printer: str, now_iso: str) -> None:
         )
 
 
+def transform_stl_bytes(
+    model_bytes: bytes,
+    *,
+    units: str = "mm",
+    scale_percent: float = 100.0,
+    mirror: bool = False,
+    rotation: list[float] | None = None,
+) -> bytes:
+    """Apply units, scale, mirror, and 3x3 rotation to an STL and ground min_z at 0."""
+    unit_scale = {"mm": 1.0, "m": 1000.0, "in": 25.4}.get(units, 1.0)
+    scale = unit_scale * (float(scale_percent) / 100.0)
+    rot = rotation if rotation and len(rotation) == 9 else IDENTITY
+
+    with TemporaryDirectory(prefix="printhive-stl-xf-") as tmpdir:
+        src = Path(tmpdir) / "in.stl"
+        src.write_bytes(model_bytes)
+        mesh = load_stl(src)
+
+    transformed: list[tuple[tuple[float, float, float], tuple[float, float, float], tuple[float, float, float]]] = []
+    min_z = math.inf
+    for tri in mesh.triangles:
+        pts: list[tuple[float, float, float]] = []
+        for vx, vy, vz in tri:
+            sx = vx * scale * (-1.0 if mirror else 1.0)
+            sy = vy * scale
+            sz = vz * scale
+            rx = rot[0] * sx + rot[1] * sy + rot[2] * sz
+            ry = rot[3] * sx + rot[4] * sy + rot[5] * sz
+            rz = rot[6] * sx + rot[7] * sy + rot[8] * sz
+            min_z = min(min_z, rz)
+            pts.append((rx, ry, rz))
+        if mirror:
+            transformed.append((pts[0], pts[2], pts[1]))
+        else:
+            transformed.append((pts[0], pts[1], pts[2]))
+
+    z_shift = -min_z if math.isfinite(min_z) else 0.0
+    header = b"PrintHive Transformed Binary STL".ljust(80, b"\x00")
+    chunks = [header, struct.pack("<I", len(transformed))]
+    for p0, p1, p2 in transformed:
+        q0 = (p0[0], p0[1], p0[2] + z_shift)
+        q1 = (p1[0], p1[1], p1[2] + z_shift)
+        q2 = (p2[0], p2[1], p2[2] + z_shift)
+        ux, uy, uz = q1[0] - q0[0], q1[1] - q0[1], q1[2] - q0[2]
+        vx, vy, vz = q2[0] - q0[0], q2[1] - q0[1], q2[2] - q0[2]
+        nx = uy * vz - uz * vy
+        ny = uz * vx - ux * vz
+        nz = ux * vy - uy * vx
+        norm_len = math.sqrt(nx * nx + ny * ny + nz * nz)
+        if norm_len > 0:
+            nx, ny, nz = nx / norm_len, ny / norm_len, nz / norm_len
+        chunks.append(struct.pack("<12fH", nx, ny, nz, *q0, *q1, *q2, 0))
+    return b"".join(chunks)
+
+
+def slice_part_for_printer(
+    db,
+    part_id: str,
+    printer_model_key: str,
+    *,
+    slicer=slice_stl,
+) -> dict[str, Any]:
+    """Slice one part (with operator transforms & support overrides) and cache in part_slices."""
+    printer = _printer(printer_model_key)
+    row = db.execute(
+        """SELECT filename, profile, material, color, supports, support_angle,
+                  units, scale_percent, copies, mirror, rotation, model
+           FROM print_submission_parts
+           WHERE id = ?""",
+        (part_id,),
+    ).fetchone()
+    if row is None:
+        raise UnsupportedJob("Part not found")
+    (
+        filename,
+        profile,
+        _material,
+        _color,
+        supports,
+        support_angle,
+        units,
+        scale_percent,
+        _copies,
+        mirror,
+        rotation_raw,
+        model_blob,
+    ) = row
+    if Path(str(filename)).suffix.lower() != ".stl":
+        raise UnsupportedJob("Server slicing currently supports .stl files only.")
+
+    rotation = (
+        json.loads(rotation_raw)
+        if isinstance(rotation_raw, str)
+        else (rotation_raw or IDENTITY)
+    )
+    xf_bytes = transform_stl_bytes(
+        bytes(model_blob),
+        units=str(units or "mm"),
+        scale_percent=float(scale_percent or 100.0),
+        mirror=bool(mirror),
+        rotation=[float(v) for v in rotation],
+    )
+
+    with TemporaryDirectory(prefix="printhive-slice-op-") as directory:
+        workdir = Path(directory)
+        stl_path = workdir / "model.stl"
+        stl_path.write_bytes(xf_bytes)
+        mesh = load_stl(stl_path)
+        dimensions = mesh.dimensions
+        if not all(math.isfinite(val) and val > 0 for val in dimensions):
+            raise UnsupportedJob("STL must have finite, positive dimensions")
+        plate = PRINTER_PLATES[printer]
+        x, y, z = dimensions
+        if z > plate.max_z or not (
+            (x <= plate.width and y <= plate.height)
+            or (y <= plate.width and x <= plate.height)
+        ):
+            raise UnsupportedJob("Transformed STL exceeds the printer build volume")
+
+        profiles_dir = default_profiles_dir()
+        machine_file = profiles_dir / machine_preset_for_printer(printer)
+        process_file = profiles_dir / f"{profile}.process.json"
+        if supports in ("tree", "normal") or support_angle is not None:
+            proc_data = json.loads(process_file.read_text(encoding="utf-8"))
+            if supports in ("tree", "normal"):
+                proc_data["enable_support"] = "1"
+                proc_data["support_type"] = (
+                    "tree(auto)" if supports == "tree" else "normal(auto)"
+                )
+            elif supports == "none":
+                proc_data["enable_support"] = "0"
+            if support_angle is not None:
+                proc_data["support_threshold_angle"] = str(int(support_angle))
+            custom_proc = workdir / f"{profile}.custom.process.json"
+            custom_proc.write_text(json.dumps(proc_data), encoding="utf-8")
+            settings_arg = f"{machine_file};{custom_proc}"
+            datadir_arg = str(profiles_dir)
+        else:
+            settings_arg = f"{machine_file};{process_file}"
+            datadir_arg = str(profiles_dir)
+
+        output = slicer(
+            stl_path,
+            workdir / "output",
+            settings=settings_arg,
+            datadir=datadir_arg,
+            profile=str(profile),
+            printer=printer,
+            working_dir=workdir,
+        )
+        if Path(output).stat().st_size > MAX_GCODE_BYTES:
+            raise UnsupportedJob("G-code exceeds the 50 MB worker limit")
+        gcode = Path(output).read_bytes()
+        parsed = parse_gcode(gcode.decode("utf-8"))
+        if parsed.footprint is None:
+            raise UnsupportedJob("Slicer output has no extrusion footprint")
+        duration = parsed.duration_s
+        if duration is None or not math.isfinite(duration) or duration <= 0:
+            raise UnsupportedJob("Slicer did not produce a positive estimated duration")
+        filament_mm = parsed.filament_mm
+        if filament_mm is None or not math.isfinite(filament_mm) or filament_mm < 0:
+            raise UnsupportedJob("Slicer did not produce a valid filament estimate")
+
+        now_iso = _utc_iso()
+        gcode_sha = sha256(gcode).hexdigest()
+        existing = db.execute(
+            "SELECT id FROM part_slices WHERE part_id = ? AND printer_model_key = ?",
+            (part_id, printer),
+        ).fetchone()
+        if existing:
+            db.execute(
+                """UPDATE part_slices
+                   SET status = 'completed',
+                       gcode = ?,
+                       gcode_sha256 = ?,
+                       duration_s = ?,
+                       filament_mm = ?,
+                       footprint_min_x = ?,
+                       footprint_min_y = ?,
+                       footprint_max_x = ?,
+                       footprint_max_y = ?,
+                       layer_count = ?,
+                       error = NULL,
+                       updated_at = ?
+                   WHERE id = ?""",
+                (
+                    gcode,
+                    gcode_sha,
+                    float(duration),
+                    float(filament_mm),
+                    parsed.footprint.min_x,
+                    parsed.footprint.min_y,
+                    parsed.footprint.max_x,
+                    parsed.footprint.max_y,
+                    parsed.layer_count,
+                    now_iso,
+                    existing[0],
+                ),
+            )
+        else:
+            db.execute(
+                """INSERT INTO part_slices (
+                       id, part_id, printer_model_key, status, gcode, gcode_sha256,
+                       duration_s, filament_mm, footprint_min_x, footprint_min_y,
+                       footprint_max_x, footprint_max_y, layer_count, created_at, updated_at
+                   ) VALUES (?, ?, ?, 'completed', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    str(uuid4()),
+                    part_id,
+                    printer,
+                    gcode,
+                    gcode_sha,
+                    float(duration),
+                    float(filament_mm),
+                    parsed.footprint.min_x,
+                    parsed.footprint.min_y,
+                    parsed.footprint.max_x,
+                    parsed.footprint.max_y,
+                    parsed.layer_count,
+                    now_iso,
+                    now_iso,
+                ),
+            )
+        db.commit()
+        return {
+            "gcode": gcode,
+            "filename": str(filename),
+            "duration_s": float(duration),
+            "filament_mm": float(filament_mm),
+        }
+
+
 def process_one(
     database_url: str,
     printer: str = "prusa-core-one-plus",
@@ -116,6 +358,8 @@ def process_one(
     auth_token: str | None = None,
     lease_seconds: int = 1500,
     slicer=slice_stl,
+    require_approval: bool = False,
+    apply_transforms: bool = False,
 ) -> UUID | None:
     """Claim and process one job; return its submission ID or None when idle.
 
@@ -133,7 +377,7 @@ def process_one(
     lease_iso = _utc_iso(now_dt + timedelta(seconds=lease_seconds))
 
     with open_db(database_url, auth_token=auth_token) as db:
-        _enqueue_pending_slices(db, printer, now_iso)
+        _enqueue_pending_slices(db, printer, now_iso, require_approval=require_approval)
         claimed = db.execute(
             """UPDATE part_slices
                SET status = 'processing',
@@ -179,6 +423,11 @@ def process_one(
         submission_id = sub_row[0]
 
     try:
+        if apply_transforms:
+            with open_db(database_url, auth_token=auth_token) as db:
+                slice_part_for_printer(db, str(part_id), printer, slicer=slicer)
+            return UUID(submission_id)
+
         with open_db(database_url, auth_token=auth_token) as db:
             count = db.execute(
                 "SELECT count(*) FROM print_submission_parts WHERE submission_id = ?",
@@ -262,6 +511,11 @@ def process_one(
             min_x, min_y, max_x, max_y = parsed.footprint
             gcode_sha256 = sha256(gcode).hexdigest()
         done_iso = _utc_iso()
+        if apply_transforms:
+            with open_db(database_url, auth_token=auth_token) as db:
+                slice_part_for_printer(db, str(part_id), printer, slicer=slicer)
+            return UUID(submission_id)
+
         with open_db(database_url, auth_token=auth_token) as db:
             updated = db.execute(
                 """UPDATE part_slices
@@ -322,6 +576,11 @@ def process_one(
                 "inspect worker configuration and model."
             )
         fail_iso = _utc_iso()
+        if apply_transforms:
+            with open_db(database_url, auth_token=auth_token) as db:
+                slice_part_for_printer(db, str(part_id), printer, slicer=slicer)
+            return UUID(submission_id)
+
         with open_db(database_url, auth_token=auth_token) as db:
             updated = db.execute(
                 """UPDATE part_slices
@@ -399,6 +658,16 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument(
         "--once", action="store_true", help="process at most one job and exit"
     )
+    parser.add_argument(
+        "--require-approval",
+        action="store_true",
+        help="only slice submissions with approval_status = 'approved'",
+    )
+    parser.add_argument(
+        "--apply-transforms",
+        action="store_true",
+        help="apply rotation, mirror, scale, and support overrides before slicing",
+    )
     parser.add_argument("--poll-seconds", type=float, default=5.0)
     args = parser.parse_args(argv)
     if not math.isfinite(args.poll_seconds) or args.poll_seconds <= 0:
@@ -443,7 +712,20 @@ def main(argv: list[str] | None = None) -> None:
         parser.error("Orca Slicer CLI not found; set PRINTHIVE_ORCA_SLICER")
     logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
     while True:
-        job_id = process_one(database_url, printer, auth_token=auth_token)
+        if args.require_approval or args.apply_transforms:
+            job_id = process_one(
+                database_url,
+                printer,
+                auth_token=auth_token,
+                require_approval=args.require_approval,
+                apply_transforms=args.apply_transforms,
+            )
+        else:
+            job_id = process_one(
+                database_url,
+                printer,
+                auth_token=auth_token,
+            )
         if args.once:
             return
         if job_id is None:

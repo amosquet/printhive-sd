@@ -24,6 +24,7 @@ import {
   operatorActions,
   partSlices,
   printerCommands,
+  printerConnections,
   printers,
   printSubmissionParts,
   printSubmissions,
@@ -394,5 +395,43 @@ describe('Drizzle + Turso schema', () => {
     expect(rejectedSub!.approvalStatus).toBe('rejected');
     expect(rejectedSub!.rejectionMessage).toBe('Floating overhang needs supports or split mesh.');
     expect(rejectedSub!.status).toBe('canceled');
+  });
+
+  test('supports printerConnections CRUD and cascade delete when printer is removed', async () => {
+    const printerId = 'klipper-voron-1';
+    await db.insert(printers).values({
+      id: printerId,
+      name: 'Voron 2.4',
+      modelKey: 'voron-2-4',
+      manufacturer: 'Voron Design',
+      bedXMm: 300,
+      bedYMm: 300,
+      bedZMm: 300,
+    });
+
+    await db.insert(printerConnections).values({
+      printerId,
+      provider: 'klipper',
+      transport: 'edge_tunnel',
+      config: { base_url: 'http://voron.local:7125', auth_type: 'api_key' },
+      credentials: { api_key: 'secret-moonraker-key' },
+      enabled: true,
+    });
+
+    const [saved] = await db
+      .select()
+      .from(printerConnections)
+      .where(eq(printerConnections.printerId, printerId));
+    expect(saved?.provider).toBe('klipper');
+    expect(saved?.transport).toBe('edge_tunnel');
+    expect(saved?.config).toEqual({ base_url: 'http://voron.local:7125', auth_type: 'api_key' });
+    expect(saved?.enabled).toBe(true);
+
+    await db.delete(printers).where(eq(printers.id, printerId));
+    const leftover = await db
+      .select()
+      .from(printerConnections)
+      .where(eq(printerConnections.printerId, printerId));
+    expect(leftover).toHaveLength(0);
   });
 });

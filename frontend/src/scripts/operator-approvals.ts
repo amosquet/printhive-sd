@@ -1,4 +1,4 @@
-import { api, apiBlob, formatTime } from "./operator-api";
+import { api, apiModelBlob, formatTime } from "./operator-api";
 import { escapeHtml } from "./operator-ui";
 import { PrintPreview } from "./print-preview";
 import { PROFILES, previewColor, type ModelUnits } from "./print-settings";
@@ -53,6 +53,16 @@ interface MaterialOption {
   colors: Array<{ id: string; name: string; code: string; is_default: boolean }>;
 }
 
+interface PrinterOption {
+  id: string;
+  name?: string;
+  display_name?: string;
+  model_key?: string;
+  state?: string;
+  status?: string;
+  connection?: { provider?: string; enabled?: boolean } | null;
+}
+
 interface PartDraft {
   rotation: number[];
   mirror: boolean;
@@ -70,6 +80,7 @@ export async function initApprovalsPage() {
   let currentFilter: "pending" | "approved" | "rejected" = "pending";
   let submissions: ApprovalSubmission[] = [];
   let materials: MaterialOption[] = [];
+  let printers: PrinterOption[] = [];
   let selectedId: string | null = new URLSearchParams(window.location.search).get("id");
   let selectedPartIndex = 0;
   let drafts = new Map<string, PartDraft>();
@@ -97,6 +108,32 @@ export async function initApprovalsPage() {
   const rejectForm = document.querySelector<HTMLFormElement>("#reject-form")!;
   const rejectMsg = document.querySelector<HTMLTextAreaElement>("#reject-message")!;
   const rejectError = document.querySelector<HTMLElement>("#reject-error")!;
+  const dispatchBox = document.querySelector<HTMLElement>("#dispatch-box")!;
+  const dispatchPrinter = document.querySelector<HTMLSelectElement>("#dispatch-printer")!;
+  const dispatchStart = document.querySelector<HTMLInputElement>("#dispatch-start")!;
+  const dispatchBtn = document.querySelector<HTMLButtonElement>("#dispatch-btn")!;
+  const dispatchWatchLink = document.querySelector<HTMLAnchorElement>("#dispatch-watch-link")!;
+
+  function populatePrintersSelect() {
+    const prev = dispatchPrinter.value;
+    dispatchPrinter.innerHTML = "";
+    const sorted = [...printers].sort((a, b) => {
+      const aConn = a.connection?.enabled ? 0 : 1;
+      const bConn = b.connection?.enabled ? 0 : 1;
+      return aConn - bConn;
+    });
+    for (const p of sorted) {
+      const opt = document.createElement("option");
+      opt.value = p.id;
+      const label = p.display_name || p.name || p.id;
+      const connTag = p.connection?.enabled ? "connected" : "offline/unconfigured";
+      opt.textContent = `${label} (${connTag})`;
+      dispatchPrinter.appendChild(opt);
+    }
+    if (prev && sorted.some((p) => p.id === prev)) {
+      dispatchPrinter.value = prev;
+    }
+  }
 
   function activeSubmission(): ApprovalSubmission | null {
     return submissions.find((s) => s.id === selectedId) ?? null;
@@ -330,6 +367,9 @@ export async function initApprovalsPage() {
     }
     approveBtn.disabled = isApproved || busy;
     rejectOpenBtn.disabled = isApproved || busy;
+    dispatchBox.hidden = !isApproved;
+    dispatchBtn.disabled = !isApproved || busy || printers.length === 0;
+    dispatchWatchLink.hidden = sub.status !== "printing";
 
     ensurePreview();
     syncPreviewFromDraft(part, draft);
@@ -338,7 +378,7 @@ export async function initApprovalsPage() {
       const loadingEl = document.querySelector<HTMLElement>("#preview-loading");
       if (loadingEl) loadingEl.hidden = false;
       try {
-        const blob = await apiBlob(part.model_url);
+        const blob = await apiModelBlob(part.model_url);
         const file = new File([blob], part.filename, { type: "application/octet-stream" });
         fileCache.set(part.id, file);
         if (activePart()?.id === part.id) {
@@ -445,9 +485,14 @@ export async function initApprovalsPage() {
   }
 
   async function refreshList() {
-    const data = await api(`/api/operator/approvals?status=${currentFilter}`);
+    const [data, printerData] = await Promise.all([
+      api(`/api/operator/approvals?status=${currentFilter}`),
+      api("/api/operator/printers").catch(() => ({ printers: [] })),
+    ]);
     submissions = data.submissions ?? [];
     materials = data.materials ?? [];
+    printers = printerData?.printers ?? [];
+    populatePrintersSelect();
     const counts = data.counts ?? { pending: 0, approved: 0, rejected: 0 };
     document.querySelector<HTMLElement>("#count-pending")!.textContent = String(counts.pending ?? 0);
     document.querySelector<HTMLElement>("#count-approved")!.textContent = String(counts.approved ?? 0);
@@ -577,12 +622,44 @@ export async function initApprovalsPage() {
           parts: partMods,
         }),
       });
-      feedbackEl.textContent = "Added to print queue.";
+      currentFilter = "approved";
+      selectedId = sub.id;
+      document.querySelectorAll<HTMLButtonElement>(".filter-tab").forEach((t) => {
+        const active = t.dataset.filter === "approved";
+        t.classList.toggle("active", active);
+        t.setAttribute("aria-selected", active ? "true" : "false");
+      });
       await refreshList();
+      feedbackEl.textContent = "Approved — ready to slice & send to printer.";
     } catch (err) {
       feedbackEl.textContent = err instanceof Error ? err.message : "Approval failed.";
     } finally {
       busy = false;
+    }
+  });
+
+  dispatchBtn.addEventListener("click", async () => {
+    const sub = activeSubmission();
+    const printerId = dispatchPrinter.value;
+    if (!sub || !printerId || busy) return;
+    busy = true;
+    dispatchBtn.disabled = true;
+    feedbackEl.textContent = "Slicing with OrcaSlicer & uploading to printer…";
+    try {
+      const res = await api(`/api/operator/approvals/${encodeURIComponent(sub.id)}/dispatch`, {
+        method: "POST",
+        body: JSON.stringify({
+          printer_id: printerId,
+          start_print: dispatchStart.checked,
+        }),
+      });
+      dispatchWatchLink.hidden = false;
+      feedbackEl.textContent = `Sent to ${res.printer_name} (${res.remote_path})${res.started ? " — printing started!" : " — uploaded."}`;
+    } catch (err) {
+      feedbackEl.textContent = err instanceof Error ? err.message : "Dispatch failed.";
+    } finally {
+      busy = false;
+      dispatchBtn.disabled = false;
     }
   });
 
@@ -629,6 +706,31 @@ export async function initApprovalsPage() {
       rejectError.hidden = false;
     } finally {
       busy = false;
+    }
+  });
+
+  dispatchBtn.addEventListener("click", async () => {
+    const sub = activeSubmission();
+    const printerId = dispatchPrinter.value;
+    if (!sub || !printerId || busy) return;
+    busy = true;
+    dispatchBtn.disabled = true;
+    feedbackEl.textContent = "Slicing with OrcaSlicer & uploading to printer…";
+    try {
+      const res = await api(`/api/operator/approvals/${encodeURIComponent(sub.id)}/dispatch`, {
+        method: "POST",
+        body: JSON.stringify({
+          printer_id: printerId,
+          start_print: dispatchStart.checked,
+        }),
+      });
+      dispatchWatchLink.hidden = false;
+      feedbackEl.textContent = `Sent to ${res.printer_name} (${res.remote_path})${res.started ? " — printing started!" : " — uploaded."}`;
+    } catch (err) {
+      feedbackEl.textContent = err instanceof Error ? err.message : "Dispatch failed.";
+    } finally {
+      busy = false;
+      dispatchBtn.disabled = false;
     }
   });
 

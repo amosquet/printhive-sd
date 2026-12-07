@@ -249,3 +249,56 @@ def test_reject_requires_message_blocks_eligibility_and_surfaces_in_my_prints(ap
         policy=PriorityPolicy(1.0),
     )
     assert all(str(row.submission_id) != sub_id for row in eligible)
+
+
+def test_dispatch_approved_submission_uploads_gcode_and_creates_batch(approval_env, monkeypatch):
+    from backend import printer_gateway
+    from backend.printers.base import UploadResult
+
+    sub_id, part_id = _seed_submission(approval_env, with_completed_slice=True)
+
+    uploaded_calls: list[tuple[str, bytes, bool]] = []
+
+    class FakeAdapter:
+        def upload_gcode(self, filename: str, gcode: bytes, *, start_print: bool = False):
+            uploaded_calls.append((filename, gcode, start_print))
+            return UploadResult(remote_path=f"/usb/{filename}", started=start_print, raw={})
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(printer_gateway, "get_adapter_for_printer", lambda _db, _pid: FakeAdapter())
+    monkeypatch.setattr(printer_gateway, "refresh_printer", lambda _db, _pid: {})
+
+    with TestClient(create_app()) as client:
+        csrf = _login_operator(client)
+        app_resp = client.post(
+            f"/api/operator/approvals/{sub_id}/approve",
+            headers={"X-CSRF-Token": csrf, "Origin": "http://testserver"},
+            json={"parts": []},
+        )
+        assert app_resp.status_code == 200
+
+        disp_resp = client.post(
+            f"/api/operator/approvals/{sub_id}/dispatch",
+            headers={"X-CSRF-Token": csrf, "Origin": "http://testserver"},
+            json={"printer_id": "prusa-core-one+", "start_print": True},
+        )
+        assert disp_resp.status_code == 200, disp_resp.text
+        data = disp_resp.json()
+        assert data["printer_id"] == "prusa-core-one+"
+        assert data["started"] is True
+        assert data["remote_path"].startswith("/usb/gearbox_")
+        assert len(uploaded_calls) == 1
+        assert uploaded_calls[0][1] == b"; GCODE"
+        assert uploaded_calls[0][2] is True
+
+    with open_db(approval_env) as db:
+        sub_status = db.execute(
+            "SELECT status FROM print_submissions WHERE id = ?", (sub_id,)
+        ).fetchone()[0]
+        assert sub_status == "printing"
+        part_status = db.execute(
+            "SELECT lifecycle_status FROM print_submission_parts WHERE id = ?", (part_id,)
+        ).fetchone()[0]
+        assert part_status == "printing"
