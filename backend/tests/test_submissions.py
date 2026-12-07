@@ -22,7 +22,39 @@ def turso_local_db(tmp_path, monkeypatch):
     return url
 
 
-def test_upload_saves_parts_and_retry_returns_same_id(turso_local_db):
+def test_anonymous_submission_is_rejected(turso_local_db):
+    details = {
+        "id": str(uuid4()),
+        "title": "Anon print",
+        "email": "student@purdue.edu",
+        "notes": "",
+        "parts": [
+            {
+                "profile": "standard",
+                "material": "PLA",
+                "color": "White",
+                "supports": "operator",
+                "supportAngle": None,
+                "units": "mm",
+                "scalePercent": 100,
+                "copies": 1,
+                "mirror": False,
+                "rotation": [1, 0, 0, 0, 1, 0, 0, 0, 1],
+            }
+        ],
+    }
+    models = [("models", ("cube.stl", b"STL fixture"))]
+    with TestClient(create_app()) as anon:
+        response = anon.post(
+            "/api/prints", data={"submission": json.dumps(details)}, files=models
+        )
+        assert response.status_code == 401
+
+    with open_db(turso_local_db) as db:
+        assert db.execute("SELECT count(*) FROM print_submissions").fetchone()[0] == 0
+
+
+def test_upload_saves_parts_and_retry_returns_same_id(turso_local_db, member_sign_in):
     request_id = str(uuid4())
     part = {
         "profile": "standard",
@@ -48,6 +80,7 @@ def test_upload_saves_parts_and_retry_returns_same_id(turso_local_db):
         ("models", ("bracket.obj", b"OBJ fixture")),
     ]
     with TestClient(create_app()) as client:
+        member_sign_in(turso_local_db, client)
         bad = client.post(
             "/api/prints",
             data={"submission": json.dumps(details)},

@@ -305,7 +305,7 @@ def test_stale_claim_fencing_preserves_newer_worker(
     assert row == ("processing", "newer-worker-token", None, None)
 
 
-def test_main_cli_validation_and_commands(turso_local_db, tmp_path, monkeypatch, capsys):
+def test_main_cli_validation_and_commands(turso_local_db, tmp_path, monkeypatch, capsys, member_sign_in):
     # Invalid poll-seconds
     with pytest.raises(SystemExit) as exc:
         main(["--poll-seconds", "0"])
@@ -389,6 +389,7 @@ def test_main_cli_validation_and_commands(turso_local_db, tmp_path, monkeypatch,
     # Valid --eligible output after a sliced submission
     cube = _stl_bytes(tmp_path, 20.0, 20.0, 20.0)
     with TestClient(create_app()) as client:
+        member_sign_in(turso_local_db, client)
         req_id = str(uuid4())
         res = client.post(
             "/api/prints",

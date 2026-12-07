@@ -508,7 +508,6 @@ function rememberSubmittedPrint(id: string): void {
     finishedAt: '',
     cubby: '',
     submittedAt: Date.now(),
-    justSubmitted: true,
   };
   saveMyPrints([...loadMyPrints().filter((item) => item.ref !== id), print]);
 }

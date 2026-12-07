@@ -39,7 +39,12 @@ export interface MyPrint {
 	cubby: string;
 	submittedAt: number;
 	/** True only until the first view of /my-prints after submitting; drives the one-time "Confirmed" banner. */
-	justSubmitted?: boolean;
+	/**
+	 * Status as of the last page view that showed the banner. When the current
+	 * status differs, the top banner announces the change once on the next
+	 * page view, then this is updated. Undefined = not yet seen.
+	 */
+	seenStatus?: MyPrintStatus;
 	sliceStatus?: string | null;
 	sliceError?: string | null;
 	partCount?: number;
@@ -117,9 +122,15 @@ export function loadMyPrints(): MyPrint[] {
 		if (!raw) return [];
 		const parsed = JSON.parse(raw);
 		const list = Array.isArray(parsed) ? parsed : [parsed];
-		return list.filter(
-			(p): p is MyPrint => Boolean(p && typeof p === 'object' && typeof p.title === 'string' && typeof p.status === 'string'),
-		);
+		return list
+			.filter(
+				(p): p is MyPrint => Boolean(p && typeof p === 'object' && typeof p.title === 'string' && typeof p.status === 'string'),
+			)
+			.map((p) => {
+				// Legacy receipts used justSubmitted; a cleared flag counts as seen.
+				const legacy = (p as MyPrint & { justSubmitted?: boolean }).justSubmitted;
+				return { ...p, seenStatus: p.seenStatus ?? (legacy === false ? p.status : undefined) };
+			});
 	} catch {
 		return [];
 	}
@@ -222,6 +233,7 @@ function renderMyPrintsSection(prints: MyPrint[], selectedId: string | null): st
 
 // ---------- banner + inspector panel (S5/S6/S7) ----------
 
+// One-time announcement of a status change, shown on the first page view after it.
 function renderBanner(print: MyPrint): string {
 	switch (print.status) {
 		case 'submitted':
@@ -470,7 +482,7 @@ function mergeServerPrints(local: MyPrint[], server: ServerPrintRecord[]): MyPri
 			finishedAt: formatTimeLabel(srv.finished_at) || existing?.finishedAt || '',
 			cubby: srv.cubby || existing?.cubby || '',
 			submittedAt: Number.isFinite(createdMs) ? createdMs : existing?.submittedAt ?? Date.now(),
-			justSubmitted: existing?.justSubmitted ?? false,
+			seenStatus: existing?.seenStatus,
 			sliceStatus: srv.slice_status,
 			sliceError: srv.slice_error,
 			partCount: srv.part_count,
@@ -512,27 +524,29 @@ function advance(prints: MyPrint[], ref: string, patch: Partial<MyPrint>): void 
 	render(next);
 }
 
-function render(prints: MyPrint[]): void {
+function render(prints: MyPrint[], fromClick = false): void {
 	if (!selectedRef || !prints.some((p) => p.ref === selectedRef)) {
-		selectedRef = prints.length ? prints[0]!.ref : null;
+		// Fresh page load: land on the most recently submitted print whose
+		// status hasn't been announced yet, so its banner is shown right away.
+		const unseen = prints
+			.filter((p) => p.seenStatus !== p.status)
+			.sort((a, b) => (b.submittedAt ?? 0) - (a.submittedAt ?? 0))[0];
+		selectedRef = (unseen ?? prints[0])?.ref ?? null;
 	}
 	const selected = prints.find((p) => p.ref === selectedRef) ?? null;
 
 	const banner = $('queue-banner');
-	if (selected) {
-		// The "Confirmed" banner is a one-time receipt: it shows only on the
-		// first view after submitting, then the flag is cleared for good.
-		if (selected.status === 'submitted' && !selected.justSubmitted) {
-			banner.hidden = true;
-		} else {
-			banner.innerHTML = renderBanner(selected);
-			banner.hidden = false;
-		}
-		if (selected.justSubmitted) {
-			selected.justSubmitted = false;
-			saveMyPrints(prints);
-		}
-	} else {
+	// The top banner announces a status change once, on the first page view
+	// after it happened. Clicking between prints never shows it — status
+	// details for the selected print live in the side panel.
+	if (!fromClick && selected && selected.seenStatus !== selected.status) {
+		banner.innerHTML = renderBanner(selected);
+		banner.hidden = false;
+		selected.seenStatus = selected.status;
+		saveMyPrints(prints);
+	} else if (fromClick || !selected) {
+		// Clicks never show the banner; live re-renders leave an already
+		// announced banner in place for the rest of this page view.
 		banner.hidden = true;
 	}
 
@@ -554,7 +568,7 @@ function render(prints: MyPrint[]): void {
 	document.querySelectorAll<HTMLElement>('#queue-main .job-row[data-print-ref]').forEach((row) => {
 		row.addEventListener('click', () => {
 			selectedRef = row.dataset.printRef ?? null;
-			render(prints);
+			render(prints, true);
 		});
 	});
 	if (selected) {

@@ -362,7 +362,7 @@ def test_authenticated_phid_submit_omits_email_and_allows_non_purdue_email(auth_
             },
             files=[("models", ("cube.stl", b"STL fixture"))],
         )
-        assert anon_missing.status_code == 422
+        assert anon_missing.status_code == 401
 
         anon_non_purdue = anon.post(
             "/api/prints",
@@ -379,7 +379,7 @@ def test_authenticated_phid_submit_omits_email_and_allows_non_purdue_email(auth_
             },
             files=[("models", ("cube.stl", b"STL fixture"))],
         )
-        assert anon_non_purdue.status_code == 422
+        assert anon_non_purdue.status_code == 401
 
     with TestClient(create_app(), follow_redirects=False) as client:
         callback = _complete_phid_flow(client, next_path="/submit")

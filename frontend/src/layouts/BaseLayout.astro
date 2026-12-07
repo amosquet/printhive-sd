@@ -55,12 +55,20 @@ const currentPath = Astro.url.pathname;
 			const accountName = document.querySelector<HTMLElement>("#member-account-name");
 			const signOutButton = document.querySelector<HTMLButtonElement>("#member-sign-out");
 
+			// Sign-in is required to use the service: submitting and tracking
+			// prints redirect anonymous visitors to /sign-in (which returns
+			// them here via ?next=). The public queue page stays open.
+			const signInRequiredPaths = new Set(["/submit", "/my-prints"]);
+
 			fetchMe()
 				.then((session) => {
 					if (!session.authenticated || !session.member) {
 						if (operatorLink) operatorLink.hidden = true;
 						if (signInLink) signInLink.hidden = false;
 						if (accountBox) accountBox.hidden = true;
+						if (signInRequiredPaths.has(window.location.pathname)) {
+							location.replace(`/sign-in?next=${encodeURIComponent(window.location.pathname)}`);
+						}
 						return;
 					}
 					const label = accountDisplayName(session.member);
