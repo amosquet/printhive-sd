@@ -5,10 +5,37 @@ import test from "node:test";
 import { MAX_FILE_SIZE, MAX_BATCH_SIZE, canContinue, validateFiles, formatMiB } from "../src/scripts/file-validation.js";
 import { PROFILES, MATERIALS, defaultPartSettings, resolvePartSettings, partScale, partSupportAngle } from "../src/scripts/print-settings.ts";
 import { parseEstMinutes } from "../src/scripts/queue-page.ts";
+import { resolveApiBase, shouldRedirectUnauthorized } from "../src/scripts/operator-api-base.ts";
 
 const queuePage = await readFile(new URL("../dist/index.html", import.meta.url), "utf8");
 const myPrintsPage = await readFile(new URL("../dist/my-prints/index.html", import.meta.url), "utf8");
 const submitPage = await readFile(new URL("../dist/submit/index.html", import.meta.url), "utf8");
+const operatorSignIn = await readFile(new URL("../dist/operators/sign-in/index.html", import.meta.url), "utf8");
+const operatorInbox = await readFile(new URL("../dist/operators/index.html", import.meta.url), "utf8");
+const operatorPrinters = await readFile(new URL("../dist/operators/printers/index.html", import.meta.url), "utf8");
+const operatorCompleted = await readFile(new URL("../dist/operators/completed/index.html", import.meta.url), "utf8");
+const operatorClearance = await readFile(new URL("../dist/operators/clearance/index.html", import.meta.url), "utf8");
+
+test("the operator workspace exposes the complete guided flow", () => {
+	assert.match(operatorSignIn, /Operator sign in/);
+	assert.match(operatorInbox, /Attendant action inbox/);
+	assert.match(operatorPrinters, /edge relay/i);
+	assert.match(operatorCompleted, /Completed prints/);
+	assert.match(operatorClearance, /Loading clearance task/);
+	for (const page of [operatorInbox, operatorPrinters, operatorCompleted]) {
+		assert.match(page, /Action inbox/);
+		assert.match(page, /href="\/operators\/printers"/);
+		assert.match(page, /href="\/operators\/completed"/);
+	}
+});
+
+test("the operator API stays on the same local hostname and preserves login errors", () => {
+	assert.equal(resolveApiBase(undefined, "localhost"), "http://localhost:8000");
+	assert.equal(resolveApiBase(undefined, "127.0.0.1"), "http://127.0.0.1:8000");
+	assert.equal(resolveApiBase("https://api.example.test/", "localhost"), "https://api.example.test");
+	assert.equal(shouldRedirectUnauthorized("/api/operator/dashboard"), true);
+	assert.equal(shouldRedirectUnauthorized("/api/auth/operator/login"), false);
+});
 
 test("the queue home matches the final design S0 (hero, live queue, printers)", () => {
 	assert.match(queuePage, /HIVE/);

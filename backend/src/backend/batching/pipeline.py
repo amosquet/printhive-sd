@@ -68,6 +68,8 @@ class PrintJob:
     profile: str = "standard"  # FR-05: draft | standard | high_strength
     printer: str = "prusa-mk4"
     material: str = "pla"
+    color: str = "black"
+    cache_key: str = ""
     gcode_path: Path | None = None  # cached slice output; sliced on demand if None
     name: str = ""
 
@@ -79,10 +81,15 @@ class PrintJob:
             self.gcode_path = Path(self.gcode_path)
 
     @property
-    def compatibility_key(self) -> tuple[str, str, str]:
-        """FR-05: jobs may share a plate only with same printer, material, profile."""
+    def compatibility_key(self) -> tuple[str, str, str, str]:
+        """Jobs share a plate only with the same printer, material, color and profile."""
 
-        return (normalize_printer_name(self.printer), self.material, self.profile)
+        return (
+            normalize_printer_name(self.printer),
+            self.material.strip().lower(),
+            self.color.strip().lower(),
+            self.profile,
+        )
 
 
 @dataclass
@@ -114,6 +121,9 @@ class Batch:
 
     @property
     def total_duration_s(self) -> float:
+        merged = parse_gcode(self.gcode, source="merged-batch") if self.gcode else None
+        if merged is not None and merged.duration_s is not None:
+            return merged.duration_s
         return sum(item.parsed.duration_s or 0.0 for item in self.items)
 
     @property
@@ -137,7 +147,15 @@ def _resolve_gcode(job: PrintJob, slicer: Slicer | None, workdir: Path | None) -
     if job.gcode_path is not None:
         return job.gcode_path
     printer_key = normalize_printer_name(job.printer).replace("+", "-plus")
-    out_dir = (workdir or Path(".batch-cache")) / printer_key / job.profile / job.name
+    identity = job.cache_key or job.name
+    out_dir = (
+        (workdir or Path(".batch-cache"))
+        / printer_key
+        / job.profile
+        / job.material.strip().lower()
+        / job.color.strip().lower()
+        / identity
+    )
     if out_dir.is_dir():
         cached = sorted(out_dir.glob("*.gcode"), key=lambda p: p.stat().st_mtime)
         if cached:
@@ -172,12 +190,12 @@ def plan_batches(
     is packed onto its printer's plate from :data:`PRINTER_PLATES`.
     """
 
-    groups: dict[tuple[str, str, str], list[PrintJob]] = {}
+    groups: dict[tuple[str, str, str, str], list[PrintJob]] = {}
     for job in jobs:
         groups.setdefault(job.compatibility_key, []).append(job)
 
     batches: list[Batch] = []
-    for (printer, _, _), group_jobs in groups.items():
+    for (printer, _, _, _), group_jobs in groups.items():
         group_plate = plate or plate_for_printer(printer)
         parsed: list[tuple[PrintJob, ParsedGcode]] = []
         for job in group_jobs:

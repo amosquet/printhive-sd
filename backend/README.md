@@ -45,9 +45,26 @@ checks geometry during preview. The slicing worker below checks STL geometry
 again before calling OrcaSlicer. Keep the API local until email verification
 and deployment controls are in place.
 
-`uv run --locked pytest tests/` runs `tests/test_submissions.py` and
-`tests/test_slice_worker_integration.py` automatically against a temporary local
-libSQL database initialized from `frontend/drizzle/`.
+Provision an operator after applying the Drizzle migrations:
+
+```bash
+uv run printhive-create-operator artus.m "Artus M."
+```
+
+Operator endpoints use an HTTP-only session cookie backed by `member_sessions`
+(`organizer = 1`), a separate CSRF token, origin checks, optimistic task
+versions, idempotency keys, audit events, and durable command/notification
+outboxes. Set `COOKIE_SECURE=1` behind HTTPS. The edge relay authenticates with
+`Authorization: Bearer $EDGE_RELAY_TOKEN` and uses
+`/api/edge/printers/{printer_id}/telemetry`,
+`/api/edge/printers/{printer_id}/commands`, and
+`/api/edge/commands/{command_id}/ack` for idempotent state updates and command
+delivery.
+
+`uv run --locked pytest tests/` runs `tests/test_submissions.py`,
+`tests/test_slice_worker_integration.py`, and `tests/test_operator_api.py`
+automatically against a temporary local libSQL database initialized from
+`frontend/drizzle/`.
 
 ## Local upload-to-scheduler demo
 

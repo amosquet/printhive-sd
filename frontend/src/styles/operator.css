@@ -1,0 +1,56 @@
+.operator-shell { position: relative; max-width: 1280px; min-height: 680px; margin: 0 auto; padding: 26px 48px 56px; }
+.operator-session { position: absolute; right: 48px; top: 35px; display: flex; align-items: center; gap: 18px; color: var(--muted); font-size: 13px; font-weight: 600; }
+.text-button { border: 0; padding: 0; background: none; color: inherit; cursor: pointer; font: inherit; }
+.operator-tabs { display: flex; gap: 8px; margin-bottom: 26px; }
+.operator-tabs a { display: block; padding: 10px 15px; border: 1px solid var(--line-soft); border-radius: 6px; color: var(--ink); font-weight: 600; }
+.operator-tabs a::after { display: none; }
+.operator-tabs a.selected { border-color: var(--dark); background: var(--dark); color: white; }
+.operator-title { margin: 0; font-size: clamp(30px, 4vw, 38px); font-weight: 500; letter-spacing: -.02em; }
+.operator-heading { display: flex; align-items: center; gap: 16px; margin: 8px 0 26px; }
+.status-pill { display: inline-flex; border-radius: 999px; padding: 6px 12px; background: var(--green-soft); color: var(--green); font-size: 13px; font-weight: 650; }
+.status-pill.amber { background: var(--amber-soft); color: var(--amber-ink); }
+.operator-panel { border: 1px solid var(--line); border-radius: 9px; background: var(--surface); padding: 24px; }
+.operator-panel.attention { border: 2px solid var(--ink); background: var(--amber-soft); }
+.operator-panel.success { border: 2px solid var(--green); background: var(--green-soft); color: var(--green); }
+.operator-panel h2, .operator-panel h3 { margin-top: 0; }
+.task-actions, .inline-actions { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 18px; }
+.task-actions .button { min-height: 48px; }
+.operator-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px; }
+.operator-grid.three { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.printer-operator-card { display: flex; flex-direction: column; gap: 14px; }
+.printer-operator-card .camera { max-width: none; height: 210px; }
+.printer-header { display: flex; justify-content: space-between; gap: 12px; align-items: flex-start; }
+.printer-header h2 { margin: 0; font-size: 24px; }
+.operator-muted { color: var(--muted); }
+.error-message { color: var(--red); font-size: 13px; min-height: 18px; }
+.loading { color: var(--muted); padding: 36px 0; }
+.signin { width: min(440px, 100%); margin: 36px auto 70px; }
+.signin h1 { font-size: 34px; margin-bottom: 20px; }
+.field { display: flex; flex-direction: column; gap: 7px; margin-bottom: 15px; font-size: 13px; font-weight: 600; }
+.field input { width: 100%; border: 1px solid var(--line-soft); border-radius: 5px; background: var(--surface); padding: 12px; }
+.signin .button { width: 100%; }
+.operator-table { width: 100%; border-collapse: collapse; font-size: 14px; }
+.operator-table th, .operator-table td { padding: 14px 16px; border-bottom: 1px solid var(--line); text-align: left; }
+.operator-table th { background: var(--gray-soft); color: var(--muted); font-size: 11px; text-transform: uppercase; }
+.operator-table tr[data-part-id] { cursor: pointer; }
+.operator-table tr.selected { background: var(--amber-soft); }
+.step-row { display: flex; flex-wrap: wrap; gap: 12px; margin: 18px 0 24px; }
+.step-chip { border-radius: 999px; background: var(--gray-soft); padding: 7px 13px; font-size: 13px; font-weight: 600; }
+.step-chip.active { background: var(--yellow); }
+.step-chip.done { background: var(--green-soft); color: var(--green); }
+.plate-map { position: relative; min-height: 390px; border: 1px dashed var(--muted); border-radius: 8px; background: #d9dbd0; overflow: hidden; }
+.plate-part { position: absolute; display: grid; place-items: center; min-width: 130px; min-height: 100px; padding: 15px; border: 2px solid var(--ink); border-radius: 8px; background: var(--yellow); text-align: center; font-weight: 700; }
+.part-list { display: flex; flex-direction: column; gap: 14px; }
+.part-card { border: 1px solid var(--line); border-radius: 8px; background: var(--surface); padding: 20px; }
+.part-card.done { border: 2px solid var(--green); }
+.choice { display: inline-flex; align-items: center; gap: 7px; }
+.checklist label { display: block; margin: 10px 0; }
+.full-width { width: 100%; }
+@media (max-width: 800px) {
+	.operator-shell { padding: 22px 20px 40px; }
+	.operator-session { position: static; justify-content: flex-end; margin-bottom: 14px; }
+	.operator-tabs { overflow-x: auto; padding-bottom: 2px; }
+	.operator-tabs a { white-space: nowrap; }
+	.operator-grid, .operator-grid.three { grid-template-columns: 1fr; }
+	.operator-table { display: block; overflow-x: auto; }
+}

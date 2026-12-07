@@ -30,6 +30,10 @@ export const memberIdentities = sqliteTable(
       .references(() => members.id, { onDelete: 'cascade' }),
     displayName: text('display_name'),
     verifiedEmail: text('verified_email'),
+    passwordHash: text('password_hash'),
+    role: text('role', { enum: ['operator', 'admin'] }),
+    organizer: integer('organizer', { mode: 'boolean' }).notNull().default(false),
+    active: integer('active', { mode: 'boolean' }).notNull().default(true),
   },
   (table) => [
     primaryKey({ columns: [table.provider, table.subject] }),
@@ -72,6 +76,7 @@ export const memberSessions = sqliteTable(
     provider: text('provider', { enum: ['hive', 'purduehackers'] }).notNull(),
     subject: text('subject').notNull(),
     organizer: integer('organizer', { mode: 'boolean' }).notNull().default(false),
+    csrfHash: text('csrf_hash'),
     expiresAt: text('expires_at').notNull(),
     createdAt: text('created_at').notNull().default(utcNow),
   },
@@ -138,7 +143,28 @@ export const printSubmissionParts = sqliteTable(
     bboxXMm: real('bbox_x_mm'),
     bboxYMm: real('bbox_y_mm'),
     bboxZMm: real('bbox_z_mm'),
+    lifecycleStatus: text('lifecycle_status', {
+      enum: [
+        'submitted',
+        'slicing',
+        'queued',
+        'printing',
+        'awaiting_clearance',
+        'ready_for_pickup',
+        'picked_up',
+        'requeued',
+        'needs_student_action',
+        'failed',
+        'canceled',
+      ],
+    })
+      .notNull()
+      .default('submitted'),
+    currentCubbyCode: text('current_cubby_code'),
+    retryCount: integer('retry_count').notNull().default(0),
+    version: integer('version').notNull().default(1),
     createdAt: text('created_at').notNull().default(utcNow),
+    updatedAt: text('updated_at'),
   },
   (table) => [
     uniqueIndex('print_submission_parts_submission_pos_uidx').on(
@@ -199,19 +225,35 @@ export const printers = sqliteTable(
     loadedMaterial: text('loaded_material'),
     loadedColor: text('loaded_color'),
     status: text('status', {
-      enum: ['available', 'printing', 'offline', 'error', 'maintenance'],
+      enum: [
+        'offline',
+        'available',
+        'dispatch_pending',
+        'printing',
+        'finished_needs_clearing',
+        'error',
+        'maintenance',
+        'held',
+      ],
     })
       .notNull()
       .default('available'),
+    held: integer('held', { mode: 'boolean' }).notNull().default(false),
     bedClear: integer('bed_clear', { mode: 'boolean' }).notNull().default(false),
     bedClearedBy: text('bed_cleared_by').references(() => members.id, { onDelete: 'set null' }),
     bedClearedAt: text('bed_cleared_at'),
     activeBatchId: text('active_batch_id'),
+    relayConnected: integer('relay_connected', { mode: 'boolean' }).notNull().default(false),
+    telemetry: text('telemetry', { mode: 'json' })
+      .$type<Record<string, unknown>>()
+      .notNull()
+      .default(sql`'{}'`),
     nozzleTempC: real('nozzle_temp_c'),
     bedTempC: real('bed_temp_c'),
     progressPct: real('progress_pct'),
     lastTelemetryAt: text('last_telemetry_at'),
     cameraStreamUrl: text('camera_stream_url'),
+    version: integer('version').notNull().default(1),
     updatedAt: text('updated_at').notNull().default(utcNow),
   },
   (table) => [
@@ -227,11 +269,22 @@ export const dispatchBatches = sqliteTable(
     id: text('id').primaryKey(),
     printerId: text('printer_id').references(() => printers.id, { onDelete: 'set null' }),
     printerModelKey: text('printer_model_key').notNull(),
+    title: text('title').notNull().default(''),
     material: text('material').notNull(),
     color: text('color').notNull(),
     profile: text('profile', { enum: ['draft', 'standard', 'high_strength'] }).notNull(),
     state: text('state', {
-      enum: ['ready', 'claimed', 'printing', 'completed', 'failed', 'canceled'],
+      enum: [
+        'ready',
+        'claimed',
+        'dispatch_pending',
+        'printing',
+        'awaiting_clearance',
+        'cleared',
+        'completed',
+        'failed',
+        'canceled',
+      ],
     })
       .notNull()
       .default('ready'),
@@ -242,8 +295,11 @@ export const dispatchBatches = sqliteTable(
     submittedAt: text('submitted_at').notNull(),
     startedAt: text('started_at'),
     finishedAt: text('finished_at'),
+    clearedAt: text('cleared_at'),
+    clearedBy: text('cleared_by').references(() => members.id, { onDelete: 'set null' }),
     failureReason: text('failure_reason'),
     requeueCount: integer('requeue_count').notNull().default(0),
+    version: integer('version').notNull().default(1),
     createdAt: text('created_at').notNull().default(utcNow),
     updatedAt: text('updated_at').notNull().default(utcNow),
   },
@@ -266,7 +322,15 @@ export const dispatchBatchItems = sqliteTable(
     partSliceId: text('part_slice_id').references(() => partSlices.id, { onDelete: 'set null' }),
     placementXMm: real('placement_x_mm'),
     placementYMm: real('placement_y_mm'),
+    widthMm: real('width_mm').notNull().default(0),
+    heightMm: real('height_mm').notNull().default(0),
     rotated90: integer('rotated_90', { mode: 'boolean' }).notNull().default(false),
+    outcome: text('outcome', {
+      enum: ['success', 'bed_adhesion', 'filament', 'model', 'other'],
+    }),
+    failureNote: text('failure_note'),
+    cubbyCode: text('cubby_code'),
+    removedAt: text('removed_at'),
   },
   (table) => [primaryKey({ columns: [table.batchId, table.partId, table.copyIndex] })],
 );
@@ -283,6 +347,94 @@ export const staffShifts = sqliteTable(
     createdAt: text('created_at').notNull().default(utcNow),
   },
   (table) => [index('staff_shifts_window_idx').on(table.startsAt, table.endsAt)],
+);
+
+export const cubbies = sqliteTable('cubbies', {
+  code: text('code').primaryKey(),
+  active: integer('active', { mode: 'boolean' }).notNull().default(true),
+});
+
+export const printerCommands = sqliteTable(
+  'printer_commands',
+  {
+    id: text('id').primaryKey(),
+    printerId: text('printer_id')
+      .notNull()
+      .references(() => printers.id, { onDelete: 'cascade' }),
+    batchId: text('batch_id').references(() => dispatchBatches.id, { onDelete: 'set null' }),
+    commandType: text('command_type', {
+      enum: ['dispatch', 'hold', 'offline', 'resume'],
+    }).notNull(),
+    status: text('status', { enum: ['pending', 'acknowledged', 'failed'] })
+      .notNull()
+      .default('pending'),
+    idempotencyKey: text('idempotency_key').notNull().unique(),
+    payload: text('payload', { mode: 'json' })
+      .$type<Record<string, unknown>>()
+      .notNull()
+      .default(sql`'{}'`),
+    createdAt: text('created_at').notNull().default(utcNow),
+    acknowledgedAt: text('acknowledged_at'),
+  },
+  (table) => [index('printer_commands_printer_status_idx').on(table.printerId, table.status)],
+);
+
+export const edgeEvents = sqliteTable(
+  'edge_events',
+  {
+    eventId: text('event_id').primaryKey(),
+    printerId: text('printer_id')
+      .notNull()
+      .references(() => printers.id, { onDelete: 'cascade' }),
+    payload: text('payload', { mode: 'json' }).$type<Record<string, unknown>>().notNull(),
+    receivedAt: text('received_at').notNull().default(utcNow),
+  },
+  (table) => [index('edge_events_printer_idx').on(table.printerId, table.receivedAt)],
+);
+
+export const operatorActions = sqliteTable('operator_actions', {
+  idempotencyKey: text('idempotency_key').primaryKey(),
+  memberId: text('member_id')
+    .notNull()
+    .references(() => members.id, { onDelete: 'cascade' }),
+  actionType: text('action_type').notNull(),
+  entityId: text('entity_id').notNull(),
+  response: text('response', { mode: 'json' }).$type<Record<string, unknown>>().notNull(),
+  createdAt: text('created_at').notNull().default(utcNow),
+});
+
+export const notificationOutbox = sqliteTable(
+  'notification_outbox',
+  {
+    id: text('id').primaryKey(),
+    partId: text('part_id').references(() => printSubmissionParts.id, { onDelete: 'cascade' }),
+    eventType: text('event_type').notNull(),
+    payload: text('payload', { mode: 'json' })
+      .$type<Record<string, unknown>>()
+      .notNull()
+      .default(sql`'{}'`),
+    sentAt: text('sent_at'),
+    attempts: integer('attempts').notNull().default(0),
+    createdAt: text('created_at').notNull().default(utcNow),
+  },
+  (table) => [index('notification_outbox_part_idx').on(table.partId)],
+);
+
+export const auditEvents = sqliteTable(
+  'audit_events',
+  {
+    id: integer('id').primaryKey({ autoIncrement: true }),
+    memberId: text('member_id').references(() => members.id, { onDelete: 'set null' }),
+    eventType: text('event_type').notNull(),
+    entityType: text('entity_type').notNull(),
+    entityId: text('entity_id').notNull(),
+    details: text('details', { mode: 'json' })
+      .$type<Record<string, unknown>>()
+      .notNull()
+      .default(sql`'{}'`),
+    createdAt: text('created_at').notNull().default(utcNow),
+  },
+  (table) => [index('audit_events_entity_idx').on(table.entityType, table.entityId)],
 );
 
 export type Member = typeof members.$inferSelect;
@@ -311,3 +463,15 @@ export type DispatchBatchItem = typeof dispatchBatchItems.$inferSelect;
 export type NewDispatchBatchItem = typeof dispatchBatchItems.$inferInsert;
 export type StaffShift = typeof staffShifts.$inferSelect;
 export type NewStaffShift = typeof staffShifts.$inferInsert;
+export type Cubby = typeof cubbies.$inferSelect;
+export type NewCubby = typeof cubbies.$inferInsert;
+export type PrinterCommand = typeof printerCommands.$inferSelect;
+export type NewPrinterCommand = typeof printerCommands.$inferInsert;
+export type EdgeEvent = typeof edgeEvents.$inferSelect;
+export type NewEdgeEvent = typeof edgeEvents.$inferInsert;
+export type OperatorAction = typeof operatorActions.$inferSelect;
+export type NewOperatorAction = typeof operatorActions.$inferInsert;
+export type NotificationOutboxEntry = typeof notificationOutbox.$inferSelect;
+export type NewNotificationOutboxEntry = typeof notificationOutbox.$inferInsert;
+export type AuditEvent = typeof auditEvents.$inferSelect;
+export type NewAuditEvent = typeof auditEvents.$inferInsert;

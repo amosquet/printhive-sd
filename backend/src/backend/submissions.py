@@ -26,6 +26,8 @@ from pydantic import (
 from starlette.datastructures import UploadFile
 
 from .db import get_database_config, open_db
+from .operator_api import router as operator_router
+from .operator_api import seed_operator_defaults
 
 MAX_FILES = 10
 MAX_FILE_BYTES = 50 * 1024 * 1024
@@ -169,6 +171,10 @@ def create_app() -> FastAPI:
             with open_db(database_url, auth_token=auth_token) as db:
                 db.execute("SELECT id FROM print_submissions LIMIT 0")
                 db.execute("SELECT id FROM print_submission_parts LIMIT 0")
+                db.execute("SELECT id FROM printers LIMIT 0")
+                db.execute("SELECT id FROM dispatch_batches LIMIT 0")
+                db.execute("SELECT code FROM cubbies LIMIT 0")
+                seed_operator_defaults(db)
 
         try:
             await run_in_threadpool(check_database)
@@ -182,13 +188,20 @@ def create_app() -> FastAPI:
     origins = os.environ.get(
         "FRONTEND_ORIGINS", "http://localhost:4321,http://127.0.0.1:4321"
     )
+    allowed_origins = [
+        origin.strip() for origin in origins.split(",") if origin.strip()
+    ]
+    app.state.database_url = database_url
+    app.state.auth_token = auth_token
+    app.state.frontend_origins = tuple(allowed_origins)
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=[
-            origin.strip() for origin in origins.split(",") if origin.strip()
-        ],
-        allow_methods=["POST"],
+        allow_origins=allowed_origins,
+        allow_credentials=True,
+        allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
+        allow_headers=["Content-Type", "X-CSRF-Token"],
     )
+    app.include_router(operator_router)
 
     @app.post("/api/prints", response_model=Receipt, status_code=201)
     async def submit_print(request: Request) -> Receipt:

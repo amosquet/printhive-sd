@@ -6,16 +6,22 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 
 import {
+  auditEvents,
   createDb,
+  cubbies,
   dispatchBatches,
   dispatchBatchItems,
+  edgeEvents,
   hiveWhitelist,
   memberEmails,
   memberIdentities,
   memberLinks,
   members,
   memberSessions,
+  notificationOutbox,
+  operatorActions,
   partSlices,
+  printerCommands,
   printers,
   printSubmissionParts,
   printSubmissions,
@@ -249,6 +255,41 @@ describe('Drizzle + Turso schema', () => {
       staffName: 'Hive Attendant',
       startsAt: '2026-12-07T13:00:00.000Z',
       endsAt: '2026-12-07T17:00:00.000Z',
+    });
+
+    await db.insert(cubbies).values({ code: 'B-04', active: true });
+    await db.insert(printerCommands).values({
+      id: crypto.randomUUID(),
+      printerId,
+      batchId,
+      commandType: 'dispatch',
+      idempotencyKey: 'cmd-key-1',
+      payload: { plate_id: batchId },
+    });
+    await db.insert(edgeEvents).values({
+      eventId: 'edge-evt-1',
+      printerId,
+      payload: { state: 'printing' },
+    });
+    await db.insert(operatorActions).values({
+      idempotencyKey: 'op-key-1',
+      memberId: phIdMemberId,
+      actionType: 'complete_clearance',
+      entityId: batchId,
+      response: { task_status: 'completed' },
+    });
+    await db.insert(notificationOutbox).values({
+      id: crypto.randomUUID(),
+      partId,
+      eventType: 'ready_for_pickup',
+      payload: { cubby: 'B-04' },
+    });
+    await db.insert(auditEvents).values({
+      memberId: phIdMemberId,
+      eventType: 'bed_cleared',
+      entityType: 'plate',
+      entityId: batchId,
+      details: { printer_action: 'start_next' },
     });
 
     const savedParts = await db
