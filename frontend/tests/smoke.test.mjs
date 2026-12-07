@@ -6,29 +6,45 @@ import { MAX_FILE_SIZE, MAX_BATCH_SIZE, canContinue, validateFiles, formatMiB } 
 import { PROFILES, MATERIALS, defaultPartSettings, resolvePartSettings, partScale, partSupportAngle } from "../src/scripts/print-settings.ts";
 import { parseEstMinutes } from "../src/scripts/queue-page.ts";
 import { resolveApiBase, shouldRedirectUnauthorized } from "../src/scripts/operator-api-base.ts";
+import { accountDisplayName, afterSignIn, hiveSignInDestination } from "../src/scripts/auth-api.ts";
 import { failureReasonLabel, printerProgressPercent, printerStateLabel } from "../src/scripts/operator-ui.ts";
 
 const queuePage = await readFile(new URL("../dist/index.html", import.meta.url), "utf8");
 const myPrintsPage = await readFile(new URL("../dist/my-prints/index.html", import.meta.url), "utf8");
 const submitPage = await readFile(new URL("../dist/submit/index.html", import.meta.url), "utf8");
+const signInPage = await readFile(new URL("../dist/sign-in/index.html", import.meta.url), "utf8");
+const signInEmailPage = await readFile(new URL("../dist/sign-in/email/index.html", import.meta.url), "utf8");
 const operatorSignIn = await readFile(new URL("../dist/operators/sign-in/index.html", import.meta.url), "utf8");
 const operatorInbox = await readFile(new URL("../dist/operators/index.html", import.meta.url), "utf8");
 const operatorPrinters = await readFile(new URL("../dist/operators/printers/index.html", import.meta.url), "utf8");
 const operatorCompleted = await readFile(new URL("../dist/operators/completed/index.html", import.meta.url), "utf8");
+const operatorMaterials = await readFile(new URL("../dist/operators/materials/index.html", import.meta.url), "utf8");
+const operatorHiveMembers = await readFile(new URL("../dist/operators/hive-members/index.html", import.meta.url), "utf8");
 const operatorClearance = await readFile(new URL("../dist/operators/clearance/index.html", import.meta.url), "utf8");
 const operatorFailure = await readFile(new URL("../dist/operators/failure/index.html", import.meta.url), "utf8");
 
 test("the operator workspace exposes the complete guided flow", () => {
 	assert.match(operatorSignIn, /Operator sign in/);
+	assert.match(signInPage, /Sign in to PrintHive/);
+	assert.match(signInPage, /HIVE member/);
+	assert.match(signInPage, /Purdue Hackers ID/);
+	assert.match(signInPage, /Continue with Purdue Hackers ID/);
+	assert.match(signInEmailPage, /Continue to PrintHive/);
 	assert.match(operatorInbox, /Attendant action inbox/);
 	assert.match(operatorPrinters, /edge relay/i);
 	assert.match(operatorCompleted, /Completed prints/);
+	assert.match(operatorMaterials, /Manage materials &amp; colours/);
+	assert.match(operatorMaterials, /Add material type/);
+	assert.match(operatorHiveMembers, /Manage HIVE members/);
+	assert.match(operatorHiveMembers, /Preview additions/);
 	assert.match(operatorClearance, /Loading clearance task/);
 	assert.match(operatorFailure, /Loading failed part details/);
-	for (const page of [operatorInbox, operatorPrinters, operatorCompleted]) {
+	for (const page of [operatorInbox, operatorPrinters, operatorCompleted, operatorMaterials, operatorHiveMembers]) {
 		assert.match(page, /Action inbox/);
 		assert.match(page, /href="\/operators\/printers"/);
 		assert.match(page, /href="\/operators\/completed"/);
+		assert.match(page, /href="\/operators\/materials"/);
+		assert.match(page, /href="\/operators\/hive-members"/);
 	}
 });
 
@@ -55,6 +71,10 @@ test("the operator API stays on the same local hostname and preserves login erro
 });
 
 test("the queue home matches the final design S0 (hero, live queue, printers)", () => {
+	assert.match(queuePage, />Queue</);
+	assert.match(queuePage, /href="\/my-prints"[^>]*>My prints</);
+	assert.match(queuePage, /href="\/operators"[^>]*>Operator Dashboard</);
+	assert.match(queuePage, /href="\/sign-in"[^>]*>Sign in</);
 	assert.match(queuePage, /HIVE/);
 	assert.match(queuePage, /3d printing/);
 	assert.match(queuePage, /href="\/submit"/);
@@ -99,6 +119,7 @@ test("the intake offers exactly the three FR-05 profiles and default settings", 
 	assert.match(submitPage, /id="setting-color"/);
 	assert.match(submitPage, /id="setting-supports"/);
 	assert.match(submitPage, /id="setting-scale"/);
+	assert.match(submitPage, /id="contact-section"/);
 	assert.match(submitPage, /<input id="email"[^>]*type="email"/);
 	assert.match(submitPage, /<input id="email"[^>]*pattern="[^"]*purdue[^"]*edu"/, "email input keeps the purdue.edu pattern");
 });
@@ -162,6 +183,26 @@ test("the FR-05 profiles pin layer height, walls and infill like the backend pre
 	assert.equal(partSupportAngle({ ...global, supportAngle: "" }), undefined);
 	assert.equal(partSupportAngle({ ...global, supportAngle: "45" }), 45);
 	assert.equal(partSupportAngle({ ...global, supportAngle: "91" }), null);
+});
+
+test("auth helpers normalize redirect destinations and display names", () => {
+	assert.equal(afterSignIn("/operators"), "/operators");
+	assert.equal(afterSignIn("/submit"), "/submit");
+	assert.equal(afterSignIn("https://evil.example"), "/");
+	assert.equal(hiveSignInDestination("/submit"), "/submit");
+	assert.equal(hiveSignInDestination("/operators"), "/my-prints");
+	assert.equal(
+		accountDisplayName({ provider: "hive", subject: "pete@purdue.edu", display_name: null }),
+		"pete",
+	);
+	assert.equal(
+		accountDisplayName({ provider: "purduehackers", subject: "sub-123", display_name: "Artus Mosquet" }),
+		"Artus Mosquet",
+	);
+	assert.equal(
+		accountDisplayName({ provider: "purduehackers", subject: "sub-123", display_name: null }),
+		"Purdue Hackers ID",
+	);
 });
 
 test("est. time strings parse to minutes, including minutes-only formats", () => {

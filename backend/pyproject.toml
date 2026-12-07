@@ -9,7 +9,9 @@ authors = [
 requires-python = ">=3.13"
 dependencies = [
     "fastapi>=0.115,<1",
+    "httpx>=0.28,<1",
     "libsql>=0.1.11,<1",
+    "pyjwt[crypto]>=2.10,<3",
     "python-dotenv>=1,<2",
     "python-multipart>=0.0.18,<1",
     "uvicorn>=0.34,<1",

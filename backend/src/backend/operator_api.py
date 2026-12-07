@@ -234,7 +234,7 @@ def current_operator(
             db.execute(
                 """SELECT mi.member_id AS id,
                           mi.subject AS username,
-                          COALESCE(mi.display_name, mi.subject) AS display_name,
+                          COALESCE(mi.display_name, mi.verified_email, mi.subject) AS display_name,
                           COALESCE(mi.role, 'operator') AS role,
                           s.csrf_hash,
                           s.expires_at

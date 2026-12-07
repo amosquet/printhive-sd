@@ -7,6 +7,7 @@
  * confirming uploads the models to the Python API and displays its receipt.
  */
 import { IDENTITY_ROTATION } from '@time-estimator/browser-preview/pose';
+import { fetchMe, type Member } from './auth-api';
 import { validateFiles, MAX_BATCH_SIZE, formatMiB } from './file-validation.js';
 import { PrintPreview } from './print-preview';
 import { PREVIEW_PRINTERS, selectPreviewPrinter, fitsPreviewPrinter } from './preview-profile';
@@ -26,6 +27,7 @@ import {
   partSupportAngle,
   resolveColor,
   checkPrinterFit,
+  type Material,
   type SharedPartSettings,
   type PartOptions,
   type ResolvedPartSettings,
@@ -74,6 +76,33 @@ const state: FlowState = {
 let preview: PrintPreview;
 let activeUpload: XMLHttpRequest | null = null;
 let submissionId: string | null = null;
+let accountMember: Member | null = null;
+let activeMaterials: Material[] = MATERIALS;
+let globalFilamentTouched = false;
+
+function isLoopbackHost(host: string): boolean {
+  return host === 'localhost' || host === '127.0.0.1';
+}
+
+export function resolveSubmitApiBase(
+  configured: string | undefined,
+  hostname: string,
+  isDev: boolean,
+): string {
+  const raw = configured?.trim();
+  if (!raw) {
+    return isDev ? `http://${hostname}:8000` : '';
+  }
+  try {
+    const parsed = new URL(raw);
+    if (isLoopbackHost(parsed.hostname) && isLoopbackHost(hostname)) {
+      parsed.hostname = hostname;
+    }
+    return parsed.toString().replace(/\/$/, '');
+  } catch {
+    return raw.replace(/\/$/, '');
+  }
+}
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string): T => {
   const selector = id.startsWith('#') ? id : `#${id}`;
@@ -88,10 +117,10 @@ function activeEntry(): FileEntry | null {
 }
 function activeResolved(): ResolvedPartSettings {
   const entry = activeEntry();
-  return resolvePartSettings(state.global, entry ? state.partOptions.get(entry.file) : undefined, MATERIALS);
+  return resolvePartSettings(state.global, entry ? state.partOptions.get(entry.file) : undefined, activeMaterials);
 }
 function colorCode(settings: ResolvedPartSettings): string | undefined {
-  const material = MATERIALS.find((m) => m.name.toLowerCase() === settings.material.toLowerCase());
+  const material = activeMaterials.find((m) => m.name.toLowerCase() === settings.material.toLowerCase());
   return material?.colors.find((c) => c.name.toLowerCase() === settings.color.toLowerCase())?.code;
 }
 function scaledDims(entry: FileEntry, settings: ResolvedPartSettings): number[] {
@@ -281,7 +310,7 @@ function partSummary(entry: FileEntry, index: number): string {
   if (index === state.activeIndex) bits.push('Previewing');
   if (entry.parseError) bits.push('Unreadable');
   else if (entry.dims) {
-    const dims = scaledDims(entry, resolvePartSettings(state.global, part, MATERIALS));
+    const dims = scaledDims(entry, resolvePartSettings(state.global, part, activeMaterials));
     if (dims.length && !fitsAnyPrinter(dims)) bits.push('Too large');
   }
   return bits.join(' · ');
@@ -333,14 +362,14 @@ function fileOptionsHtml(): string {
   const entry = activeEntry();
   if (!entry) return '';
   const part = state.partOptions.get(entry.file) ?? { copies: 1, mirror: false, overrides: {} };
-  const resolved = resolvePartSettings(state.global, part, MATERIALS);
+  const resolved = resolvePartSettings(state.global, part, activeMaterials);
   const overrides = part.overrides;
   const profileOptions = PROFILES.map((p) => [p.id, `${p.name} — ${p.description}`] as [string, string]);
   const profileInherited = (() => {
     const p = getProfile(state.global.profile);
     return `${p.name} — ${p.description}`;
   })();
-  const material = MATERIALS.find((m) => m.name.toLowerCase() === resolved.material.toLowerCase()) ?? getDefaultMaterial(MATERIALS);
+  const material = activeMaterials.find((m) => m.name.toLowerCase() === resolved.material.toLowerCase()) ?? getDefaultMaterial(activeMaterials);
   const colorOptions = material.colors.map((c) => [c.name, c.name] as [string, string]);
   const supportsOptions = SUPPORTS.map((s) => [s, supportLabel(s)] as [string, string]);
   const unitsOptions: Array<[string, string]> = [
@@ -370,7 +399,7 @@ function fileOptionsHtml(): string {
       </div>
       <div class="field-grid part-settings-grid">
         ${overrideSelect('profile', 'Print profile', profileOptions, profileInherited)}
-        ${overrideSelect('material', 'Material', MATERIALS.map((m) => [m.name, m.name] as [string, string]), state.global.material)}
+        ${overrideSelect('material', 'Material', activeMaterials.map((m) => [m.name, m.name] as [string, string]), state.global.material)}
         <div class="part-color-field">
           <label>Filament color
             <select data-override="color" aria-label="Filament color for this part">
@@ -408,7 +437,7 @@ function renderReview() {
   $('#review-heading').textContent = files.length > 1 ? `Review your ${files.length} prints` : 'Review your print';
   const cards = files
     .map((entry, i) => {
-      const part = resolvePartSettings(state.global, state.partOptions.get(entry.file), MATERIALS);
+      const part = resolvePartSettings(state.global, state.partOptions.get(entry.file), activeMaterials);
       const profile = getProfile(part.profile);
       const swatchHex = resolveColor(part.color, colorCode(part));
       const stem = entry.file.name.replace(/\.(stl|obj)$/i, '').trim() || `Part ${i + 1}`;
@@ -443,11 +472,14 @@ function renderReview() {
 </div>`;
     })
     .join('');
+  const emailSummary = accountMember
+    ? ''
+    : `<div><dt>Purdue email</dt><dd class="review-value-text"><span>${esc(state.email.trim().toLowerCase())}</span></dd></div>`;
   $('#review-content').innerHTML = `<div class="detail-card review-card">
   <h3>Submission details</h3>
   <dl class="settings-grid review-overview-grid">
     <div><dt>${files.length > 1 ? 'Batch / project title' : 'Part title'}</dt><dd class="review-value-text">${esc(state.title.trim())}</dd></div>
-    <div><dt>Purdue email</dt><dd class="review-value-text"><span>${esc(state.email.trim().toLowerCase())}</span></dd></div>
+    ${emailSummary}
     <div><dt>Total parts</dt><dd class="review-value-text">${files.length} ${files.length === 1 ? 'file' : 'files'} (${totalCopies} ${totalCopies === 1 ? 'copy' : 'copies'})</dd></div>
   </dl>
   ${state.notes.trim() ? `<div class="review-notes-block"><span class="review-notes-label">Operator notes</span><p class="operator-notes">${esc(state.notes.trim())}</p></div>` : ''}
@@ -458,7 +490,7 @@ function renderReview() {
 /** Cache the receipt locally for the My prints page. */
 function rememberSubmittedPrint(id: string): void {
   const first = state.files[0];
-  const part = resolvePartSettings(state.global, first ? state.partOptions.get(first.file) : undefined, MATERIALS);
+  const part = resolvePartSettings(state.global, first ? state.partOptions.get(first.file) : undefined, activeMaterials);
   const print: MyPrint = {
     title: state.title.trim(),
     ref: id,
@@ -504,13 +536,16 @@ function resetFlow() {
   state.partOptions = new Map();
   state.title = '';
   state.notes = '';
-  state.email = '';
+  state.email = (accountMember?.email ?? '').trim().toLowerCase();
   state.step = 'details';
   state.busy = false;
   submissionId = null;
   ($('#part-title') as HTMLInputElement).value = '';
   ($('#operator-notes') as HTMLTextAreaElement).value = '';
-  ($('#email') as HTMLInputElement).value = '';
+  const emailInput = $('#email') as HTMLInputElement;
+  emailInput.value = state.email;
+  emailInput.required = accountMember === null;
+  $('#contact-section').hidden = accountMember !== null;
   $('#upload-progress').hidden = true;
   setSubmitButtons(false);
   showStep('details');
@@ -558,7 +593,7 @@ async function toReview(): Promise<boolean> {
   }
   for (let i = 0; i < state.files.length; i++) {
     const entry = state.files[i];
-    const part = resolvePartSettings(state.global, state.partOptions.get(entry.file), MATERIALS);
+    const part = resolvePartSettings(state.global, state.partOptions.get(entry.file), activeMaterials);
     if (partScale(part) === null) {
       revealFile(i);
       setFormMessage(`Enter a scale between 0.01% and 10000% for ${entry.file.name}.`);
@@ -583,11 +618,13 @@ async function toReview(): Promise<boolean> {
     flagInvalid($('#part-title'));
     return false;
   }
-  const email = state.email.trim().toLowerCase();
-  if (!/^[^@\s]+@purdue\.edu$/.test(email)) {
-    $('#email-message').textContent = 'Enter a Purdue email (you@purdue.edu).';
-    flagInvalid($('#email'));
-    return false;
+  if (!accountMember) {
+    const email = state.email.trim().toLowerCase();
+    if (!/^[^@\s]+@purdue\.edu$/.test(email)) {
+      $('#email-message').textContent = 'Enter a Purdue email (you@purdue.edu).';
+      flagInvalid($('#email'));
+      return false;
+    }
   }
   renderReview();
   showStep('review');
@@ -604,7 +641,7 @@ function setSubmitButtons(busy: boolean) {
 
 function submissionForm(id: string): FormData {
   const parts = state.files.map(({ file }) => {
-    const settings = resolvePartSettings(state.global, state.partOptions.get(file), MATERIALS);
+    const settings = resolvePartSettings(state.global, state.partOptions.get(file), activeMaterials);
     return {
       ...settings,
       scalePercent: Number(settings.scalePercent),
@@ -612,24 +649,35 @@ function submissionForm(id: string): FormData {
       rotation: state.orientations.get(file) ?? DEFAULT_ROTATION,
     };
   });
-  const form = new FormData();
-  form.set('submission', JSON.stringify({
+  const payload: Record<string, unknown> = {
     id,
     title: state.title.trim(),
-    email: state.email.trim().toLowerCase(),
     notes: state.notes.trim(),
     parts,
-  }));
+  };
+  if (accountMember) {
+    const memberEmail = accountMember.email?.trim().toLowerCase();
+    if (memberEmail) payload.email = memberEmail;
+  } else {
+    payload.email = state.email.trim().toLowerCase();
+  }
+  const form = new FormData();
+  form.set('submission', JSON.stringify(payload));
   for (const { file } of state.files) form.append('models', file);
   return form;
 }
 
 function startSubmit() {
   if (state.busy) return;
-  const api = (import.meta.env.PUBLIC_PRINT_API_URL ?? (import.meta.env.DEV ? 'http://127.0.0.1:8000' : '')).replace(/\/$/, '');
+  const api = resolveSubmitApiBase(
+    import.meta.env.PUBLIC_PRINT_API_URL,
+    window.location.hostname,
+    import.meta.env.DEV,
+  );
   const id = submissionId ??= crypto.randomUUID();
   const request = new XMLHttpRequest();
   request.open('POST', `${api}/api/prints`);
+  request.withCredentials = true;
   request.responseType = 'json';
   activeUpload = request;
   state.busy = true;
@@ -679,38 +727,49 @@ function startSubmit() {
 
 // ---------- global settings ----------
 
+function rebuildMaterialOptions() {
+  const select = $('#setting-material') as HTMLSelectElement;
+  select.innerHTML = activeMaterials
+    .map((m) => `<option value="${esc(m.name)}" ${m.name.toLowerCase() === state.global.material.toLowerCase() ? 'selected' : ''}>${esc(m.name)}</option>`)
+    .join('');
+  rebuildColorOptions();
+}
+
 function rebuildColorOptions() {
-  const material = MATERIALS.find((m) => m.name.toLowerCase() === state.global.material.toLowerCase()) ?? getDefaultMaterial(MATERIALS);
+  const material = activeMaterials.find((m) => m.name.toLowerCase() === state.global.material.toLowerCase()) ?? getDefaultMaterial(activeMaterials);
   const select = $('#setting-color') as HTMLSelectElement;
   select.innerHTML = material.colors
-    .map((c) => `<option value="${esc(c.name)}" ${c.name === state.global.color ? 'selected' : ''}>${esc(c.name)}</option>`)
+    .map((c) => `<option value="${esc(c.name)}" ${c.name.toLowerCase() === state.global.color.toLowerCase() ? 'selected' : ''}>${esc(c.name)}</option>`)
     .join('');
   updateSwatch();
 }
 
 function updateSwatch() {
-  const material = MATERIALS.find((m) => m.name.toLowerCase() === state.global.material.toLowerCase());
+  const material = activeMaterials.find((m) => m.name.toLowerCase() === state.global.material.toLowerCase());
   const code = material?.colors.find((c) => c.name.toLowerCase() === state.global.color.toLowerCase())?.code;
   ($('#color-swatch') as HTMLElement).style.backgroundColor = resolveColor(state.global.color, code);
 }
 
 function updateGlobalSettings(change: Partial<SharedPartSettings>) {
+  if (change.material !== undefined || change.color !== undefined) {
+    globalFilamentTouched = true;
+  }
   const next = { ...state.global, ...change };
   if (change.material !== undefined && change.color === undefined && change.material.toLowerCase() !== state.global.material.toLowerCase()) {
-    const target = MATERIALS.find((m) => m.name.toLowerCase() === change.material!.toLowerCase()) ?? getDefaultMaterial(MATERIALS);
+    const target = activeMaterials.find((m) => m.name.toLowerCase() === change.material!.toLowerCase()) ?? getDefaultMaterial(activeMaterials);
     next.color = getDefaultColor(target);
   }
-  const resolved = resolvePartSettings(next, undefined, MATERIALS);
+  const resolved = resolvePartSettings(next, undefined, activeMaterials);
   next.material = resolved.material;
   next.color = resolved.color;
   state.global = next;
   state.partOptions = new Map(
     [...state.partOptions].map(([file, part]) => [
       file,
-      { ...part, overrides: normalizePartOverrides(next, part.overrides, MATERIALS) },
+      { ...part, overrides: normalizePartOverrides(next, part.overrides, activeMaterials) },
     ]),
   );
-  rebuildColorOptions();
+  rebuildMaterialOptions();
   renderFileList();
   pushPreview();
 }
@@ -745,7 +804,7 @@ export function initSubmitFlow() {
       const part = state.partOptions.get(entry.file) ?? { copies: 1, mirror: false, overrides: {} };
       state.partOptions.set(entry.file, {
         ...part,
-        overrides: normalizePartOverrides(state.global, { ...part.overrides, units: 'm' }, MATERIALS),
+        overrides: normalizePartOverrides(state.global, { ...part.overrides, units: 'm' }, activeMaterials),
       });
       renderFileList();
       pushPreview();
@@ -834,7 +893,7 @@ export function initSubmitFlow() {
       else overrides[key] = value as never;
       state.partOptions.set(entry.file, {
         ...part,
-        overrides: normalizePartOverrides(state.global, overrides, MATERIALS),
+        overrides: normalizePartOverrides(state.global, overrides, activeMaterials),
       });
       renderFileList();
       pushPreview();
@@ -907,8 +966,55 @@ export function initSubmitFlow() {
   $('#cancel-button').addEventListener('click', () => activeUpload?.abort());
 
   // initial paint
-  rebuildColorOptions();
+  rebuildMaterialOptions();
   renderFileList();
   updateDropZone();
   pushPreview();
+
+  const apiBase = resolveSubmitApiBase(
+    import.meta.env.PUBLIC_PRINT_API_URL,
+    window.location.hostname,
+    import.meta.env.DEV,
+  );
+  void fetch(`${apiBase}/api/materials`, { cache: 'no-store' })
+    .then((res) => (res.ok ? res.json() : null))
+    .then((data) => {
+      if (!data || !Array.isArray(data.materials) || data.materials.length === 0) return;
+      activeMaterials = data.materials;
+      if (!globalFilamentTouched) {
+        const defaultMat = getDefaultMaterial(activeMaterials);
+        state.global = {
+          ...state.global,
+          material: defaultMat.name,
+          color: getDefaultColor(defaultMat),
+        };
+      } else {
+        const resolved = resolvePartSettings(state.global, undefined, activeMaterials);
+        state.global = { ...state.global, material: resolved.material, color: resolved.color };
+      }
+      state.partOptions = new Map(
+        [...state.partOptions].map(([file, part]) => [
+          file,
+          { ...part, overrides: normalizePartOverrides(state.global, part.overrides, activeMaterials) },
+        ]),
+      );
+      rebuildMaterialOptions();
+      renderFileList();
+      if (state.step === 'review') renderReview();
+      pushPreview();
+    })
+    .catch(() => undefined);
+
+  void fetchMe()
+    .then((session) => {
+      if (!session.authenticated || !session.member) return;
+      accountMember = session.member;
+      const memberEmail = (session.member.email ?? '').trim().toLowerCase();
+      state.email = memberEmail;
+      emailInput.value = memberEmail;
+      emailInput.required = false;
+      $('#contact-section').hidden = true;
+      if (state.step === 'review') renderReview();
+    })
+    .catch(() => undefined);
 }

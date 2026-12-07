@@ -21,16 +21,22 @@ const currentPath = Astro.url.pathname;
 		<header class="site-header">
 			<div class="header-inner">
 				<a class="wordmark" href="/" aria-label="PrintHive home">
-					<svg viewBox="0 0 22 24" aria-hidden="true" focusable="false"><path d="M11 1.6 20.2 6.9v10.2L11 22.4 1.8 17.1V6.9Z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg>
-					<span>PrintHive</span>
+					<svg viewBox="0 0 32 36" fill="none" aria-hidden="true" focusable="false"><path d="M16 2 30 10v16L16 34 2 26V10L16 2Z" stroke="currentColor" stroke-width="2.5"/><path d="m2 10 14 8 14-8M16 18v16M9 6l14 8v9" stroke="currentColor" stroke-width="2.5"/></svg>
+					<span>Print<span class="brand-light">Hive</span></span>
 				</a>
-				<nav aria-label="Primary navigation">
-					<a class:list={[{ active: currentPath === "/" }]} href="/">Queue</a>
-					<a class:list={[{ active: currentPath === "/submit" }]} href="/submit">Submit a print</a>
-					<a class:list={[{ active: currentPath === "/my-prints" }]} href="/my-prints">My prints</a>
-					<span class="nav-divider" aria-hidden="true"></span>
-					<a class:list={[{ active: currentPath.startsWith("/operators") }]} href="/operators">Operators</a>
+				<nav aria-label="Main navigation">
+					<a class:list={[{ active: currentPath === "/" }]} href="/" aria-current={currentPath === "/" ? "page" : undefined}>Queue</a>
+					<a class:list={[{ active: currentPath === "/submit" }]} href="/submit" aria-current={currentPath === "/submit" ? "page" : undefined}>Submit a print</a>
+					<a class:list={[{ active: currentPath === "/my-prints" }]} href="/my-prints" aria-current={currentPath === "/my-prints" ? "page" : undefined}>My prints</a>
+					<a class:list={[{ active: currentPath.startsWith("/operators") }]} href="/operators" id="nav-operator" hidden={!currentPath.startsWith("/operators")} aria-current={currentPath.startsWith("/operators") ? "page" : undefined}>Operator Dashboard</a>
 				</nav>
+				<div class="header-account">
+					<a class:list={["nav-sign-in", { active: currentPath === "/sign-in" }]} href="/sign-in" id="nav-sign-in" aria-current={currentPath === "/sign-in" ? "page" : undefined}>Sign in</a>
+					<div class="member-account" id="member-account" hidden>
+						<span class="member-account-name" id="member-account-name"></span>
+						<button type="button" class="member-sign-out" id="member-sign-out">Sign out</button>
+					</div>
+				</div>
 			</div>
 		</header>
 		<slot />
@@ -40,5 +46,40 @@ const currentPath = Astro.url.pathname;
 				<span>Secure campus print operations</span>
 			</div>
 		</footer>
+		<script>
+			import { accountDisplayName, fetchMe, signOut } from "../scripts/auth-api";
+
+			const signInLink = document.querySelector<HTMLAnchorElement>("#nav-sign-in");
+			const operatorLink = document.querySelector<HTMLAnchorElement>("#nav-operator");
+			const accountBox = document.querySelector<HTMLElement>("#member-account");
+			const accountName = document.querySelector<HTMLElement>("#member-account-name");
+			const signOutButton = document.querySelector<HTMLButtonElement>("#member-sign-out");
+
+			fetchMe()
+				.then((session) => {
+					if (!session.authenticated || !session.member) {
+						if (operatorLink) operatorLink.hidden = true;
+						if (signInLink) signInLink.hidden = false;
+						if (accountBox) accountBox.hidden = true;
+						return;
+					}
+					const label = accountDisplayName(session.member);
+					if (signInLink) signInLink.hidden = true;
+					if (operatorLink) operatorLink.hidden = !session.member.organizer;
+					if (accountName) {
+						accountName.textContent = label;
+						accountName.title = label;
+					}
+					if (accountBox) accountBox.hidden = false;
+				})
+				.catch(() => {
+					if (operatorLink) operatorLink.hidden = true;
+				});
+
+			signOutButton?.addEventListener("click", async () => {
+				await signOut().catch(() => undefined);
+				location.assign("/");
+			});
+		</script>
 	</body>
 </html>
