@@ -265,7 +265,6 @@ button.job-row:hover, button.job-row:focus-visible { border-color: var(--muted);
 button.job-row[aria-pressed="true"] { border-color: var(--purple); box-shadow: 0 0 0 1px var(--purple); }
 
 /* Header member account & /sign-in pages */
-.operator-badge { font-size: 12px; font-weight: 600; color: var(--ink); background: var(--amber-soft); border: 1px solid var(--line); border-radius: 4px; padding: 3px 8px; margin-right: 10px; white-space: nowrap; }
 .member-account { display: flex; align-items: center; gap: 10px; font-size: 13px; color: var(--ink); }
 .member-account-name { max-width: 20ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
 .member-sign-out { background: transparent; border: 0; border-left: 1px solid var(--line); padding: 6px 10px; border-radius: 4px; color: inherit; font: inherit; font-weight: 600; cursor: pointer; }
