@@ -1,0 +1,133 @@
+---
+import BaseLayout from "../../layouts/BaseLayout.astro";
+---
+<BaseLayout title="Sign in | PrintHive" description="Sign in to PrintHive with your HIVE Purdue email or Purdue Hackers ID.">
+	<main class="page">
+		<section class="login-panel member-login member-login-choice" id="sign-in-choice">
+			<h1>Sign in to PrintHive</h1>
+			<div class="sign-in-options">
+				<section aria-labelledby="hive-sign-in">
+					<h2 id="hive-sign-in">HIVE member</h2>
+					<p>Use the @purdue.edu email you registered with HIVE.</p>
+					<p class="notice error" id="hive-error" role="alert" hidden></p>
+					<form id="hive-form">
+						<label class="field">
+							Purdue email
+							<input id="hive-email" name="email" type="email" autocomplete="email" maxlength="254" required />
+						</label>
+						<button type="submit" class="button secondary" id="hive-submit">Email me a sign-in link</button>
+					</form>
+				</section>
+				<section aria-labelledby="id-sign-in">
+					<h2 id="id-sign-in">Purdue Hackers ID</h2>
+					<p>Use your Purdue Hackers ID account to sign in.</p>
+					<p class="notice error" id="id-error" role="alert" hidden>
+						Purdue Hackers ID sign-in didn’t finish. Try again below.
+					</p>
+					<form id="id-form">
+						<button type="submit" class="button secondary" id="id-submit">Continue with Purdue Hackers ID</button>
+					</form>
+				</section>
+			</div>
+		</section>
+
+		<section class="login-panel member-login" id="sign-in-sent" hidden>
+			<h1>Check your email</h1>
+			<p role="status">
+				If <strong id="sent-email"></strong> is registered with HIVE, you’ll receive a sign-in link. It expires in 15 minutes.
+			</p>
+			<p>Check your spam folder if the link doesn’t arrive.</p>
+			<p class="notice error" id="resend-error" role="alert" hidden></p>
+			<div class="member-actions">
+				<button type="button" class="button secondary" id="resend-button">Resend link</button>
+				<a href="/sign-in" id="change-email-link">Change email</a>
+			</div>
+		</section>
+	</main>
+	<script>
+		import {
+			afterSignIn,
+			fetchMe,
+			hiveSignInDestination,
+			idSignInUrl,
+			requestHiveLink,
+		} from "../../scripts/auth-api";
+
+		const params = new URLSearchParams(window.location.search);
+		const requested = params.get("next");
+		const next = afterSignIn(requested);
+		const hiveNext = hiveSignInDestination(requested);
+		const retryHref = `/sign-in?${new URLSearchParams({ next: requested === null ? "/my-prints" : next }).toString()}`;
+
+		const choiceSection = document.querySelector<HTMLElement>("#sign-in-choice")!;
+		const sentSection = document.querySelector<HTMLElement>("#sign-in-sent")!;
+		const hiveForm = document.querySelector<HTMLFormElement>("#hive-form")!;
+		const hiveEmailInput = document.querySelector<HTMLInputElement>("#hive-email")!;
+		const hiveSubmit = document.querySelector<HTMLButtonElement>("#hive-submit")!;
+		const hiveError = document.querySelector<HTMLElement>("#hive-error")!;
+		const idForm = document.querySelector<HTMLFormElement>("#id-form")!;
+		const idError = document.querySelector<HTMLElement>("#id-error")!;
+		const sentEmail = document.querySelector<HTMLElement>("#sent-email")!;
+		const resendButton = document.querySelector<HTMLButtonElement>("#resend-button")!;
+		const resendError = document.querySelector<HTMLElement>("#resend-error")!;
+		const changeEmailLink = document.querySelector<HTMLAnchorElement>("#change-email-link")!;
+
+		changeEmailLink.href = retryHref;
+		if (params.has("id_error")) {
+			idError.hidden = false;
+		}
+
+		fetchMe()
+			.then((session) => {
+				if (session.authenticated && session.member) {
+					const dest = next === "/operators" && !session.member.organizer ? "/" : next;
+					location.replace(dest);
+				}
+			})
+			.catch(() => undefined);
+
+		idForm.addEventListener("submit", (event) => {
+			event.preventDefault();
+			location.assign(idSignInUrl(next));
+		});
+
+		let pendingEmail = "";
+
+		hiveForm.addEventListener("submit", async (event) => {
+			event.preventDefault();
+			hiveError.hidden = true;
+			hiveError.textContent = "";
+			const email = hiveEmailInput.value.trim();
+			hiveSubmit.disabled = true;
+			try {
+				await requestHiveLink(email, hiveNext);
+				pendingEmail = email;
+				sentEmail.textContent = email;
+				choiceSection.hidden = true;
+				sentSection.hidden = false;
+			} catch (reason) {
+				hiveError.textContent =
+					reason instanceof Error ? reason.message : "Sign-in is temporarily unavailable. Try again shortly.";
+				hiveError.hidden = false;
+			} finally {
+				hiveSubmit.disabled = false;
+			}
+		});
+
+		resendButton.addEventListener("click", async () => {
+			if (!pendingEmail) return;
+			resendError.hidden = true;
+			resendError.textContent = "";
+			resendButton.disabled = true;
+			try {
+				await requestHiveLink(pendingEmail, hiveNext);
+			} catch (reason) {
+				resendError.textContent =
+					reason instanceof Error ? reason.message : "Sign-in is temporarily unavailable. Try again shortly.";
+				resendError.hidden = false;
+			} finally {
+				resendButton.disabled = false;
+			}
+		});
+	</script>
+</BaseLayout>

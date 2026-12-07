@@ -4,27 +4,45 @@ import OperatorLayout from "../../layouts/OperatorLayout.astro";
 <OperatorLayout title="Operator sign in · PrintHive" description="Sign in to the PrintHive operator workspace.">
 	<main class="signin">
 		<h1>Operator sign in</h1>
-		<form id="sign-in-form">
-			<label class="field">Username <input name="username" autocomplete="username" required /></label>
-			<label class="field">Password <input name="password" type="password" autocomplete="current-password" required /></label>
-			<p class="error-message" id="sign-in-error" role="alert"></p>
-			<button class="button primary" type="submit">Sign in</button>
-		</form>
-		<p class="operator-muted">Contact an administrator for an operator account.</p>
+		<p class="operator-muted" id="operator-signin-status">Redirecting to Purdue Hackers ID sign in…</p>
+		<div class="task-actions" id="operator-signin-actions" hidden>
+			<a class="button primary" id="operator-phid-link" href="/sign-in?next=/operators">Continue with Purdue Hackers ID</a>
+			<button class="button secondary" id="operator-signout" type="button" hidden>Sign out</button>
+			<a class="button secondary" href="/">Back to queue</a>
+		</div>
 	</main>
 	<script>
-		import { api } from "../../scripts/operator-api";
-		const form = document.querySelector<HTMLFormElement>("#sign-in-form")!;
-		const error = document.querySelector<HTMLElement>("#sign-in-error")!;
-		form.addEventListener("submit", async (event) => {
-			event.preventDefault(); error.textContent = "";
-			const button = form.querySelector<HTMLButtonElement>("button")!;
-			button.disabled = true;
-			try {
-				const data = new FormData(form);
-				await api("/api/auth/operator/login", { method: "POST", body: JSON.stringify({ username: data.get("username"), password: data.get("password") }) });
-				location.assign("/operators");
-			} catch (reason) { error.textContent = reason instanceof Error ? reason.message : "Sign in failed."; button.disabled = false; }
+		import { fetchMe, idSignInUrl, signOut } from "../../scripts/auth-api";
+
+		const statusNode = document.querySelector<HTMLElement>("#operator-signin-status")!;
+		const actionsNode = document.querySelector<HTMLElement>("#operator-signin-actions")!;
+		const phidLink = document.querySelector<HTMLAnchorElement>("#operator-phid-link")!;
+		const signOutButton = document.querySelector<HTMLButtonElement>("#operator-signout")!;
+
+		phidLink.href = idSignInUrl("/operators");
+
+		signOutButton.addEventListener("click", async () => {
+			await signOut().catch(() => undefined);
+			location.assign("/sign-in?next=/operators");
 		});
+
+		fetchMe()
+			.then((session) => {
+				if (session.authenticated && session.member) {
+					if (session.member.organizer) {
+						location.replace("/operators");
+						return;
+					}
+					statusNode.textContent = "Operator access requires signing in with a Purdue Hackers ID organizer account.";
+					signOutButton.hidden = false;
+					actionsNode.hidden = false;
+					return;
+				}
+				location.replace("/sign-in?next=/operators");
+			})
+			.catch(() => {
+				statusNode.textContent = "Sign in with a Purdue Hackers ID organizer account to open the operator workspace.";
+				actionsNode.hidden = false;
+			});
 	</script>
 </OperatorLayout>

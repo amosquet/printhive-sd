@@ -395,13 +395,26 @@ function formatTimeLabel(iso: string | null | undefined): string {
 	return new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' }).format(date);
 }
 
+function isLoopbackHost(host: string): boolean {
+	return host === 'localhost' || host === '127.0.0.1';
+}
+
 function apiBaseUrl(): string {
 	const configured =
 		typeof import.meta !== 'undefined' && import.meta.env
 			? import.meta.env.PUBLIC_PRINT_API_URL ?? import.meta.env.PUBLIC_API_BASE_URL
 			: undefined;
 	const hostname = typeof window !== 'undefined' ? window.location.hostname : 'localhost';
-	return resolveApiBase(configured, hostname);
+	const resolved = resolveApiBase(configured, hostname);
+	try {
+		const parsed = new URL(resolved);
+		if (isLoopbackHost(parsed.hostname) && isLoopbackHost(hostname)) {
+			parsed.hostname = hostname;
+		}
+		return parsed.toString().replace(/\/$/, '');
+	} catch {
+		return resolved;
+	}
 }
 
 interface ServerPrintRecord {

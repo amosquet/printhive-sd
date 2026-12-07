@@ -3,6 +3,7 @@
 import json
 import logging
 import os
+import re
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from hashlib import sha256
@@ -26,15 +27,20 @@ from pydantic import (
 from starlette.datastructures import UploadFile
 
 from .db import get_database_config, open_db
+from .member_auth import get_current_member
+from .member_auth import router as auth_router
 from .my_prints_api import router as my_prints_router
+from .operator_api import SESSION_COOKIE, seed_operator_defaults
 from .operator_api import router as operator_router
-from .operator_api import seed_operator_defaults
+from .operator_settings import router as settings_router
+from .operator_settings import seed_material_defaults
 
 MAX_FILES = 10
 MAX_FILE_BYTES = 500 * 1024 * 1024
 MAX_METADATA_BYTES = 32 * 1024
 MAX_REQUEST_BYTES = MAX_FILES * MAX_FILE_BYTES + 256 * 1024
 LOG = logging.getLogger(__name__)
+_PURDUE_EMAIL_RE = re.compile(r"^[^@\s]+@purdue\.edu$", re.IGNORECASE)
 
 
 class PartSettings(BaseModel):
@@ -61,7 +67,7 @@ class Submission(BaseModel):
 
     id: UUID
     title: str = Field(min_length=1, max_length=200)
-    email: str = Field(max_length=254, pattern=r"^[^@\s]+@purdue\.edu$")
+    email: str | None = Field(default=None, max_length=254)
     notes: str = Field(max_length=5000)
     parts: list[PartSettings] = Field(min_length=1, max_length=MAX_FILES)
 
@@ -84,7 +90,11 @@ def store_submission(
     details: Submission,
     files: list[UploadFile],
     auth_token: str | None = None,
+    member_id: str | None = None,
 ) -> Receipt:
+    resolved_email = (details.email or "").strip()
+    if not resolved_email:
+        raise ValueError("Resolved submission email must not be empty.")
     fingerprint = sha256(details.model_dump_json().encode())
     part_digests: list[tuple[str, int]] = []
     for upload in files:
@@ -104,13 +114,14 @@ def store_submission(
     with open_db(database_url, auth_token=auth_token) as db:
         saved = db.execute(
             """INSERT INTO print_submissions
-                   (id, title, email, notes, request_hash, status, priority, created_at, updated_at)
-               VALUES (?, ?, ?, ?, ?, 'submitted', 0, ?, ?)
+                   (id, member_id, title, email, notes, request_hash, status, priority, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, 'submitted', 0, ?, ?)
                ON CONFLICT (id) DO NOTHING RETURNING id""",
             (
                 submission_id,
+                member_id,
                 details.title,
-                details.email,
+                resolved_email,
                 details.notes,
                 request_hash,
                 now,
@@ -175,7 +186,10 @@ def create_app() -> FastAPI:
                 db.execute("SELECT id FROM printers LIMIT 0")
                 db.execute("SELECT id FROM dispatch_batches LIMIT 0")
                 db.execute("SELECT code FROM cubbies LIMIT 0")
+                db.execute("SELECT id FROM materials LIMIT 0")
+                db.execute("SELECT id FROM material_colors LIMIT 0")
                 seed_operator_defaults(db)
+                seed_material_defaults(db)
 
         try:
             await run_in_threadpool(check_database)
@@ -203,6 +217,8 @@ def create_app() -> FastAPI:
         allow_headers=["Content-Type", "X-CSRF-Token"],
     )
     app.include_router(operator_router)
+    app.include_router(auth_router)
+    app.include_router(settings_router)
     app.include_router(my_prints_router)
 
     @app.post("/api/prints", response_model=Receipt, status_code=201)
@@ -237,6 +253,25 @@ def create_app() -> FastAPI:
                 raise HTTPException(
                     422, "Check your Purdue email, print title, and part settings."
                 ) from None
+            member = await run_in_threadpool(
+                get_current_member, request, request.cookies.get(SESSION_COOKIE)
+            )
+            if member is not None:
+                resolved_email = (
+                    (member.get("email") or "").strip().lower()
+                    or (details.email or "").strip().lower()
+                    or str(member["subject"])
+                )
+                details = details.model_copy(update={"email": resolved_email})
+                member_id: str | None = member["id"]
+            else:
+                candidate_email = (details.email or "").strip().lower()
+                if not _PURDUE_EMAIL_RE.match(candidate_email):
+                    raise HTTPException(
+                        422, "Check your Purdue email, print title, and part settings."
+                    )
+                details = details.model_copy(update={"email": candidate_email})
+                member_id = None
             if len(details.parts) != len(files):
                 raise HTTPException(
                     422, "Include one settings entry for each uploaded file."
@@ -253,7 +288,7 @@ def create_app() -> FastAPI:
                     raise HTTPException(413, "Each model must be 500 MB or smaller.")
             try:
                 return await run_in_threadpool(
-                    store_submission, database_url, details, files, auth_token
+                    store_submission, database_url, details, files, auth_token, member_id
                 )
             except (libsql.Error, OSError, ValueError) as error:
                 LOG.error("Unable to save print submission (%s)", type(error).__name__)

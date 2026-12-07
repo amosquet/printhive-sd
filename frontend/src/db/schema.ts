@@ -437,6 +437,38 @@ export const auditEvents = sqliteTable(
   (table) => [index('audit_events_entity_idx').on(table.entityType, table.entityId)],
 );
 
+export const materials = sqliteTable(
+  'materials',
+  {
+    id: integer('id').primaryKey({ autoIncrement: true }),
+    name: text('name').notNull().unique(),
+    isDefault: integer('is_default', { mode: 'boolean' }).notNull().default(false),
+    createdAt: text('created_at').notNull().default(utcNow),
+  },
+  (table) => [uniqueIndex('materials_single_default_idx').on(table.isDefault).where(sql`${table.isDefault} = 1`)],
+);
+
+export const materialColors = sqliteTable(
+  'material_colors',
+  {
+    id: integer('id').primaryKey({ autoIncrement: true }),
+    materialId: integer('material_id')
+      .notNull()
+      .references(() => materials.id, { onDelete: 'cascade' }),
+    name: text('name').notNull(),
+    code: text('code').notNull().default(''),
+    isDefault: integer('is_default', { mode: 'boolean' }).notNull().default(false),
+    createdAt: text('created_at').notNull().default(utcNow),
+  },
+  (table) => [
+    uniqueIndex('material_colors_material_name_idx').on(table.materialId, table.name),
+    index('material_colors_material_idx').on(table.materialId),
+    uniqueIndex('material_colors_single_default_idx')
+      .on(table.materialId, table.isDefault)
+      .where(sql`${table.isDefault} = 1`),
+  ],
+);
+
 export type Member = typeof members.$inferSelect;
 export type NewMember = typeof members.$inferInsert;
 export type MemberIdentity = typeof memberIdentities.$inferSelect;
@@ -475,3 +507,7 @@ export type NotificationOutboxEntry = typeof notificationOutbox.$inferSelect;
 export type NewNotificationOutboxEntry = typeof notificationOutbox.$inferInsert;
 export type AuditEvent = typeof auditEvents.$inferSelect;
 export type NewAuditEvent = typeof auditEvents.$inferInsert;
+export type MaterialRow = typeof materials.$inferSelect;
+export type NewMaterialRow = typeof materials.$inferInsert;
+export type MaterialColorRow = typeof materialColors.$inferSelect;
+export type NewMaterialColorRow = typeof materialColors.$inferInsert;

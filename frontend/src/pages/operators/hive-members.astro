@@ -1,0 +1,174 @@
+---
+import OperatorLayout from "../../layouts/OperatorLayout.astro";
+---
+<OperatorLayout title="Manage HIVE members · PrintHive" description="Manage whitelisted Purdue emails for non-Purdue Hackers ID sign-in." active="hive-members">
+	<main class="failure-stack">
+		<div class="operator-heading">
+			<h1 class="operator-title">Manage HIVE members</h1>
+			<a class="button secondary" href="/operators">Back to inbox</a>
+		</div>
+		<p class="notice" id="hive-status" role="status" hidden></p>
+		<p class="notice error" id="hive-error" role="alert" hidden></p>
+
+		<div class="operator-management">
+			<section class="operator-panel" aria-label="Add HIVE emails">
+				<h2>Add HIVE emails</h2>
+				<form id="hive-preview-form">
+					<label class="field" for="hive-emails">
+						Purdue email addresses
+						<span class="operator-muted" id="hive-email-help">Enter one @purdue.edu email or paste a column, one address per line.</span>
+						<textarea id="hive-emails" name="emails" rows="7" maxlength="16000" required aria-describedby="hive-email-help"></textarea>
+					</label>
+					<div class="inline-actions">
+						<button type="submit" class="button primary" id="hive-preview-button">Preview additions</button>
+					</div>
+				</form>
+
+				<div id="hive-preview-panel" class="preview-box" hidden>
+					<h3>Import preview</h3>
+					<p id="hive-preview-summary"></p>
+					<p class="notice error" id="hive-preview-invalid" hidden></p>
+					<ul class="whitelist-preview-list" id="hive-preview-list"></ul>
+					<form id="hive-add-form" hidden>
+						<div class="inline-actions">
+							<button type="submit" class="button primary" id="hive-add-button">Add emails</button>
+						</div>
+					</form>
+				</div>
+			</section>
+
+			<section class="operator-panel" aria-label="Whitelisted emails">
+				<h2>Whitelisted emails (<span id="whitelist-count">0</span>)</h2>
+				<div id="whitelist-container"><p class="loading">Loading whitelist…</p></div>
+			</section>
+		</div>
+	</main>
+	<script>
+		import { api } from "../../scripts/operator-api";
+		import { escapeHtml as escape } from "../../scripts/operator-ui";
+
+		const statusNode = document.querySelector<HTMLElement>("#hive-status")!;
+		const errorNode = document.querySelector<HTMLElement>("#hive-error")!;
+		const previewForm = document.querySelector<HTMLFormElement>("#hive-preview-form")!;
+		const emailsInput = document.querySelector<HTMLTextAreaElement>("#hive-emails")!;
+		const previewButton = document.querySelector<HTMLButtonElement>("#hive-preview-button")!;
+		const previewPanel = document.querySelector<HTMLElement>("#hive-preview-panel")!;
+		const previewSummary = document.querySelector<HTMLElement>("#hive-preview-summary")!;
+		const previewInvalid = document.querySelector<HTMLElement>("#hive-preview-invalid")!;
+		const previewList = document.querySelector<HTMLElement>("#hive-preview-list")!;
+		const addForm = document.querySelector<HTMLFormElement>("#hive-add-form")!;
+		const addButton = document.querySelector<HTMLButtonElement>("#hive-add-button")!;
+		const countNode = document.querySelector<HTMLElement>("#whitelist-count")!;
+		const container = document.querySelector<HTMLElement>("#whitelist-container")!;
+
+		let pendingEmails: string[] = [];
+
+		function clearNotices() {
+			statusNode.hidden = true;
+			statusNode.textContent = "";
+			errorNode.hidden = true;
+			errorNode.textContent = "";
+		}
+
+		function showStatus(text: string) {
+			errorNode.hidden = true;
+			statusNode.textContent = text;
+			statusNode.hidden = false;
+		}
+
+		function showError(text: string) {
+			statusNode.hidden = true;
+			errorNode.textContent = text;
+			errorNode.hidden = false;
+		}
+
+		function renderWhitelist(emails: string[]) {
+			countNode.textContent = String(emails.length);
+			if (!emails.length) {
+				container.innerHTML = `<p class="operator-muted">No HIVE emails yet.</p>`;
+				return;
+			}
+			container.innerHTML = `<ul class="whitelist-list">${emails
+				.map(
+					(email) =>
+						`<li class="whitelist-row"><span>${escape(email)}</span><button type="button" class="button secondary" data-remove-email="${escape(email)}" aria-label="Remove ${escape(email)}">Remove</button></li>`,
+				)
+				.join("")}</ul>`;
+			for (const button of container.querySelectorAll<HTMLButtonElement>("[data-remove-email]")) {
+				button.addEventListener("click", async () => {
+					const target = button.dataset.removeEmail!;
+					clearNotices();
+					button.disabled = true;
+					try {
+						const data = await api(`/api/operator/hive-whitelist/${encodeURIComponent(target)}`, {
+							method: "DELETE",
+						});
+						renderWhitelist(data.emails);
+						showStatus(`Removed HIVE sign-in access for ${target}.`);
+					} catch (reason) {
+						showError(reason instanceof Error ? reason.message : "Could not remove email.");
+						button.disabled = false;
+					}
+				});
+			}
+		}
+
+		previewForm.addEventListener("submit", async (event) => {
+			event.preventDefault();
+			clearNotices();
+			previewButton.disabled = true;
+			try {
+				const data = await api("/api/operator/hive-whitelist/preview", {
+					method: "POST",
+					body: JSON.stringify({ raw: emailsInput.value }),
+				});
+				pendingEmails = data.emails;
+				previewSummary.textContent = `${data.emails.length} to add · ${data.duplicates} duplicates · ${data.invalid.length} invalid`;
+				if (data.invalid.length > 0) {
+					previewInvalid.textContent = `Skipped invalid rows: ${data.invalid.join(", ")}`;
+					previewInvalid.hidden = false;
+				} else {
+					previewInvalid.hidden = true;
+					previewInvalid.textContent = "";
+				}
+				previewList.innerHTML = data.emails.map((email: string) => `<li>${escape(email)}</li>`).join("");
+				addButton.textContent = `Add ${data.emails.length} email${data.emails.length === 1 ? "" : "s"}`;
+				addForm.hidden = data.emails.length === 0;
+				previewPanel.hidden = false;
+			} catch (reason) {
+				showError(reason instanceof Error ? reason.message : "Could not preview whitelist additions.");
+			} finally {
+				previewButton.disabled = false;
+			}
+		});
+
+		addForm.addEventListener("submit", async (event) => {
+			event.preventDefault();
+			if (!pendingEmails.length) return;
+			clearNotices();
+			addButton.disabled = true;
+			try {
+				const data = await api("/api/operator/hive-whitelist", {
+					method: "POST",
+					body: JSON.stringify({ raw: pendingEmails.join("\n") }),
+				});
+				pendingEmails = [];
+				emailsInput.value = "";
+				previewPanel.hidden = true;
+				addForm.hidden = true;
+				renderWhitelist(data.emails);
+				showStatus(`Added ${data.added} HIVE member email${data.added === 1 ? "" : "s"}.`);
+			} catch (reason) {
+				showError(reason instanceof Error ? reason.message : "PrintHive could not update the whitelist.");
+			} finally {
+				addButton.disabled = false;
+			}
+		});
+
+		api("/api/operator/hive-whitelist")
+			.then((data) => renderWhitelist(data.emails))
+			.catch((reason) => {
+				container.innerHTML = `<p class="error-message">${escape(reason instanceof Error ? reason.message : "Unable to load whitelist.")}</p>`;
+			});
+	</script>
+</OperatorLayout>
