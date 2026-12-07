@@ -267,8 +267,16 @@ def test_dispatch_approved_submission_uploads_gcode_and_creates_batch(approval_e
         def close(self):
             pass
 
-    monkeypatch.setattr(printer_gateway, "get_adapter_for_printer", lambda _db, _pid: FakeAdapter())
-    monkeypatch.setattr(printer_gateway, "refresh_printer", lambda _db, _pid: {})
+    monkeypatch.setattr(
+        printer_gateway,
+        "get_adapter_for_printer",
+        lambda _pid, _db_url, auth_token=None: FakeAdapter(),
+    )
+    monkeypatch.setattr(
+        printer_gateway,
+        "refresh_printer",
+        lambda _pid, _db_url, auth_token=None: None,
+    )
 
     with TestClient(create_app()) as client:
         csrf = _login_operator(client)

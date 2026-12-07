@@ -25,7 +25,7 @@ from .operator_api import (
     mutation_operator,
 )
 from .operator_settings import _list_materials_with_colors, resolve_color_code
-from .printers.base import PrinterConfigError, PrinterError
+from .printers.base import PrinterError
 
 router = APIRouter(prefix="/api", tags=["operator-approvals"])
 
@@ -698,8 +698,10 @@ def dispatch_approved_submission(
             raise HTTPException(400, "Submission has no parts to print.")
 
         try:
-            adapter = printer_gateway.get_adapter_for_printer(db, body.printer_id)
-        except PrinterConfigError as exc:
+            adapter = printer_gateway.get_adapter_for_printer(
+                body.printer_id, db_url, auth_token=auth_token
+            )
+        except PrinterError as exc:
             raise HTTPException(400, str(exc)) from exc
 
         part_id = str(part["id"])
@@ -825,7 +827,7 @@ def dispatch_approved_submission(
         )
         db.commit()
         try:
-            printer_gateway.refresh_printer(db, body.printer_id)
+            printer_gateway.refresh_printer(body.printer_id, db_url, auth_token=auth_token)
         except PrinterError as exc:
             logging.getLogger(__name__).warning("Post-dispatch refresh skipped: %s", exc)
 
