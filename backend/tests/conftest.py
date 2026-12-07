@@ -7,11 +7,56 @@ pipeline is exercised against them. If the directory is empty the tests skip.
 
 from __future__ import annotations
 
+import secrets
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from uuid import uuid4
 
 import pytest
 
 STL_DIR = Path(__file__).parent / "stl"
+
+
+@pytest.fixture
+def member_sign_in():
+    """Seed a verified member + session row and set the session cookie on a client.
+
+    Returns a callable ``(db_url, client, *, email=...) -> member_id`` so tests
+    that hit endpoints requiring sign-in can authenticate without the OIDC flow.
+    """
+
+    def _sign_in(db_url: str, client, *, email: str = "student@purdue.edu") -> str:
+        from backend.db import open_db
+        from backend.operator_api import SESSION_COOKIE, _digest_hex, _utc_iso
+
+        token = secrets.token_urlsafe(32)
+        member_id = str(uuid4())
+        with open_db(db_url) as db:
+            db.execute(
+                "INSERT INTO members (id, contact_email) VALUES (?, ?)",
+                (member_id, email),
+            )
+            db.execute(
+                """INSERT INTO member_identities
+                   (provider, subject, member_id, verified_email, active)
+                   VALUES ('purduehackers', ?, ?, ?, 1)""",
+                (email, member_id, email),
+            )
+            db.execute(
+                """INSERT INTO member_sessions
+                   (token_hash, provider, subject, organizer, csrf_hash, expires_at)
+                   VALUES (?, 'purduehackers', ?, 0, ?, ?)""",
+                (
+                    _digest_hex(token),
+                    email,
+                    _digest_hex(token),
+                    _utc_iso(datetime.now(UTC) + timedelta(days=1)),
+                ),
+            )
+        client.cookies.set(SESSION_COOKIE, token)
+        return member_id
+
+    return _sign_in
 
 
 def discover_stl_files() -> list[Path]:

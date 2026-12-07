@@ -30,7 +30,8 @@ def turso_local_db(tmp_path, monkeypatch):
     return url
 
 
-def _submit(client: TestClient, filename: str, model: bytes):
+def _submit(client: TestClient, db_url: str, sign_in, filename: str, model: bytes):
+    sign_in(db_url, client)
     request_id = uuid4()
     details = {
         "id": str(request_id),
@@ -70,10 +71,10 @@ def _fixture_slicer(src, out, **_settings):
     return fixture_slice_stl(src, out)
 
 
-def test_upload_slice_and_schedule(turso_local_db):
+def test_upload_slice_and_schedule(turso_local_db, member_sign_in):
     model = (Path(__file__).parent / "stl" / "cube_20mm.stl").read_bytes()
     with TestClient(create_app()) as client:
-        request_id, retry = _submit(client, "cube.stl", model)
+        request_id, retry = _submit(client, turso_local_db, member_sign_in, "cube.stl", model)
         assert retry().status_code == 201
 
     calls = []
@@ -137,9 +138,9 @@ def test_upload_slice_and_schedule(turso_local_db):
     assert eligibility(turso_local_db, "bambu-x1c", long_shift, now=now, policy=policy) == ()
 
 
-def test_unsupported_submission_stays_ineligible(turso_local_db):
+def test_unsupported_submission_stays_ineligible(turso_local_db, member_sign_in):
     with TestClient(create_app()) as client:
-        request_id, _ = _submit(client, "part.obj", b"v 0 0 0\n")
+        request_id, _ = _submit(client, turso_local_db, member_sign_in, "part.obj", b"v 0 0 0\n")
     assert process_one(turso_local_db, "prusa-mk4", slicer=_fixture_slicer) == request_id
     with open_db(turso_local_db) as db:
         status, duration, gcode = db.execute(
@@ -156,9 +157,9 @@ def test_unsupported_submission_stays_ineligible(turso_local_db):
     assert eligibility(turso_local_db, "prusa-mk4", shifts, now=now, policy=PriorityPolicy(0)) == ()
 
 
-def test_malformed_stl_fails_before_slicing(turso_local_db):
+def test_malformed_stl_fails_before_slicing(turso_local_db, member_sign_in):
     with TestClient(create_app()) as client:
-        request_id, _ = _submit(client, "broken.stl", b"not an STL")
+        request_id, _ = _submit(client, turso_local_db, member_sign_in, "broken.stl", b"not an STL")
 
     calls = []
 
@@ -183,10 +184,10 @@ def test_malformed_stl_fails_before_slicing(turso_local_db):
     assert process_one(turso_local_db, "prusa-mk4", slicer=slicer) is None
 
 
-def test_expired_claim_is_retried(turso_local_db):
+def test_expired_claim_is_retried(turso_local_db, member_sign_in):
     model = (Path(__file__).parent / "stl" / "cube_20mm.stl").read_bytes()
     with TestClient(create_app()) as client:
-        request_id, _ = _submit(client, "cube.stl", model)
+        request_id, _ = _submit(client, turso_local_db, member_sign_in, "cube.stl", model)
     expired = _utc_iso(datetime.now(UTC) - timedelta(seconds=5))
     with open_db(turso_local_db) as db:
         part_id = db.execute(
@@ -211,10 +212,10 @@ def test_expired_claim_is_retried(turso_local_db):
     assert process_one(turso_local_db, "prusa-mk4", slicer=_fixture_slicer) is None
 
 
-def test_backfills_existing_upload_idempotently(turso_local_db):
+def test_backfills_existing_upload_idempotently(turso_local_db, member_sign_in):
     model = (Path(__file__).parent / "stl" / "cube_20mm.stl").read_bytes()
     with TestClient(create_app()) as client:
-        request_id, _ = _submit(client, "cube.stl", model)
+        request_id, _ = _submit(client, turso_local_db, member_sign_in, "cube.stl", model)
     with open_db(turso_local_db) as db:
         assert db.execute("SELECT count(*) FROM part_slices").fetchone()[0] == 0
     assert process_one(turso_local_db, "prusa-mk4", slicer=_fixture_slicer) == request_id
@@ -227,10 +228,10 @@ def test_backfills_existing_upload_idempotently(turso_local_db):
     assert rows == [(str(request_id), "completed", 1)]
 
 
-def test_duration_without_extrusion_is_not_eligible(turso_local_db):
+def test_duration_without_extrusion_is_not_eligible(turso_local_db, member_sign_in):
     model = (Path(__file__).parent / "stl" / "cube_20mm.stl").read_bytes()
     with TestClient(create_app()) as client:
-        request_id, _ = _submit(client, "cube.stl", model)
+        request_id, _ = _submit(client, turso_local_db, member_sign_in, "cube.stl", model)
 
     def travel_only_slicer(src, out, **settings):
         out.mkdir()

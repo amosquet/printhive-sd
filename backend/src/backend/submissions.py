@@ -3,7 +3,6 @@
 import json
 import logging
 import os
-import re
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from hashlib import sha256
@@ -40,7 +39,6 @@ MAX_FILE_BYTES = 500 * 1024 * 1024
 MAX_METADATA_BYTES = 32 * 1024
 MAX_REQUEST_BYTES = MAX_FILES * MAX_FILE_BYTES + 256 * 1024
 LOG = logging.getLogger(__name__)
-_PURDUE_EMAIL_RE = re.compile(r"^[^@\s]+@purdue\.edu$", re.IGNORECASE)
 
 
 class PartSettings(BaseModel):
@@ -256,22 +254,15 @@ def create_app() -> FastAPI:
             member = await run_in_threadpool(
                 get_current_member, request, request.cookies.get(SESSION_COOKIE)
             )
-            if member is not None:
-                resolved_email = (
-                    (member.get("email") or "").strip().lower()
-                    or (details.email or "").strip().lower()
-                    or str(member["subject"])
-                )
-                details = details.model_copy(update={"email": resolved_email})
-                member_id: str | None = member["id"]
-            else:
-                candidate_email = (details.email or "").strip().lower()
-                if not _PURDUE_EMAIL_RE.match(candidate_email):
-                    raise HTTPException(
-                        422, "Check your Purdue email, print title, and part settings."
-                    )
-                details = details.model_copy(update={"email": candidate_email})
-                member_id = None
+            if member is None:
+                raise HTTPException(401, "Sign in to submit a print.")
+            resolved_email = (
+                (member.get("email") or "").strip().lower()
+                or (details.email or "").strip().lower()
+                or str(member["subject"])
+            )
+            details = details.model_copy(update={"email": resolved_email})
+            member_id: str | None = member["id"]
             if len(details.parts) != len(files):
                 raise HTTPException(
                     422, "Include one settings entry for each uploaded file."
