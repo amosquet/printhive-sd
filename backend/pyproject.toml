@@ -9,7 +9,7 @@ authors = [
 requires-python = ">=3.13"
 dependencies = [
     "fastapi>=0.115,<1",
-    "psycopg[binary]>=3.2,<4",
+    "libsql>=0.1.11,<1",
     "python-dotenv>=1,<2",
     "python-multipart>=0.0.18,<1",
     "uvicorn>=0.34,<1",

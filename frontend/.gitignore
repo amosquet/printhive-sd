@@ -25,3 +25,10 @@ pnpm-debug.log*
 
 # Provisioned checksum-pinned browser engine (see preview:runtime)
 /public/preview-engine/
+
+# Local SQLite / libSQL databases
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3

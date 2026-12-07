@@ -6,13 +6,15 @@ inspector (Final Design S5–S7) for the print you select; `/submit` is the
 print submission flow (part details + default print settings + per-part
 options → review → submit), with an interactive three.js preview that slices
 the selected model in the browser. The submit page sends files and settings
-to the Python API. After the API confirms that PostgreSQL saved them, the
+to the Python API. After the API confirms that Turso (libSQL) saved them, the
 browser stores a receipt summary for the "View my print" screen.
 
 ## Start the frontend and API together
 
-Set up the PostgreSQL database and `backend/.env` as described in the
-[backend README](../backend/README.md#print-submission-api). Run
+Configure `TURSO_DATABASE_URL` and `TURSO_AUTH_TOKEN` in `frontend/.env` and
+`backend/.env` (see `.env.example` for local `file:` defaults), then apply the
+Drizzle schema with `bun run db:migrate` from `frontend/` (see the
+[backend README](../backend/README.md#print-submission-api)). Run
 `bun install --frozen-lockfile` and then `bun dev` from `frontend/`. Astro
 runs on port 4321 by default and the Python API runs on port 8000.
 For a frontend-only session, use `bun run astro dev --background`.

@@ -19,3 +19,10 @@ build/
 
 # macOS
 .DS_Store
+
+# Local SQLite / libSQL databases
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
