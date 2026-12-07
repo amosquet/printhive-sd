@@ -265,6 +265,7 @@ def slice_part_for_printer(
             workdir / "output",
             settings=settings_arg,
             datadir=datadir_arg,
+            material=str(_material or "PLA"),
             profile=str(profile),
             printer=printer,
             working_dir=workdir,
@@ -496,6 +497,7 @@ def process_one(
             output = slicer(
                 path,
                 path.parent / "output",
+                material=part.material,
                 profile=part.profile,
                 printer=printer,
                 working_dir=path.parent,
