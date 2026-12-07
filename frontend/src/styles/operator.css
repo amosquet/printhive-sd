@@ -21,6 +21,16 @@
 .printer-operator-card .camera { max-width: none; height: 210px; }
 .printer-header { display: flex; justify-content: space-between; gap: 12px; align-items: flex-start; }
 .printer-header h2 { margin: 0; font-size: 24px; }
+.printer-progress-row { display: flex; flex-direction: column; gap: 6px; margin-top: 10px; }
+.printer-progress-meta { display: flex; justify-content: space-between; font-size: 13px; color: var(--muted); }
+.printer-progress-meta strong { color: var(--ink); }
+.printer-progress { appearance: none; width: 100%; height: 8px; border: 0 solid; border-radius: 999px; background: var(--gray-soft); overflow: clip; }
+.printer-progress::-webkit-progress-bar { background: transparent; }
+.printer-progress::-webkit-progress-value { background: var(--green); border-radius: 999px; transition: inline-size 0.3s; }
+.printer-progress::-moz-progress-bar { background: var(--green); border-radius: 999px; transition: inline-size 0.3s; }
+.failure-stack { display: flex; flex-direction: column; gap: 16px; }
+.failure-fieldset { border: 0; padding: 0; margin: 16px 0 0; }
+.failure-fieldset legend { font-size: 13px; font-weight: 600; margin-bottom: 10px; }
 .operator-muted { color: var(--muted); }
 .error-message { color: var(--red); font-size: 13px; min-height: 18px; }
 .loading { color: var(--muted); padding: 36px 0; }

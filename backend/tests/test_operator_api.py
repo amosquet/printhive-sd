@@ -198,9 +198,9 @@ def test_login_session_logout_csrf_and_edge_relay(operator_database):
 
         telemetry = {
             "event_id": "telemetry-event-0001",
-            "state": "available",
+            "state": "printing",
             "current_plate_id": None,
-            "telemetry": {"bed_c": 34, "nozzle_c": 38},
+            "telemetry": {"bed_c": 60, "nozzle_c": 215, "progress_pct": 64},
         }
         assert (
             client.post(
@@ -214,7 +214,10 @@ def test_login_session_logout_csrf_and_edge_relay(operator_database):
             headers={"Authorization": "Bearer test-edge-token"},
         )
         assert edge.status_code == 200
-        assert edge.json()["state"] == "available"
+        assert edge.json()["state"] == "printing"
+        printers_after = client.get("/api/operator/printers").json()["printers"]
+        bambu = next(p for p in printers_after if p["id"] == "bambu-h2d-pro")
+        assert bambu["progress_pct"] == 64.0
         replay = client.post(
             "/api/edge/printers/bambu-h2d-pro/telemetry",
             json=telemetry,

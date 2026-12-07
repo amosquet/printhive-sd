@@ -6,6 +6,7 @@ import { MAX_FILE_SIZE, MAX_BATCH_SIZE, canContinue, validateFiles, formatMiB } 
 import { PROFILES, MATERIALS, defaultPartSettings, resolvePartSettings, partScale, partSupportAngle } from "../src/scripts/print-settings.ts";
 import { parseEstMinutes } from "../src/scripts/queue-page.ts";
 import { resolveApiBase, shouldRedirectUnauthorized } from "../src/scripts/operator-api-base.ts";
+import { failureReasonLabel, printerProgressPercent, printerStateLabel } from "../src/scripts/operator-ui.ts";
 
 const queuePage = await readFile(new URL("../dist/index.html", import.meta.url), "utf8");
 const myPrintsPage = await readFile(new URL("../dist/my-prints/index.html", import.meta.url), "utf8");
@@ -15,6 +16,7 @@ const operatorInbox = await readFile(new URL("../dist/operators/index.html", imp
 const operatorPrinters = await readFile(new URL("../dist/operators/printers/index.html", import.meta.url), "utf8");
 const operatorCompleted = await readFile(new URL("../dist/operators/completed/index.html", import.meta.url), "utf8");
 const operatorClearance = await readFile(new URL("../dist/operators/clearance/index.html", import.meta.url), "utf8");
+const operatorFailure = await readFile(new URL("../dist/operators/failure/index.html", import.meta.url), "utf8");
 
 test("the operator workspace exposes the complete guided flow", () => {
 	assert.match(operatorSignIn, /Operator sign in/);
@@ -22,11 +24,26 @@ test("the operator workspace exposes the complete guided flow", () => {
 	assert.match(operatorPrinters, /edge relay/i);
 	assert.match(operatorCompleted, /Completed prints/);
 	assert.match(operatorClearance, /Loading clearance task/);
+	assert.match(operatorFailure, /Loading failed part details/);
 	for (const page of [operatorInbox, operatorPrinters, operatorCompleted]) {
 		assert.match(page, /Action inbox/);
 		assert.match(page, /href="\/operators\/printers"/);
 		assert.match(page, /href="\/operators\/completed"/);
 	}
+});
+
+test("printer progress and failure reason helpers format operator state cleanly", () => {
+	assert.equal(printerProgressPercent({ state: "printing", progress_pct: 63.6 }), 64);
+	assert.equal(printerProgressPercent({ state: "printing", telemetry: { progress_pct: 120 } }), 100);
+	assert.equal(printerProgressPercent({ state: "printing", telemetry: { progress: -5 } }), 0);
+	assert.equal(printerProgressPercent({ state: "available", progress_pct: 50 }), null);
+	assert.equal(printerProgressPercent({ state: "printing" }), null);
+	assert.equal(printerStateLabel({ state: "printing", progress_pct: 42 }), "Printing · 42%");
+	assert.equal(printerStateLabel({ state: "finished_needs_clearing", progress_pct: 100 }), "finished needs clearing");
+	assert.equal(failureReasonLabel("bed_adhesion"), "Bed adhesion / warping");
+	assert.equal(failureReasonLabel("filament"), "Filament ran out");
+	assert.equal(failureReasonLabel("model"), "Problem with the model");
+	assert.equal(failureReasonLabel("other"), "Other issue");
 });
 
 test("the operator API stays on the same local hostname and preserves login errors", () => {

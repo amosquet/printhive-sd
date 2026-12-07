@@ -396,6 +396,7 @@ def _printer_rows(db) -> list[dict[str, Any]]:
                       bed_clear AS bed_cleared,
                       active_batch_id AS current_plate_id,
                       relay_connected,
+                      progress_pct,
                       telemetry,
                       last_telemetry_at,
                       version
