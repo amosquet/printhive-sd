@@ -1,0 +1,435 @@
+"""Unit tests for the Bambu Lab LAN (MQTT/TLS + Implicit FTPS) printer adapter."""
+
+from __future__ import annotations
+
+import base64
+import ssl
+from dataclasses import dataclass, field
+from typing import Any
+
+import pytest
+
+from backend.printers.bambu import (
+    BambuAdapter,
+    _build_ssl_context,
+    _is_mqtt_auth_failure,
+)
+from backend.printers.base import (
+    PrinterAuthError,
+    PrinterCommandError,
+    PrinterConfigError,
+    PrinterConnectionSpec,
+    PrinterUnavailableError,
+)
+
+
+@dataclass
+class FakeMqttTransport:
+    status_report: dict[str, Any] = field(default_factory=dict)
+    status_error: Exception | None = None
+    command_error: Exception | None = None
+    status_calls: list[dict[str, Any]] = field(default_factory=list)
+    published_commands: list[dict[str, Any]] = field(default_factory=list)
+
+    def request_status(
+        self,
+        *,
+        host: str,
+        port: int,
+        username: str,
+        password: str,
+        serial: str,
+        tls_verify: bool,
+        timeout_s: float,
+    ) -> dict[str, Any]:
+        self.status_calls.append(
+            {
+                "host": host,
+                "port": port,
+                "username": username,
+                "password": password,
+                "serial": serial,
+                "tls_verify": tls_verify,
+                "timeout_s": timeout_s,
+            }
+        )
+        if self.status_error is not None:
+            raise self.status_error
+        return self.status_report
+
+    def publish_command(
+        self,
+        *,
+        host: str,
+        port: int,
+        username: str,
+        password: str,
+        serial: str,
+        payload: dict[str, Any],
+        tls_verify: bool,
+        timeout_s: float,
+    ) -> None:
+        self.published_commands.append(
+            {
+                "host": host,
+                "port": port,
+                "username": username,
+                "password": password,
+                "serial": serial,
+                "payload": payload,
+                "tls_verify": tls_verify,
+                "timeout_s": timeout_s,
+            }
+        )
+        if self.command_error is not None:
+            raise self.command_error
+
+
+@dataclass
+class FakeFtpsTransport:
+    upload_error: Exception | None = None
+    uploads: list[dict[str, Any]] = field(default_factory=list)
+
+    def upload_file(
+        self,
+        *,
+        host: str,
+        port: int,
+        username: str,
+        password: str,
+        remote_path: str,
+        data: bytes,
+        tls_verify: bool,
+        timeout_s: float,
+    ) -> None:
+        self.uploads.append(
+            {
+                "host": host,
+                "port": port,
+                "username": username,
+                "password": password,
+                "remote_path": remote_path,
+                "data": data,
+                "tls_verify": tls_verify,
+                "timeout_s": timeout_s,
+            }
+        )
+        if self.upload_error is not None:
+            raise self.upload_error
+
+
+def _make_spec(
+    *,
+    config: dict[str, Any] | None = None,
+    credentials: dict[str, Any] | None = None,
+) -> PrinterConnectionSpec:
+    return PrinterConnectionSpec(
+        printer_id="printer-bambu-1",
+        provider="bambu",
+        config={"host": "192.168.1.50", "serial": "01S00A123456789"}
+        if config is None
+        else config,
+        credentials={"access_code": "12345678"} if credentials is None else credentials,
+    )
+
+
+def _make_adapter(
+    *,
+    mqtt: FakeMqttTransport | None = None,
+    ftps: FakeFtpsTransport | None = None,
+    config: dict[str, Any] | None = None,
+    credentials: dict[str, Any] | None = None,
+) -> tuple[BambuAdapter, FakeMqttTransport, FakeFtpsTransport]:
+    mqtt_fake = mqtt or FakeMqttTransport()
+    ftps_fake = ftps or FakeFtpsTransport()
+    adapter = BambuAdapter.from_spec(
+        _make_spec(config=config, credentials=credentials),
+        mqtt_transport=mqtt_fake,
+        ftps_transport=ftps_fake,
+    )
+    return adapter, mqtt_fake, ftps_fake
+
+
+@pytest.mark.parametrize(
+    ("gcode_state", "expected_state"),
+    [
+        ("IDLE", "available"),
+        ("idle", "available"),
+        ("READY", "available"),
+        ("PREPARE", "printing"),
+        ("RUNNING", "printing"),
+        ("PAUSE", "held"),
+        ("FINISH", "finished_needs_clearing"),
+        ("FAILED", "error"),
+        ("OFFLINE", "offline"),
+        ("UNKNOWN_STATE", "offline"),
+        (None, "offline"),
+    ],
+)
+def test_fetch_telemetry_state_mappings(
+    gcode_state: str | None,
+    expected_state: str,
+) -> None:
+    mqtt = FakeMqttTransport(
+        status_report={
+            "print": {
+                "gcode_state": gcode_state,
+                "mc_percent": 42.5,
+                "nozzle_temper": 215.2,
+                "nozzle_target_temper": 220.0,
+                "bed_temper": 59.8,
+                "bed_target_temper": 60.0,
+                "mc_remaining_time": 12.5,
+                "gcode_file": "/cache/benchy.gcode",
+            }
+        }
+    )
+    adapter, _, _ = _make_adapter(mqtt=mqtt)
+
+    telemetry = adapter.fetch_telemetry()
+
+    assert telemetry.state == expected_state
+    assert telemetry.progress_pct == 42.5
+    assert telemetry.nozzle_c == 215.2
+    assert telemetry.nozzle_target_c == 220.0
+    assert telemetry.bed_c == 59.8
+    assert telemetry.bed_target_c == 60.0
+    assert telemetry.time_remaining_s == 750.0
+    assert telemetry.current_file == "/cache/benchy.gcode"
+    assert mqtt.status_calls[0]["username"] == "bblp"
+    assert mqtt.status_calls[0]["port"] == 8883
+
+
+def test_fetch_telemetry_clamps_progress_and_subtask_fallback() -> None:
+    mqtt = FakeMqttTransport(
+        status_report={
+            "print": {
+                "gcode_state": "RUNNING",
+                "mc_percent": 150,
+                "mc_remaining_time": -1,
+                "gcode_file": "",
+                "subtask_name": "plate_1.3mf",
+            }
+        }
+    )
+    adapter, _, _ = _make_adapter(mqtt=mqtt)
+
+    telemetry = adapter.fetch_telemetry()
+
+    assert telemetry.progress_pct == 100.0
+    assert telemetry.time_remaining_s is None
+    assert telemetry.current_file == "plate_1.3mf"
+
+
+def test_upload_gcode_without_start_print() -> None:
+    adapter, mqtt, ftps = _make_adapter(
+        config={
+            "host": "192.168.1.50",
+            "serial": "01S00A123456789",
+            "upload_dir": "cache/",
+        }
+    )
+
+    result = adapter.upload_gcode("benchy.gcode", b"G28\nG1 X10\n", start_print=False)
+
+    assert result.remote_path == "/cache/benchy.gcode"
+    assert result.started is False
+    assert len(ftps.uploads) == 1
+    assert ftps.uploads[0]["remote_path"] == "/cache/benchy.gcode"
+    assert ftps.uploads[0]["port"] == 990
+    assert ftps.uploads[0]["data"] == b"G28\nG1 X10\n"
+    assert mqtt.published_commands == []
+
+
+def test_upload_gcode_file_with_start_print() -> None:
+    adapter, mqtt, ftps = _make_adapter()
+
+    result = adapter.upload_gcode("cube.gcode", b"G28\n", start_print=True)
+
+    assert result.remote_path == "/cache/cube.gcode"
+    assert result.started is True
+    assert len(ftps.uploads) == 1
+    assert len(mqtt.published_commands) == 1
+    assert mqtt.published_commands[0]["payload"] == {
+        "print": {
+            "command": "gcode_file",
+            "param": "/cache/cube.gcode",
+            "sequence_id": "0",
+        }
+    }
+
+
+def test_upload_3mf_with_start_print_uses_project_file() -> None:
+    adapter, mqtt, ftps = _make_adapter(
+        config={
+            "host": "192.168.1.50",
+            "serial": "01S00A123456789",
+            "use_ams": True,
+            "bed_leveling": False,
+        }
+    )
+
+    result = adapter.upload_gcode("benchy.gcode.3mf", b"PK\x03\x04", start_print=True)
+
+    assert result.remote_path == "/cache/benchy.gcode.3mf"
+    assert result.started is True
+    assert len(ftps.uploads) == 1
+    assert len(mqtt.published_commands) == 1
+    assert mqtt.published_commands[0]["payload"] == {
+        "print": {
+            "command": "project_file",
+            "param": "Metadata/plate_1.gcode",
+            "url": "file:///sdcard/cache/benchy.gcode.3mf",
+            "subtask_name": "benchy.gcode.3mf",
+            "bed_leveling": False,
+            "flow_cali": False,
+            "vibration_cali": False,
+            "layer_inspect": False,
+            "use_ams": True,
+            "sequence_id": "0",
+        }
+    }
+
+
+def test_send_command_pause_resume_cancel() -> None:
+    adapter, mqtt, _ = _make_adapter()
+
+    adapter.send_command("pause")
+    adapter.send_command("resume")
+    adapter.send_command("cancel")
+
+    assert [c["payload"] for c in mqtt.published_commands] == [
+        {"print": {"command": "pause", "sequence_id": "0"}},
+        {"print": {"command": "resume", "sequence_id": "0"}},
+        {"print": {"command": "stop", "param": "", "sequence_id": "0"}},
+    ]
+
+
+def test_send_command_start_with_base64_gcode() -> None:
+    adapter, mqtt, ftps = _make_adapter()
+    encoded = base64.b64encode(b"G28\n").decode("ascii")
+
+    adapter.send_command("start", {"filename": "part.gcode", "gcode": encoded})
+
+    assert len(ftps.uploads) == 1
+    assert ftps.uploads[0]["data"] == b"G28\n"
+    assert mqtt.published_commands[0]["payload"]["print"]["command"] == "gcode_file"
+
+
+def test_send_command_start_with_remote_path_and_file() -> None:
+    adapter, mqtt, ftps = _make_adapter()
+
+    adapter.send_command("start", {"remote_path": "/cache/model.3mf"})
+    adapter.send_command("dispatch", {"file": "bracket.gcode"})
+
+    assert ftps.uploads == []
+    assert mqtt.published_commands[0]["payload"]["print"]["command"] == "project_file"
+    assert (
+        mqtt.published_commands[0]["payload"]["print"]["url"]
+        == "file:///sdcard/cache/model.3mf"
+    )
+    assert mqtt.published_commands[1]["payload"]["print"]["command"] == "gcode_file"
+    assert mqtt.published_commands[1]["payload"]["print"]["param"] == "/cache/bracket.gcode"
+
+
+@pytest.mark.parametrize(
+    ("config", "credentials"),
+    [
+        ({"serial": "01S00A"}, {"access_code": "12345678"}),
+        ({"host": "192.168.1.50"}, {"access_code": "12345678"}),
+        ({"host": "192.168.1.50", "serial": "01S00A"}, {}),
+        (
+            {"host": "192.168.1.50", "serial": "01S00A", "mqtt_port": 0},
+            {"access_code": "12345678"},
+        ),
+        (
+            {"host": "192.168.1.50", "serial": "01S00A", "timeout_s": -5},
+            {"access_code": "12345678"},
+        ),
+    ],
+)
+def test_from_spec_missing_or_invalid_config_raises(
+    config: dict[str, Any],
+    credentials: dict[str, Any],
+) -> None:
+    with pytest.raises(PrinterConfigError):
+        BambuAdapter.from_spec(_make_spec(config=config, credentials=credentials))
+
+
+def test_from_spec_password_fallback_for_access_code() -> None:
+    adapter, mqtt, _ = _make_adapter(credentials={"password": "fallback-code"})
+    mqtt.status_report = {"print": {"gcode_state": "IDLE"}}
+
+    telemetry = adapter.fetch_telemetry()
+    assert telemetry.state == "available"
+    assert mqtt.status_calls[0]["password"] == "fallback-code"
+
+
+@pytest.mark.parametrize(
+    "bad_filename",
+    [
+        "../secret.gcode",
+        "dir/../secret.gcode",
+        "..",
+        "",
+        "bad\x00name.gcode",
+    ],
+)
+def test_upload_gcode_rejects_traversal_and_invalid_filenames(bad_filename: str) -> None:
+    adapter, _, ftps = _make_adapter()
+
+    with pytest.raises(PrinterCommandError):
+        adapter.upload_gcode(bad_filename, b"G28\n")
+
+    assert ftps.uploads == []
+
+
+def test_error_propagation_from_transports() -> None:
+    auth_mqtt = FakeMqttTransport(status_error=PrinterAuthError("bad access code"))
+    adapter_auth, _, _ = _make_adapter(mqtt=auth_mqtt)
+    with pytest.raises(PrinterAuthError):
+        adapter_auth.fetch_telemetry()
+
+    down_mqtt = FakeMqttTransport(status_error=PrinterUnavailableError("timeout"))
+    adapter_down, _, _ = _make_adapter(mqtt=down_mqtt)
+    with pytest.raises(PrinterUnavailableError):
+        adapter_down.fetch_telemetry()
+
+    auth_ftps = FakeFtpsTransport(upload_error=PrinterAuthError("530 Login incorrect"))
+    adapter_ftps_auth, _, _ = _make_adapter(ftps=auth_ftps)
+    with pytest.raises(PrinterAuthError):
+        adapter_ftps_auth.upload_gcode("part.gcode", b"G28\n")
+
+    down_ftps = FakeFtpsTransport(upload_error=PrinterUnavailableError("conn refused"))
+    adapter_ftps_down, _, _ = _make_adapter(ftps=down_ftps)
+    with pytest.raises(PrinterUnavailableError):
+        adapter_ftps_down.upload_gcode("part.gcode", b"G28\n")
+
+
+def test_send_command_invalid_inputs() -> None:
+    adapter, _, _ = _make_adapter()
+
+    with pytest.raises(PrinterCommandError):
+        adapter.send_command("start", {})
+
+    with pytest.raises(PrinterCommandError):
+        adapter.send_command("start", {"filename": "a.gcode", "gcode": "not-valid-b64!"})
+
+    with pytest.raises(PrinterCommandError):
+        adapter.send_command("start", {"remote_path": "/cache/../evil.gcode"})
+
+    with pytest.raises(PrinterCommandError):
+        adapter.send_command("unknown_cmd")
+
+
+def test_ssl_context_and_mqtt_auth_helpers() -> None:
+    unverified = _build_ssl_context(False)
+    assert unverified.verify_mode == ssl.CERT_NONE
+    assert unverified.check_hostname is False
+
+    verified = _build_ssl_context(True)
+    assert verified.verify_mode == ssl.CERT_REQUIRED
+
+    assert _is_mqtt_auth_failure(135) is True
+    assert _is_mqtt_auth_failure("Not authorized") is True
+    assert _is_mqtt_auth_failure(0) is False

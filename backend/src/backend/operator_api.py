@@ -6,6 +6,7 @@ import base64
 import hashlib
 import hmac
 import json
+import logging
 import os
 import secrets
 from datetime import UTC, datetime, timedelta
@@ -20,6 +21,7 @@ from .db import open_db
 SESSION_COOKIE = "printhive_operator"
 CSRF_COOKIE = "printhive_csrf"
 SESSION_HOURS = 8
+LOG = logging.getLogger(__name__)
 
 PRINTER_SEEDS = (
     (
@@ -181,6 +183,16 @@ class MaintenanceRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     reason: str = Field(min_length=1, max_length=1000)
     idempotency_key: Annotated[str, StringConstraints(min_length=8, max_length=200)]
+
+
+class PrinterConnectionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    provider: Literal["prusa_link", "prusa_connect", "klipper", "bambu"]
+    transport: Literal["direct", "edge_tunnel"] = "direct"
+    config: dict[str, Any] = Field(default_factory=dict)
+    credentials: dict[str, Any] = Field(default_factory=dict)
+    enabled: bool = True
+    preserve_credentials: bool = False
 
 
 class EdgeTelemetryRequest(BaseModel):
@@ -428,12 +440,23 @@ def _printer_rows(db) -> list[dict[str, Any]]:
     return rows
 
 
+def _refresh_configured_printers(db_url: str, auth_token: str | None) -> None:
+    """Best-effort telemetry pull for printers with enabled printer_connections."""
+    from .printer_gateway import refresh_all_printers
+
+    try:
+        refresh_all_printers(db_url, auth_token=auth_token)
+    except Exception:
+        LOG.debug("configured printer refresh failed", exc_info=True)
+
+
 @router.get("/operator/dashboard")
 def dashboard(
     request: Request,
     operator: Annotated[dict[str, Any], Depends(current_operator)],
 ) -> dict[str, Any]:
     db_url, auth_token = _database_config(request)
+    _refresh_configured_printers(db_url, auth_token)
     now_iso = _utc_iso()
     with open_db(db_url, auth_token=auth_token) as db:
         shift = _dict_one(
@@ -513,6 +536,7 @@ def printers(
     _: Annotated[dict[str, Any], Depends(current_operator)],
 ) -> dict[str, Any]:
     db_url, auth_token = _database_config(request)
+    _refresh_configured_printers(db_url, auth_token)
     with open_db(db_url, auth_token=auth_token) as db:
         return {"printers": _printer_rows(db), "server_time": _utc_iso()}
 
@@ -1150,6 +1174,142 @@ def take_offline(
             ),
         )
     return {**printer, "command": command}
+
+
+def _require_printer(db, printer_id: str) -> None:
+    if not db.execute("SELECT 1 FROM printers WHERE id = ?", (printer_id,)).fetchone():
+        raise HTTPException(404, "Printer not found.")
+
+
+@router.get("/operator/printers/{printer_id}/connection")
+def get_printer_connection(
+    printer_id: str,
+    request: Request,
+    _: Annotated[dict[str, Any], Depends(current_operator)],
+) -> dict[str, Any]:
+    from .printer_gateway import load_connection_spec, redact_connection_spec
+
+    db_url, auth_token = _database_config(request)
+    with open_db(db_url, auth_token=auth_token) as db:
+        _require_printer(db, printer_id)
+    spec = load_connection_spec(
+        printer_id, db_url, auth_token=auth_token, include_disabled=True
+    )
+    if spec is None:
+        return {"configured": False, "printer_id": printer_id}
+    return {"configured": True, **redact_connection_spec(spec)}
+
+
+@router.put("/operator/printers/{printer_id}/connection")
+def put_printer_connection(
+    printer_id: str,
+    payload: PrinterConnectionRequest,
+    request: Request,
+    operator: Annotated[dict[str, Any], Depends(mutation_operator)],
+) -> dict[str, Any]:
+    from .printer_gateway import redact_connection_spec, upsert_connection_spec
+    from .printers.base import PrinterConfigError, PrinterConnectionSpec
+
+    db_url, auth_token = _database_config(request)
+    with open_db(db_url, auth_token=auth_token) as db:
+        _require_printer(db, printer_id)
+    spec = PrinterConnectionSpec(
+        printer_id=printer_id,
+        provider=payload.provider,
+        transport=payload.transport,
+        config=payload.config,
+        credentials=payload.credentials,
+        enabled=payload.enabled,
+    )
+    try:
+        saved = upsert_connection_spec(
+            spec,
+            db_url,
+            auth_token=auth_token,
+            preserve_credentials=payload.preserve_credentials,
+        )
+    except PrinterConfigError as error:
+        raise HTTPException(422, str(error)) from error
+
+    now_iso = _utc_iso()
+    with open_db(db_url, auth_token=auth_token) as db:
+        db.execute(
+            """INSERT INTO audit_events
+                   (member_id, event_type, entity_type, entity_id, details, created_at)
+               VALUES (?, 'printer_connection_updated', 'printer', ?, ?, ?)""",
+            (
+                operator["id"],
+                printer_id,
+                json.dumps(
+                    {
+                        "provider": saved.provider,
+                        "transport": saved.transport,
+                        "enabled": saved.enabled,
+                    }
+                ),
+                now_iso,
+            ),
+        )
+    return {"configured": True, **redact_connection_spec(saved)}
+
+
+@router.delete("/operator/printers/{printer_id}/connection")
+def delete_printer_connection(
+    printer_id: str,
+    request: Request,
+    operator: Annotated[dict[str, Any], Depends(mutation_operator)],
+) -> dict[str, Any]:
+    from .printer_gateway import delete_connection_spec
+
+    db_url, auth_token = _database_config(request)
+    with open_db(db_url, auth_token=auth_token) as db:
+        _require_printer(db, printer_id)
+    deleted = delete_connection_spec(printer_id, db_url, auth_token=auth_token)
+    if deleted:
+        now_iso = _utc_iso()
+        with open_db(db_url, auth_token=auth_token) as db:
+            db.execute(
+                """INSERT INTO audit_events
+                       (member_id, event_type, entity_type, entity_id, details, created_at)
+                   VALUES (?, 'printer_connection_deleted', 'printer', ?, ?, ?)""",
+                (operator["id"], printer_id, json.dumps({}), now_iso),
+            )
+    return {"ok": True, "deleted": deleted}
+
+
+@router.post("/operator/printers/{printer_id}/refresh")
+def refresh_printer_endpoint(
+    printer_id: str,
+    request: Request,
+    _: Annotated[dict[str, Any], Depends(mutation_operator)],
+) -> dict[str, Any]:
+    from .printer_gateway import refresh_printer
+
+    db_url, auth_token = _database_config(request)
+    with open_db(db_url, auth_token=auth_token) as db:
+        _require_printer(db, printer_id)
+    telemetry = refresh_printer(printer_id, db_url, auth_token=auth_token)
+    with open_db(db_url, auth_token=auth_token) as db:
+        printer = next(
+            (row for row in _printer_rows(db) if row["id"] == printer_id),
+            None,
+        )
+    return {"refreshed": telemetry is not None, "printer": printer}
+
+
+@router.post("/operator/printers/{printer_id}/dispatch-pending")
+def dispatch_pending_endpoint(
+    printer_id: str,
+    request: Request,
+    _: Annotated[dict[str, Any], Depends(mutation_operator)],
+) -> dict[str, Any]:
+    from .printer_gateway import dispatch_pending_commands
+
+    db_url, auth_token = _database_config(request)
+    with open_db(db_url, auth_token=auth_token) as db:
+        _require_printer(db, printer_id)
+    results = dispatch_pending_commands(printer_id, db_url, auth_token=auth_token)
+    return {"printer_id": printer_id, "results": results}
 
 
 @router.post("/edge/printers/{printer_id}/telemetry")

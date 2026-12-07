@@ -263,6 +263,34 @@ export const printers = sqliteTable(
   ],
 );
 
+export const printerConnections = sqliteTable(
+  'printer_connections',
+  {
+    printerId: text('printer_id')
+      .primaryKey()
+      .references(() => printers.id, { onDelete: 'cascade' }),
+    provider: text('provider', {
+      enum: ['prusa_link', 'prusa_connect', 'klipper', 'bambu'],
+    }).notNull(),
+    transport: text('transport', {
+      enum: ['direct', 'edge_tunnel'],
+    })
+      .notNull()
+      .default('direct'),
+    config: text('config', { mode: 'json' })
+      .$type<Record<string, unknown>>()
+      .notNull()
+      .default(sql`'{}'`),
+    credentials: text('credentials', { mode: 'json' })
+      .$type<Record<string, unknown>>()
+      .notNull()
+      .default(sql`'{}'`),
+    enabled: integer('enabled', { mode: 'boolean' }).notNull().default(true),
+    updatedAt: text('updated_at').notNull().default(utcNow),
+  },
+  (table) => [index('printer_connections_provider_idx').on(table.provider)],
+);
+
 export const dispatchBatches = sqliteTable(
   'dispatch_batches',
   {
@@ -489,6 +517,8 @@ export type PartSlice = typeof partSlices.$inferSelect;
 export type NewPartSlice = typeof partSlices.$inferInsert;
 export type Printer = typeof printers.$inferSelect;
 export type NewPrinter = typeof printers.$inferInsert;
+export type PrinterConnection = typeof printerConnections.$inferSelect;
+export type NewPrinterConnection = typeof printerConnections.$inferInsert;
 export type DispatchBatch = typeof dispatchBatches.$inferSelect;
 export type NewDispatchBatch = typeof dispatchBatches.$inferInsert;
 export type DispatchBatchItem = typeof dispatchBatchItems.$inferSelect;
