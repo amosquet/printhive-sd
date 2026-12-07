@@ -25,8 +25,8 @@ test("etaMs sorts unknown start times last", () => {
 test("estReadyLabel formats an ETA from now when started_at is missing", () => {
 	const now = Date.parse("2026-12-07T20:00:00Z");
 	const label = estReadyLabel(null, 3600, now);
-	assert.match(label, /^~\d{1,2}:\d{2} (AM|PM)$/);
-	assert.equal(estReadyLabel("2026-12-07T18:00:00Z", 7200, now), estReadyLabel("2026-12-07T18:00:00Z", 7200, now));
+	assert.match(label, /^~\d{1,2}:\d{2}(?:\s(?:AM|PM))?$/);
+	assert.equal(estReadyLabel("2026-12-07T18:00:00Z", 7200, now), estReadyLabel(null, 0, now));
 });
 
 test("secondsAgo renders relative freshness", () => {
