@@ -1,0 +1,139 @@
+"""Tests for automatic queue dispatch and telemetry worker."""
+
+from __future__ import annotations
+
+from hashlib import sha256
+from uuid import uuid4
+
+import pytest
+
+from backend import dispatch_worker, printer_gateway
+from backend.db import apply_drizzle_migrations, open_db
+from backend.operator_api import _utc_iso, seed_operator_defaults
+from backend.printers.base import Telemetry, UploadResult
+
+
+@pytest.fixture
+def dispatch_db(tmp_path):
+    db_path = tmp_path / "dispatch_worker_test.db"
+    url = f"file:{db_path}"
+    apply_drizzle_migrations(url)
+    now = _utc_iso()
+    with open_db(url) as db:
+        seed_operator_defaults(db)
+        db.execute(
+            """INSERT INTO printers
+                   (id, name, model_key, manufacturer, bed_x_mm, bed_y_mm, bed_z_mm, status, updated_at)
+               VALUES ('one', 'Prusa Core ONE (one)', 'prusa-core-one+', 'Prusa Research',
+                       250, 220, 270, 'available', ?)""",
+            (now,),
+        )
+        db.execute(
+            """INSERT INTO printer_connections
+                   (printer_id, provider, transport, config, credentials, enabled, updated_at)
+               VALUES ('one', 'prusa_link', 'direct', '{"base_url":"http://127.0.0.1"}',
+                       '{"api_key":"k"}', 1, ?)""",
+            (now,),
+        )
+    return url
+
+
+def _insert_submission_with_slice(
+    db_url: str,
+    *,
+    title: str,
+    approval_status: str,
+) -> tuple[str, str]:
+    sub_id = str(uuid4())
+    part_id = str(uuid4())
+    now = _utc_iso()
+    stl = b"solid x\nendsolid x\n"
+    with open_db(db_url) as db:
+        db.execute(
+            """INSERT INTO print_submissions
+                   (id, title, email, notes, request_hash, status, approval_status, priority,
+                    created_at, updated_at)
+               VALUES (?, ?, 'student@purdue.edu', '', ?, 'submitted', ?, 0, ?, ?)""",
+            (sub_id, title, sha256(sub_id.encode()).hexdigest(), approval_status, now, now),
+        )
+        db.execute(
+            """INSERT INTO print_submission_parts
+                   (id, submission_id, position, filename, file_size_bytes, file_sha256, model,
+                    profile, material, color, supports, units, scale_percent, copies, mirror,
+                    rotation, lifecycle_status, created_at)
+               VALUES (?, ?, 1, 'part.stl', ?, ?, ?, 'standard', 'PLA', 'black', 'operator',
+                       'mm', 100, 1, 0, '[1,0,0,0,1,0,0,0,1]', 'submitted', ?)""",
+            (part_id, sub_id, len(stl), sha256(stl).hexdigest(), stl, now),
+        )
+        db.execute(
+            """INSERT INTO part_slices
+                   (id, part_id, printer_model_key, status, gcode, gcode_sha256,
+                    duration_s, filament_mm, created_at, updated_at)
+               VALUES (?, ?, 'prusa-core-one+', 'completed', ?, ?, 1200.0, 2500.0, ?, ?)""",
+            (
+                str(uuid4()),
+                part_id,
+                b"; GCODE",
+                sha256(b"; GCODE").hexdigest(),
+                now,
+                now,
+            ),
+        )
+    return sub_id, part_id
+
+
+def test_tick_once_dispatches_only_approved_and_avoids_double_dispatch(dispatch_db, monkeypatch):
+    _pending_id, _ = _insert_submission_with_slice(
+        dispatch_db, title="Pending Part", approval_status="pending"
+    )
+    approved_id, approved_part = _insert_submission_with_slice(
+        dispatch_db, title="Approved Part", approval_status="approved"
+    )
+
+    uploads: list[tuple[str, bytes, bool]] = []
+
+    class FakeAdapter:
+        def upload_gcode(self, filename: str, gcode: bytes, *, start_print: bool = False):
+            uploads.append((filename, gcode, start_print))
+            return UploadResult(remote_path=f"/usb/{filename}", started=start_print, raw={})
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(
+        printer_gateway,
+        "refresh_printer",
+        lambda _pid, _url, auth_token=None: Telemetry(state="available"),
+    )
+    monkeypatch.setattr(
+        printer_gateway,
+        "get_adapter_for_printer",
+        lambda _pid, _url, auth_token=None: FakeAdapter(),
+    )
+
+    first = dispatch_worker.tick_once(dispatch_db)
+    assert len(first) == 1
+    assert first[0]["submission_id"] == approved_id
+    assert first[0]["printer_id"] == "one"
+    assert len(uploads) == 1
+    assert uploads[0][2] is True
+
+    # Second tick must not double-dispatch while printer is printing.
+    second = dispatch_worker.tick_once(dispatch_db)
+    assert second == []
+    assert len(uploads) == 1
+
+    with open_db(dispatch_db) as db:
+        sub_status = db.execute(
+            "SELECT status FROM print_submissions WHERE id = ?", (approved_id,)
+        ).fetchone()[0]
+        assert sub_status == "printing"
+        part_status = db.execute(
+            "SELECT lifecycle_status FROM print_submission_parts WHERE id = ?", (approved_part,)
+        ).fetchone()[0]
+        assert part_status == "printing"
+        printer_row = db.execute(
+            "SELECT status, active_batch_id FROM printers WHERE id = 'one'"
+        ).fetchone()
+        assert printer_row[0] == "printing"
+        assert printer_row[1] == first[0]["batch_id"]
