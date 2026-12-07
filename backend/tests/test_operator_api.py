@@ -1,16 +1,23 @@
-"""Authenticated operator API integration tests against isolated PostgreSQL."""
+"""Authenticated operator API integration tests against local Turso / libSQL."""
 
-import os
-from pathlib import Path
+from __future__ import annotations
+
+import json
+from datetime import UTC, datetime, timedelta
+from hashlib import sha256
 from uuid import uuid4
 
-import psycopg
 import pytest
 from fastapi.testclient import TestClient
-from psycopg import sql
-from psycopg.conninfo import make_conninfo
 
-from backend.operator_api import hash_password, verify_password
+from backend.db import apply_drizzle_migrations, open_db
+from backend.operator_api import (
+    _digest_hex,
+    _utc_iso,
+    hash_password,
+    seed_operator_defaults,
+    verify_password,
+)
 from backend.submissions import create_app
 
 
@@ -23,38 +30,116 @@ def test_password_hash_is_salted_and_verifiable():
 
 
 @pytest.fixture
-def operator_database(monkeypatch):
-    url = os.environ.get("PRINTHIVE_TEST_DATABASE_URL")
-    if not url:
-        pytest.skip("Set PRINTHIVE_TEST_DATABASE_URL to run PostgreSQL integration tests.")
-    schema = f"operator_test_{uuid4().hex}"
-    with psycopg.connect(url, autocommit=True) as admin:
-        admin.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(schema)))
-        try:
-            dsn = make_conninfo(url, options=f"-c search_path={schema}")
-            monkeypatch.setenv("DATABASE_URL", dsn)
-            monkeypatch.setenv("FRONTEND_ORIGINS", "http://testserver")
-            monkeypatch.setenv("EDGE_RELAY_TOKEN", "test-edge-token")
-            with psycopg.connect(dsn) as db:
-                root = Path(__file__).parents[1] / "sql"
-                for name in ("print_submissions.sql", "slice_jobs.sql", "operator_flow.sql"):
-                    db.execute((root / name).read_text())
-                db.execute(
-                    "INSERT INTO operators(username, display_name, password_hash) VALUES (%s, %s, %s)",
-                    ("artus.m", "Artus M.", hash_password("long-test-password")),
-                )
-            yield dsn
-        finally:
-            admin.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(schema)))
+def operator_database(tmp_path, monkeypatch):
+    db_path = tmp_path / "operator_test.db"
+    url = f"file:{db_path}"
+    apply_drizzle_migrations(url)
+    monkeypatch.setenv("TURSO_DATABASE_URL", url)
+    monkeypatch.delenv("TURSO_AUTH_TOKEN", raising=False)
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.setenv("FRONTEND_ORIGINS", "http://testserver")
+    monkeypatch.setenv("EDGE_RELAY_TOKEN", "test-edge-token")
+
+    member_id = str(uuid4())
+    non_org_member_id = str(uuid4())
+    now_iso = _utc_iso()
+    with open_db(url) as db:
+        seed_operator_defaults(db)
+        db.execute(
+            "INSERT INTO members (id, created_at, updated_at) VALUES (?, ?, ?)",
+            (member_id, now_iso, now_iso),
+        )
+        db.execute(
+            """INSERT INTO member_identities
+                   (provider, subject, member_id, display_name,
+                    password_hash, role, organizer, active)
+               VALUES ('hive', 'artus.m', ?, 'Artus M.', ?, 'operator', 1, 1)""",
+            (member_id, hash_password("long-test-password")),
+        )
+        db.execute(
+            "INSERT INTO members (id, created_at, updated_at) VALUES (?, ?, ?)",
+            (non_org_member_id, now_iso, now_iso),
+        )
+        db.execute(
+            """INSERT INTO member_identities
+                   (provider, subject, member_id, display_name,
+                    password_hash, role, organizer, active)
+               VALUES ('hive', 'student.user', ?, 'Student', ?, NULL, 0, 1)""",
+            (non_org_member_id, hash_password("student-password")),
+        )
+    return url
 
 
-def test_login_session_dashboard_and_csrf(operator_database):
+def _insert_submission_with_parts(
+    db,
+    *,
+    title: str,
+    email: str,
+    filenames: list[str],
+) -> tuple[str, list[str]]:
+    sub_id = str(uuid4())
+    now_iso = _utc_iso()
+    db.execute(
+        """INSERT INTO print_submissions
+               (id, title, email, notes, request_hash, status, priority, created_at, updated_at)
+           VALUES (?, ?, ?, '', ?, 'submitted', 0, ?, ?)""",
+        (sub_id, title, email, sha256(sub_id.encode()).hexdigest(), now_iso, now_iso),
+    )
+    part_ids: list[str] = []
+    for pos, name in enumerate(filenames):
+        part_id = str(uuid4())
+        part_ids.append(part_id)
+        db.execute(
+            """INSERT INTO print_submission_parts
+                   (id, submission_id, position, filename, file_size_bytes,
+                    file_sha256, model, profile, material, color, supports,
+                    units, scale_percent, copies, mirror, rotation, created_at)
+               VALUES (?, ?, ?, ?, 3, ?, ?, 'standard', 'PLA', 'Black', 'operator',
+                       'mm', 100, 1, 0, '[1,0,0,0,1,0,0,0,1]', ?)""",
+            (
+                part_id,
+                sub_id,
+                pos,
+                name,
+                sha256(b"stl").hexdigest(),
+                b"stl",
+                now_iso,
+            ),
+        )
+    return sub_id, part_ids
+
+
+def test_login_session_logout_csrf_and_edge_relay(operator_database):
     with TestClient(create_app(), base_url="http://testserver") as client:
         bad = client.post(
             "/api/auth/operator/login",
             json={"username": "artus.m", "password": "wrong"},
         )
         assert bad.status_code == 401
+
+        non_org_login = client.post(
+            "/api/auth/operator/login",
+            json={"username": "student.user", "password": "student-password"},
+        )
+        assert non_org_login.status_code == 401
+
+        # Non-organizer session cookie must still be rejected even if present in DB.
+        non_org_token = "non-organizer-session-token"
+        with open_db(operator_database) as db:
+            db.execute(
+                """INSERT INTO member_sessions
+                       (token_hash, provider, subject, organizer, csrf_hash, expires_at, created_at)
+                   VALUES (?, 'hive', 'student.user', 0, ?, ?, ?)""",
+                (
+                    _digest_hex(non_org_token),
+                    _digest_hex("non-org-csrf"),
+                    _utc_iso(datetime.now(UTC) + timedelta(hours=1)),
+                    _utc_iso(),
+                ),
+            )
+        client.cookies.set("printhive_operator", non_org_token)
+        assert client.get("/api/auth/session").status_code == 401
+        client.cookies.clear()
 
         login = client.post(
             "/api/auth/operator/login",
@@ -63,9 +148,11 @@ def test_login_session_dashboard_and_csrf(operator_database):
         assert login.status_code == 200
         assert login.json()["operator"]["display_name"] == "Artus M."
         assert client.get("/api/auth/session").status_code == 200
+
         dashboard = client.get("/api/operator/dashboard")
         assert dashboard.status_code == 200
         assert len(dashboard.json()["printers"]) == 2
+        assert "current_plate_id" in dashboard.json()["printers"][0]
 
         missing_csrf = client.post(
             "/api/operator/printers/bambu-h2d-pro/maintenance",
@@ -73,7 +160,15 @@ def test_login_session_dashboard_and_csrf(operator_database):
             headers={"Origin": "http://testserver"},
         )
         assert missing_csrf.status_code == 403
+
         csrf = client.cookies["printhive_csrf"]
+        bad_origin = client.post(
+            "/api/operator/printers/bambu-h2d-pro/maintenance",
+            json={"reason": "test", "idempotency_key": "maintenance-test-key"},
+            headers={"Origin": "https://evil.example", "X-CSRF-Token": csrf},
+        )
+        assert bad_origin.status_code == 403
+
         changed = client.post(
             "/api/operator/printers/bambu-h2d-pro/maintenance",
             json={"reason": "test", "idempotency_key": "maintenance-test-key"},
@@ -82,15 +177,37 @@ def test_login_session_dashboard_and_csrf(operator_database):
         assert changed.status_code == 200
         assert changed.json()["state"] == "maintenance"
 
+        # Edge relay commands and ack
+        assert (
+            client.get("/api/edge/printers/bambu-h2d-pro/commands").status_code == 401
+        )
+        cmds = client.get(
+            "/api/edge/printers/bambu-h2d-pro/commands",
+            headers={"Authorization": "Bearer test-edge-token"},
+        )
+        assert cmds.status_code == 200
+        assert len(cmds.json()["commands"]) == 1
+        cmd_id = cmds.json()["commands"][0]["id"]
+        ack = client.post(
+            f"/api/edge/commands/{cmd_id}/ack",
+            json={"status": "acknowledged"},
+            headers={"Authorization": "Bearer test-edge-token"},
+        )
+        assert ack.status_code == 200
+        assert ack.json()["status"] == "acknowledged"
+
         telemetry = {
             "event_id": "telemetry-event-0001",
             "state": "available",
             "current_plate_id": None,
             "telemetry": {"bed_c": 34, "nozzle_c": 38},
         }
-        assert client.post(
-            "/api/edge/printers/bambu-h2d-pro/telemetry", json=telemetry
-        ).status_code == 401
+        assert (
+            client.post(
+                "/api/edge/printers/bambu-h2d-pro/telemetry", json=telemetry
+            ).status_code
+            == 401
+        )
         edge = client.post(
             "/api/edge/printers/bambu-h2d-pro/telemetry",
             json=telemetry,
@@ -103,65 +220,82 @@ def test_login_session_dashboard_and_csrf(operator_database):
             json=telemetry,
             headers={"Authorization": "Bearer test-edge-token"},
         )
+        assert replay.status_code == 200
         assert replay.json()["idempotent_replay"] is True
 
+        # Logout revokes session
+        logged_out = client.delete(
+            "/api/auth/session",
+            headers={"Origin": "http://testserver", "X-CSRF-Token": csrf},
+        )
+        assert logged_out.status_code == 204
+        assert client.get("/api/auth/session").status_code == 401
 
-def test_guided_clearance_is_atomic_idempotent_and_audited(operator_database):
-    plate_id = uuid4()
-    next_plate_id = uuid4()
-    success_submission = uuid4()
-    failed_submission = uuid4()
-    success_part = uuid4()
-    failed_part = uuid4()
-    with psycopg.connect(operator_database) as db:
-        operator_id = db.execute(
-            "SELECT id FROM operators WHERE username = 'artus.m'"
-        ).fetchone()[0]
-        db.execute(
-            "INSERT INTO staff_shifts(operator_id, starts_at, ends_at) VALUES (%s, now() - interval '1 hour', now() + interval '4 hours')",
-            (operator_id,),
-        )
-        for submission_id, part_id, title, email in (
-            (success_submission, success_part, "Phone stand", "pete@purdue.edu"),
-            (failed_submission, failed_part, "Cable clip", "lee@purdue.edu"),
-        ):
-            db.execute(
-                "INSERT INTO print_submissions(id, title, email, notes, request_hash) VALUES (%s, %s, %s, '', %s)",
-                (submission_id, title, email, b"hash" + part_id.bytes[:4]),
-            )
-            db.execute(
-                """INSERT INTO print_submission_parts
-                       (id, submission_id, position, filename, settings, model,
-                        model_sha256, lifecycle_status)
-                   VALUES (%s, %s, 0, %s, '{}'::jsonb, %s, %s, 'printing')""",
-                (part_id, submission_id, f"{title}.stl", b"model", part_id.bytes),
-            )
-        db.execute(
-            """INSERT INTO print_plates
-                   (id, printer_id, title, material, color, profile, status,
-                    duration_s, finished_at)
-               VALUES (%s, 'bambu-h2d-pro', 'Shared plate', 'PLA', 'black',
-                       'standard', 'awaiting_clearance', 600, now())""",
-            (plate_id,),
+
+def test_clearance_flow_updates_parts_cubbies_and_dispatches_next(operator_database):
+    plate_id = str(uuid4())
+    next_plate_id = str(uuid4())
+    now = datetime.now(UTC)
+    now_iso = _utc_iso(now)
+
+    with open_db(operator_database) as db:
+        _, (success_part, failed_part) = _insert_submission_with_parts(
+            db,
+            title="Clearance test",
+            email="student@purdue.edu",
+            filenames=["a.stl", "b.stl"],
         )
         db.execute(
-            """INSERT INTO print_plates
-                   (id, printer_id, title, material, color, profile, status, duration_s)
-               VALUES (%s, 'bambu-h2d-pro', 'Next plate', 'PLA', 'black',
-                       'standard', 'planned', 900)""",
-            (next_plate_id,),
+            """INSERT INTO staff_shifts (id, staff_name, starts_at, ends_at)
+               VALUES (?, 'Artus M.', ?, ?)""",
+            (
+                str(uuid4()),
+                _utc_iso(now - timedelta(hours=1)),
+                _utc_iso(now + timedelta(hours=2)),
+            ),
         )
         db.execute(
-            "INSERT INTO print_plate_parts(plate_id, part_id) VALUES (%s, %s), (%s, %s)",
+            """INSERT INTO dispatch_batches
+                   (id, printer_id, printer_model_key, title, material, color,
+                    profile, state, duration_s, submitted_at, finished_at)
+               VALUES (?, 'bambu-h2d-pro', 'bambu-h2d-pro', 'Phone stand + Clip',
+                       'PLA', 'Black', 'standard', 'printing', 900, ?, ?)""",
+            (plate_id, _utc_iso(now - timedelta(minutes=30)), None),
+        )
+        db.execute(
+            """INSERT INTO dispatch_batches
+                   (id, printer_id, printer_model_key, title, material, color,
+                    profile, state, duration_s, submitted_at)
+               VALUES (?, 'bambu-h2d-pro', 'bambu-h2d-pro', 'Next bracket',
+                       'PLA', 'Black', 'standard', 'ready', 600, ?)""",
+            (next_plate_id, now_iso),
+        )
+        db.execute(
+            """INSERT INTO dispatch_batch_items (batch_id, part_id, copy_index)
+               VALUES (?, ?, 0), (?, ?, 0)""",
             (plate_id, success_part, plate_id, failed_part),
         )
         db.execute(
-            """UPDATE printers SET state = 'finished_needs_clearing',
-                      current_plate_id = %s WHERE id = 'bambu-h2d-pro'""",
+            """UPDATE printers
+               SET status = 'printing', active_batch_id = ?
+               WHERE id = 'bambu-h2d-pro'""",
             (plate_id,),
         )
 
     with TestClient(create_app(), base_url="http://testserver") as client:
+        # Transition batch to awaiting_clearance via edge telemetry
+        finished_tel = client.post(
+            "/api/edge/printers/bambu-h2d-pro/telemetry",
+            json={
+                "event_id": "telemetry-finish-0001",
+                "state": "finished_needs_clearing",
+                "current_plate_id": plate_id,
+                "telemetry": {"bed_c": 32, "nozzle_c": 45},
+            },
+            headers={"Authorization": "Bearer test-edge-token"},
+        )
+        assert finished_tel.status_code == 200
+
         login = client.post(
             "/api/auth/operator/login",
             json={"username": "artus.m", "password": "long-test-password"},
@@ -171,10 +305,23 @@ def test_guided_clearance_is_atomic_idempotent_and_audited(operator_database):
             "Origin": "http://testserver",
             "X-CSRF-Token": client.cookies["printhive_csrf"],
         }
+
+        printers_res = client.get("/api/operator/printers")
+        assert printers_res.status_code == 200
+        bambu = next(
+            p for p in printers_res.json()["printers"] if p["id"] == "bambu-h2d-pro"
+        )
+        assert bambu["current_plate_id"] == plate_id
+        assert bambu["state"] == "finished_needs_clearing"
+
+        task_res = client.get(f"/api/operator/clearance-tasks/{plate_id}")
+        assert task_res.status_code == 200
+        assert task_res.json()["next_plate"]["id"] == next_plate_id
+
         invalid = client.patch(
             f"/api/operator/clearance-tasks/{plate_id}/parts/{success_part}",
             json={
-                "expected_version": 1,
+                "expected_version": 2,
                 "outcome": "success",
                 "cubby_code": "NOT-A-CUBBY",
             },
@@ -182,7 +329,7 @@ def test_guided_clearance_is_atomic_idempotent_and_audited(operator_database):
         )
         assert invalid.status_code == 422
 
-        succeeded = client.patch(
+        stale = client.patch(
             f"/api/operator/clearance-tasks/{plate_id}/parts/{success_part}",
             json={
                 "expected_version": 1,
@@ -191,22 +338,34 @@ def test_guided_clearance_is_atomic_idempotent_and_audited(operator_database):
             },
             headers=headers,
         )
+        assert stale.status_code == 409
+
+        succeeded = client.patch(
+            f"/api/operator/clearance-tasks/{plate_id}/parts/{success_part}",
+            json={
+                "expected_version": 2,
+                "outcome": "success",
+                "cubby_code": "B-04",
+            },
+            headers=headers,
+        )
         assert succeeded.status_code == 200
-        assert succeeded.json()["version"] == 2
+        assert succeeded.json()["version"] == 3
+
         failed = client.patch(
             f"/api/operator/clearance-tasks/{plate_id}/parts/{failed_part}",
             json={
-                "expected_version": 2,
+                "expected_version": 3,
                 "outcome": "bed_adhesion",
                 "failure_note": "warped",
             },
             headers=headers,
         )
         assert failed.status_code == 200
-        assert failed.json()["version"] == 3
+        assert failed.json()["version"] == 4
 
         completion = {
-            "expected_version": 3,
+            "expected_version": 4,
             "checklist": {
                 "parts_removed": True,
                 "plate_seated": True,
@@ -222,7 +381,8 @@ def test_guided_clearance_is_atomic_idempotent_and_audited(operator_database):
         )
         assert completed.status_code == 200
         assert completed.json()["printer_status"] == "dispatch_pending"
-        assert completed.json()["next_plate"]["id"] == str(next_plate_id)
+        assert completed.json()["next_plate"]["id"] == next_plate_id
+
         replay = client.post(
             f"/api/operator/clearance-tasks/{plate_id}/complete",
             json=completion,
@@ -231,32 +391,68 @@ def test_guided_clearance_is_atomic_idempotent_and_audited(operator_database):
         assert replay.status_code == 200
         assert replay.json()["idempotent_replay"] is True
 
+        history = client.get("/api/operator/completed-prints?range=today")
+        assert history.status_code == 200
+        assert len(history.json()["prints"]) == 2
+        assert history.json()["prints"][0]["cleared_by"] == "Artus M."
+
         picked_up = client.post(
             f"/api/operator/parts/{success_part}/picked-up", headers=headers
         )
         assert picked_up.status_code == 200
         assert picked_up.json()["lifecycle_status"] == "picked_up"
 
-    with psycopg.connect(operator_database) as db:
-        assert db.execute(
-            "SELECT status FROM print_plates WHERE id = %s", (plate_id,)
-        ).fetchone()[0] == "completed"
-        assert db.execute(
-            "SELECT status FROM print_plates WHERE id = %s", (next_plate_id,)
-        ).fetchone()[0] == "dispatch_pending"
-        assert db.execute(
-            "SELECT lifecycle_status FROM print_submission_parts WHERE id = %s",
-            (failed_part,),
-        ).fetchone()[0] == "requeued"
-        assert db.execute(
-            "SELECT count(*) FROM notification_outbox WHERE part_id IN (%s, %s)",
-            (success_part, failed_part),
-        ).fetchone()[0] == 2
-        assert db.execute(
-            "SELECT count(*) FROM printer_commands WHERE plate_id = %s",
-            (next_plate_id,),
-        ).fetchone()[0] == 1
-        assert db.execute(
-            "SELECT bool_and(removed_at IS NOT NULL) FROM print_plate_parts WHERE plate_id = %s",
+    with open_db(operator_database) as db:
+        assert (
+            db.execute(
+                "SELECT state FROM dispatch_batches WHERE id = ?", (plate_id,)
+            ).fetchone()[0]
+            == "completed"
+        )
+        assert (
+            db.execute(
+                "SELECT state FROM dispatch_batches WHERE id = ?", (next_plate_id,)
+            ).fetchone()[0]
+            == "dispatch_pending"
+        )
+        assert (
+            db.execute(
+                "SELECT status, active_batch_id FROM printers WHERE id = 'bambu-h2d-pro'"
+            ).fetchone()
+            == ("dispatch_pending", next_plate_id)
+        )
+        assert (
+            db.execute(
+                "SELECT lifecycle_status FROM print_submission_parts WHERE id = ?",
+                (failed_part,),
+            ).fetchone()[0]
+            == "requeued"
+        )
+        assert (
+            db.execute(
+                "SELECT count(*) FROM notification_outbox WHERE part_id IN (?, ?)",
+                (success_part, failed_part),
+            ).fetchone()[0]
+            == 2
+        )
+        assert (
+            db.execute(
+                "SELECT count(*) FROM printer_commands WHERE batch_id = ?",
+                (next_plate_id,),
+            ).fetchone()[0]
+            == 1
+        )
+        removed = db.execute(
+            "SELECT removed_at FROM dispatch_batch_items WHERE batch_id = ?",
             (plate_id,),
-        ).fetchone()[0] is True
+        ).fetchall()
+        assert len(removed) == 2
+        assert all(row[0] is not None for row in removed)
+        audit_count = db.execute(
+            "SELECT count(*) FROM audit_events"
+        ).fetchone()[0]
+        assert audit_count >= 4
+        action = db.execute(
+            "SELECT response FROM operator_actions WHERE idempotency_key = 'clearance-integration-key'"
+        ).fetchone()
+        assert json.loads(action[0])["task_status"] == "completed"

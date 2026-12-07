@@ -13,18 +13,20 @@ uv run pytest tests/ # tests (CI gate)
 
 ## Print submission API
 
-Create a local PostgreSQL database, then copy `.env.example` to `.env` in
-`backend/` and set `DATABASE_URL` to the connection URI. Apply the schema once
-with `psql` from `backend/`, using the same URI:
+The database schema is managed by Drizzle ORM in `frontend/src/db/schema.ts` and
+`frontend/drizzle/` and targets Turso (libSQL).
+
+For local development, copy `.env.example` to `.env` in both `frontend/` and
+`backend/`, then apply the Drizzle migrations from `frontend/`:
 
 ```bash
-set -a
-. ./.env
-set +a
-psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f sql/print_submissions.sql
-psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f sql/slice_jobs.sql
-psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f sql/operator_flow.sql
+cd frontend
+bun run db:migrate
 ```
+
+For a remote Turso database, set `TURSO_DATABASE_URL` (`libsql://...`) and
+`TURSO_AUTH_TOKEN` in `frontend/.env` and `backend/.env` before running
+`bun run db:migrate`.
 
 Start it alongside the site with `bun dev` from `frontend/`, or start the API
 by itself from `backend/`:
@@ -35,55 +37,44 @@ uv run --locked uvicorn backend.submissions:create_app --factory --host 127.0.0.
 
 `POST /api/prints` accepts multipart form data with a JSON `submission` field
 and one or more `models` files in the same order as the JSON `parts`. The API
-stores the request, original file bytes, and per-part settings in PostgreSQL
-and returns a submission ID with status `submitted`. A retry with the same ID
-and payload returns the original receipt. The API checks the Purdue email
-domain, submission fields, file extensions, and upload sizes. The browser
+stores the request, original file bytes, and normalized per-part settings in
+Turso (libSQL) and returns a submission ID with status `submitted`. A retry with
+the same ID and payload returns the original receipt. The API checks the Purdue
+email domain, submission fields, file extensions, and upload sizes. The browser
 checks geometry during preview. The slicing worker below checks STL geometry
 again before calling OrcaSlicer. Keep the API local until email verification
 and deployment controls are in place.
 
-For a database created with the earlier submission-level slicing schema, apply
-`sql/upgrade_operator_flow.sql` first, then the current `slice_jobs.sql` and
-`operator_flow.sql`. The upgrade preserves completed slice jobs and converts
-them to part-level ownership.
-
-Provision an operator after applying the schemas:
+Provision an operator after applying the Drizzle migrations:
 
 ```bash
 uv run printhive-create-operator artus.m "Artus M."
 ```
 
-Operator endpoints use an HTTP-only session cookie, a separate CSRF token,
-origin checks, optimistic task versions, idempotency keys, audit events, and
-durable command/notification outboxes. Set `COOKIE_SECURE=1` behind HTTPS.
-The edge relay authenticates with `Authorization: Bearer $EDGE_RELAY_TOKEN` and
-uses `/api/edge/printers/{printer_id}/telemetry`,
+Operator endpoints use an HTTP-only session cookie backed by `member_sessions`
+(`organizer = 1`), a separate CSRF token, origin checks, optimistic task
+versions, idempotency keys, audit events, and durable command/notification
+outboxes. Set `COOKIE_SECURE=1` behind HTTPS. The edge relay authenticates with
+`Authorization: Bearer $EDGE_RELAY_TOKEN` and uses
+`/api/edge/printers/{printer_id}/telemetry`,
 `/api/edge/printers/{printer_id}/commands`, and
 `/api/edge/commands/{command_id}/ack` for idempotent state updates and command
 delivery.
 
-Set `PRINTHIVE_TEST_DATABASE_URL` to a PostgreSQL test database to include the
-submission integration test in `uv run --locked pytest tests/`.
+`uv run --locked pytest tests/` runs `tests/test_submissions.py`,
+`tests/test_slice_worker_integration.py`, and `tests/test_operator_api.py`
+automatically against a temporary local libSQL database initialized from
+`frontend/drizzle/`.
 
 ## Local upload-to-scheduler demo
 
-Set up the submission API first. From `backend/`, apply `sql/slice_jobs.sql`
-to the same PostgreSQL database after applying `sql/print_submissions.sql`.
-
-```bash
-set -a
-. ./.env
-set +a
-psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f sql/slice_jobs.sql
-```
-
-The migration queues existing submissions and automatically queues new uploads
-in the same transaction that saves the request. Start the site with `bun dev`
-from `frontend/`. Submit `backend/tests/stl/cube_20mm.stl` as one PLA part with
-the default print settings. Use a single copy, millimeters, 100% scale, and
-the original orientation with no mirror or support overrides. The worker uses
-the selected Draft, Standard, or High Strength process profile. It records
+Set up the submission API first (`backend/.env` and `frontend/.env` with
+`TURSO_DATABASE_URL`, then `bun run db:migrate` from `frontend/`). Start the site
+with `bun dev` from `frontend/`. Submit `backend/tests/stl/cube_20mm.stl` as
+one PLA part with the default print settings. Use a single copy, millimeters,
+100% scale, and the original orientation with no mirror or support overrides.
+The worker queues pending parts into `part_slices` for the target printer and
+uses the selected Draft, Standard, or High Strength process profile. It records
 unsupported requests as failed without making them eligible for scheduling.
 
 Install the OrcaSlicer CLI on the worker host. Set `PRINTHIVE_ORCA_SLICER` in

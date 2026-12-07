@@ -112,7 +112,8 @@ def slice_stl(
     ``backend/profiles/``; ``settings``/``datadir`` override the preset bundle
     (env: ``PRINTHIVE_ORCA_SETTINGS`` / ``PRINTHIVE_ORCA_DATADIR``) for custom
     setups. ``working_dir`` isolates files Orca writes in its current directory;
-    use absolute model and output paths with it.
+    when provided, relative binary, model, output, datadir, and settings paths
+    are resolved to absolute paths before invoking Orca.
     """
 
     binary = binary or find_orca_slicer()
@@ -120,16 +121,26 @@ def slice_stl(
         raise SlicerUnavailableError(
             "Orca Slicer CLI not found; set PRINTHIVE_ORCA_SLICER or install orca-slicer"
         )
-    if working_dir is not None and Path(binary).is_file():
-        binary = str(Path(binary).resolve())
     stl_path = Path(stl_path)
     output_dir = Path(output_dir)
+    if working_dir is not None:
+        if Path(binary).is_file():
+            binary = str(Path(binary).resolve())
+        stl_path = stl_path.resolve()
+        output_dir = output_dir.resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
 
     if settings is None and datadir is None:
         datadir, settings = default_settings(profile, printer=printer)
     datadir = datadir or os.environ.get("PRINTHIVE_ORCA_DATADIR")
     settings = settings or os.environ.get("PRINTHIVE_ORCA_SETTINGS")
+    if working_dir is not None:
+        if datadir:
+            datadir = str(Path(datadir).resolve())
+        if settings:
+            settings = ";".join(
+                str(Path(part).resolve()) for part in str(settings).split(";") if part
+            )
 
     cmd = [binary, "--allow-rotations", "--slice", "0", "--outputdir", str(output_dir)]
     if datadir:

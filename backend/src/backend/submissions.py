@@ -1,19 +1,20 @@
 """HTTP intake for print requests and their original model files."""
 
+import json
 import logging
 import os
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
 from typing import Annotated, Literal
-from uuid import UUID
+from uuid import UUID, uuid4
 
-import psycopg
+import libsql
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
-from psycopg.types.json import Jsonb
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -24,7 +25,9 @@ from pydantic import (
 )
 from starlette.datastructures import UploadFile
 
-from backend.operator_api import router as operator_router
+from .db import get_database_config, open_db
+from .operator_api import router as operator_router
+from .operator_api import seed_operator_defaults
 
 MAX_FILES = 10
 MAX_FILE_BYTES = 50 * 1024 * 1024
@@ -67,54 +70,92 @@ class Receipt(BaseModel):
     status: Literal["submitted"] = "submitted"
 
 
+def _utc_now_iso() -> str:
+    return (
+        datetime.now(UTC)
+        .isoformat(timespec="milliseconds")
+        .replace("+00:00", "Z")
+    )
+
+
 def store_submission(
-    database_url: str, details: Submission, files: list[UploadFile]
+    database_url: str,
+    details: Submission,
+    files: list[UploadFile],
+    auth_token: str | None = None,
 ) -> Receipt:
     fingerprint = sha256(details.model_dump_json().encode())
-    model_hashes: list[bytes] = []
+    part_digests: list[tuple[str, int]] = []
     for upload in files:
         fingerprint.update((upload.filename or "").encode() + b"\0")
         file_digest = sha256()
+        file_size = 0
         while chunk := upload.file.read(1024 * 1024):
             file_digest.update(chunk)
-        digest_bytes = file_digest.digest()
-        model_hashes.append(digest_bytes)
-        fingerprint.update(digest_bytes)
+            file_size += len(chunk)
+        fingerprint.update(file_digest.digest())
+        part_digests.append((file_digest.hexdigest(), file_size))
         upload.file.seek(0)
-    digest = fingerprint.digest()
+    request_hash = fingerprint.hexdigest()
+    now = _utc_now_iso()
+    submission_id = str(details.id)
 
-    with psycopg.connect(database_url, connect_timeout=5) as db:
+    with open_db(database_url, auth_token=auth_token) as db:
         saved = db.execute(
-            """INSERT INTO print_submissions (id, title, email, notes, request_hash)
-               VALUES (%s, %s, %s, %s, %s)
+            """INSERT INTO print_submissions
+                   (id, title, email, notes, request_hash, status, priority, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, 'submitted', 0, ?, ?)
                ON CONFLICT (id) DO NOTHING RETURNING id""",
-            (details.id, details.title, details.email, details.notes, digest),
+            (
+                submission_id,
+                details.title,
+                details.email,
+                details.notes,
+                request_hash,
+                now,
+                now,
+            ),
         ).fetchone()
         if saved is None:
             existing = db.execute(
-                "SELECT request_hash FROM print_submissions WHERE id = %s",
-                (details.id,),
+                "SELECT request_hash FROM print_submissions WHERE id = ?",
+                (submission_id,),
             ).fetchone()
-            if existing is None or existing[0] != digest:
+            if existing is None or existing[0] != request_hash:
                 raise HTTPException(
                     409, "This submission ID already belongs to a different request."
                 )
             return Receipt(id=details.id)
 
-        for position, (settings, upload, model_hash) in enumerate(
-            zip(details.parts, files, model_hashes, strict=True)
+        for position, (settings, upload, (file_sha256, file_size)) in enumerate(
+            zip(details.parts, files, part_digests, strict=True)
         ):
             db.execute(
                 """INSERT INTO print_submission_parts
-                       (submission_id, position, filename, settings, model, model_sha256)
-                   VALUES (%s, %s, %s, %s, %s, %s)""",
+                       (id, submission_id, position, filename, file_size_bytes,
+                        file_sha256, model, profile, material, color, supports,
+                        support_angle, units, scale_percent, copies, mirror,
+                        rotation, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
-                    details.id,
+                    str(uuid4()),
+                    submission_id,
                     position,
-                    upload.filename,
-                    Jsonb(settings.model_dump()),
+                    upload.filename or "",
+                    file_size,
+                    file_sha256,
                     upload.file.read(),
-                    model_hash,
+                    settings.profile,
+                    settings.material,
+                    settings.color,
+                    settings.supports,
+                    settings.supportAngle,
+                    settings.units,
+                    settings.scalePercent,
+                    settings.copies,
+                    int(settings.mirror),
+                    json.dumps(settings.rotation),
+                    now,
                 ),
             )
     return Receipt(id=details.id)
@@ -122,24 +163,24 @@ def store_submission(
 
 def create_app() -> FastAPI:
     load_dotenv(Path(__file__).resolve().parents[2] / ".env")
-    database_url = os.environ.get("DATABASE_URL")
-    if not database_url:
-        raise RuntimeError(
-            "Set DATABASE_URL in backend/.env before starting the print API."
-        )
+    database_url, auth_token = get_database_config()
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
         def check_database() -> None:
-            with psycopg.connect(database_url, connect_timeout=5) as db:
+            with open_db(database_url, auth_token=auth_token) as db:
                 db.execute("SELECT id FROM print_submissions LIMIT 0")
-                db.execute("SELECT submission_id FROM print_submission_parts LIMIT 0")
+                db.execute("SELECT id FROM print_submission_parts LIMIT 0")
+                db.execute("SELECT id FROM printers LIMIT 0")
+                db.execute("SELECT id FROM dispatch_batches LIMIT 0")
+                db.execute("SELECT code FROM cubbies LIMIT 0")
+                seed_operator_defaults(db)
 
         try:
             await run_in_threadpool(check_database)
-        except psycopg.Error:
+        except (libsql.Error, OSError, ValueError):
             raise RuntimeError(
-                "Unable to reach the print tables. Check DATABASE_URL and apply the submission schema."
+                "Unable to reach the print tables. Check TURSO_DATABASE_URL / TURSO_AUTH_TOKEN and apply the Drizzle schema."
             ) from None
         yield
 
@@ -147,14 +188,15 @@ def create_app() -> FastAPI:
     origins = os.environ.get(
         "FRONTEND_ORIGINS", "http://localhost:4321,http://127.0.0.1:4321"
     )
-    frontend_origins = tuple(
+    allowed_origins = [
         origin.strip() for origin in origins.split(",") if origin.strip()
-    )
+    ]
     app.state.database_url = database_url
-    app.state.frontend_origins = frontend_origins
+    app.state.auth_token = auth_token
+    app.state.frontend_origins = tuple(allowed_origins)
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=list(frontend_origins),
+        allow_origins=allowed_origins,
         allow_credentials=True,
         allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
         allow_headers=["Content-Type", "X-CSRF-Token"],
@@ -209,9 +251,9 @@ def create_app() -> FastAPI:
                     raise HTTPException(413, "Each model must be 50 MB or smaller.")
             try:
                 return await run_in_threadpool(
-                    store_submission, database_url, details, files
+                    store_submission, database_url, details, files, auth_token
                 )
-            except psycopg.Error as error:
+            except (libsql.Error, OSError, ValueError) as error:
                 LOG.error("Unable to save print submission (%s)", type(error).__name__)
                 raise HTTPException(
                     503, "The print database is unavailable. Try submitting again."

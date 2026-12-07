@@ -1,42 +1,28 @@
-"""Run with PRINTHIVE_TEST_DATABASE_URL to exercise real PostgreSQL writes."""
+"""Integration tests for print submission intake against Turso / libSQL."""
 
 import json
-import os
-from pathlib import Path
+from hashlib import sha256
 from uuid import uuid4
 
-import psycopg
 import pytest
 from fastapi.testclient import TestClient
-from psycopg import sql
-from psycopg.conninfo import make_conninfo
 
+from backend.db import apply_drizzle_migrations, open_db
 from backend.submissions import create_app
 
 
 @pytest.fixture
-def postgres(monkeypatch):
-    url = os.environ.get("PRINTHIVE_TEST_DATABASE_URL")
-    if not url:
-        pytest.skip(
-            "Set PRINTHIVE_TEST_DATABASE_URL to run PostgreSQL integration tests."
-        )
-
-    schema = f"intake_test_{uuid4().hex}"
-    with psycopg.connect(url, autocommit=True) as db:
-        db.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(schema)))
-        try:
-            dsn = make_conninfo(url, options=f"-c search_path={schema}")
-            monkeypatch.setenv("DATABASE_URL", dsn)
-            with psycopg.connect(dsn) as target:
-                migration = Path(__file__).parents[1] / "sql" / "print_submissions.sql"
-                target.execute(migration.read_text())
-            yield dsn
-        finally:
-            db.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(schema)))
+def turso_local_db(tmp_path, monkeypatch):
+    db_path = tmp_path / "test_printhive.db"
+    url = f"file:{db_path}"
+    apply_drizzle_migrations(url)
+    monkeypatch.setenv("TURSO_DATABASE_URL", url)
+    monkeypatch.delenv("TURSO_AUTH_TOKEN", raising=False)
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    return url
 
 
-def test_upload_saves_parts_and_retry_returns_same_id(postgres):
+def test_upload_saves_parts_and_retry_returns_same_id(turso_local_db):
     request_id = str(uuid4())
     part = {
         "profile": "standard",
@@ -55,7 +41,7 @@ def test_upload_saves_parts_and_retry_returns_same_id(postgres):
         "title": "Test plate",
         "email": "student@purdue.edu",
         "notes": "Keep flat",
-        "parts": [part, {**part, "profile": "draft"}],
+        "parts": [part, {**part, "profile": "draft", "mirror": True}],
     }
     models = [
         ("models", ("cube.stl", b"STL fixture")),
@@ -82,16 +68,54 @@ def test_upload_saves_parts_and_retry_returns_same_id(postgres):
         )
         assert conflict.status_code == 409
 
-    with psycopg.connect(postgres) as db:
-        assert db.execute(
-            "SELECT title, notes, email FROM print_submissions"
-        ).fetchall() == [
-            ("Test plate", "Keep flat", "student@purdue.edu"),
+    with open_db(turso_local_db) as db:
+        submissions = db.execute(
+            "SELECT id, title, notes, email, status, priority FROM print_submissions"
+        ).fetchall()
+        assert submissions == [
+            (request_id, "Test plate", "Keep flat", "student@purdue.edu", "submitted", 0.0)
         ]
-        assert db.execute(
-            """SELECT filename, settings->>'profile', model FROM print_submission_parts
-               ORDER BY position"""
-        ).fetchall() == [
-            ("cube.stl", "standard", b"STL fixture"),
-            ("bracket.obj", "draft", b"OBJ fixture"),
+
+        parts = db.execute(
+            """SELECT filename, file_size_bytes, file_sha256, profile, material,
+                      color, supports, support_angle, units, scale_percent,
+                      copies, mirror, rotation, model
+               FROM print_submission_parts
+               WHERE submission_id = ?
+               ORDER BY position""",
+            (request_id,),
+        ).fetchall()
+        assert parts == [
+            (
+                "cube.stl",
+                len(b"STL fixture"),
+                sha256(b"STL fixture").hexdigest(),
+                "standard",
+                "PLA",
+                "White",
+                "operator",
+                None,
+                "mm",
+                100.0,
+                2,
+                0,
+                json.dumps([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]),
+                b"STL fixture",
+            ),
+            (
+                "bracket.obj",
+                len(b"OBJ fixture"),
+                sha256(b"OBJ fixture").hexdigest(),
+                "draft",
+                "PLA",
+                "White",
+                "operator",
+                None,
+                "mm",
+                100.0,
+                2,
+                1,
+                json.dumps([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]),
+                b"OBJ fixture",
+            ),
         ]

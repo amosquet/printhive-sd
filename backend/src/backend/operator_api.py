@@ -9,18 +9,38 @@ import json
 import os
 import secrets
 from datetime import UTC, datetime, timedelta
-from typing import Annotated, Literal
-from uuid import UUID
+from typing import Annotated, Any, Literal
+from uuid import UUID, uuid4
 
-import psycopg
 from fastapi import APIRouter, Cookie, Depends, Header, HTTPException, Request, Response
-from psycopg.rows import dict_row
-from psycopg.types.json import Jsonb
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+
+from .db import open_db
 
 SESSION_COOKIE = "printhive_operator"
 CSRF_COOKIE = "printhive_csrf"
 SESSION_HOURS = 8
+
+PRINTER_SEEDS = (
+    (
+        "bambu-h2d-pro",
+        "Bambu H2D Pro",
+        "bambu-h2d-pro",
+        "Bambu Lab",
+        350.0,
+        320.0,
+        325.0,
+    ),
+    (
+        "prusa-core-one+",
+        "Prusa Core ONE+",
+        "prusa-core-one+",
+        "Prusa Research",
+        250.0,
+        220.0,
+        270.0,
+    ),
+)
 
 router = APIRouter(prefix="/api", tags=["operator"])
 
@@ -32,7 +52,12 @@ def hash_password(password: str) -> str:
     derived = hashlib.scrypt(
         password.encode(), salt=salt, n=2**14, r=8, p=1, dklen=32
     )
-    return "scrypt$16384$8$1$" + base64.urlsafe_b64encode(salt).decode() + "$" + base64.urlsafe_b64encode(derived).decode()
+    return (
+        "scrypt$16384$8$1$"
+        + base64.urlsafe_b64encode(salt).decode()
+        + "$"
+        + base64.urlsafe_b64encode(derived).decode()
+    )
 
 
 def verify_password(password: str, encoded: str | None) -> bool:
@@ -50,29 +75,77 @@ def verify_password(password: str, encoded: str | None) -> bool:
             p=int(p),
             dklen=32,
         )
-        return hmac.compare_digest(actual, base64.urlsafe_b64decode(expected.encode()))
+        return hmac.compare_digest(
+            actual, base64.urlsafe_b64decode(expected.encode())
+        )
     except (ValueError, TypeError):
         return False
 
 
-def _database_url(request: Request) -> str:
+def _utc_iso(dt: datetime | None = None) -> str:
+    target = datetime.now(UTC) if dt is None else dt.astimezone(UTC)
+    return target.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def _database_config(request: Request) -> tuple[str, str | None]:
     value = getattr(request.app.state, "database_url", None)
     if not value:
         raise HTTPException(503, "The operator database is not configured.")
+    return value, getattr(request.app.state, "auth_token", None)
+
+
+def _digest_hex(value: str) -> str:
+    return hashlib.sha256(value.encode()).hexdigest()
+
+
+def _json_load(value: Any, default: Any = None) -> Any:
+    if value is None:
+        return default
+    if isinstance(value, (bytes, bytearray)):
+        value = value.decode("utf-8")
+    if isinstance(value, str):
+        try:
+            return json.loads(value)
+        except json.JSONDecodeError:
+            return default
     return value
 
 
-def _digest(value: str) -> bytes:
-    return hashlib.sha256(value.encode()).digest()
-
-
-def _row_json(row: dict | None) -> dict | None:
+def _dict_one(cursor) -> dict[str, Any] | None:
+    row = cursor.fetchone()
     if row is None:
         return None
-    return {
-        key: value.isoformat() if isinstance(value, datetime) else str(value) if isinstance(value, UUID) else value
-        for key, value in row.items()
-    }
+    cols = [col[0] for col in cursor.description]
+    return dict(zip(cols, row, strict=True))
+
+
+def _dicts(cursor) -> list[dict[str, Any]]:
+    rows = cursor.fetchall()
+    if not rows:
+        return []
+    cols = [col[0] for col in cursor.description]
+    return [dict(zip(cols, row, strict=True)) for row in rows]
+
+
+def seed_operator_defaults(db) -> None:
+    """Seed baseline printers and pickup cubbies idempotently."""
+
+    for printer in PRINTER_SEEDS:
+        db.execute(
+            """INSERT INTO printers
+                   (id, name, model_key, manufacturer, bed_x_mm, bed_y_mm, bed_z_mm)
+               VALUES (?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT (id) DO NOTHING""",
+            printer,
+        )
+    for prefix in ("A", "B"):
+        for number in range(1, 11):
+            db.execute(
+                """INSERT INTO cubbies (code, active)
+                   VALUES (?, 1)
+                   ON CONFLICT (code) DO NOTHING""",
+                (f"{prefix}-{number:02d}",),
+            )
 
 
 class LoginRequest(BaseModel):
@@ -114,11 +187,19 @@ class EdgeTelemetryRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     event_id: Annotated[str, StringConstraints(min_length=8, max_length=200)]
     state: Literal[
-        "offline", "available", "dispatch_pending", "printing",
-        "finished_needs_clearing", "error", "maintenance", "held"
+        "offline",
+        "available",
+        "dispatch_pending",
+        "printing",
+        "finished_needs_clearing",
+        "error",
+        "maintenance",
+        "held",
     ]
     current_plate_id: UUID | None = None
-    telemetry: dict[str, float | int | str | bool | None] = Field(default_factory=dict)
+    telemetry: dict[str, float | int | str | bool | None] = Field(
+        default_factory=dict
+    )
 
 
 class CommandAckRequest(BaseModel):
@@ -126,9 +207,15 @@ class CommandAckRequest(BaseModel):
     status: Literal["acknowledged", "failed"]
 
 
-def edge_authorized(authorization: Annotated[str | None, Header()] = None) -> None:
+def edge_authorized(
+    authorization: Annotated[str | None, Header()] = None,
+) -> None:
     expected = os.environ.get("EDGE_RELAY_TOKEN")
-    if not expected or not authorization or not authorization.startswith("Bearer "):
+    if (
+        not expected
+        or not authorization
+        or not authorization.startswith("Bearer ")
+    ):
         raise HTTPException(401, "Edge relay authentication required.")
     if not hmac.compare_digest(authorization[7:], expected):
         raise HTTPException(401, "Invalid edge relay credentials.")
@@ -137,16 +224,30 @@ def edge_authorized(authorization: Annotated[str | None, Header()] = None) -> No
 def current_operator(
     request: Request,
     token: Annotated[str | None, Cookie(alias=SESSION_COOKIE)] = None,
-) -> dict:
+) -> dict[str, Any]:
     if not token:
         raise HTTPException(401, "Operator sign-in required.")
-    with psycopg.connect(_database_url(request), row_factory=dict_row) as db:
-        operator = db.execute(
-            """SELECT o.id, o.username, o.display_name, o.role, s.csrf_hash, s.expires_at
-               FROM operator_sessions s JOIN operators o ON o.id = s.operator_id
-               WHERE s.token_hash = %s AND s.expires_at > now() AND o.active""",
-            (_digest(token),),
-        ).fetchone()
+    db_url, auth_token = _database_config(request)
+    now_iso = _utc_iso()
+    with open_db(db_url, auth_token=auth_token) as db:
+        operator = _dict_one(
+            db.execute(
+                """SELECT mi.member_id AS id,
+                          mi.subject AS username,
+                          COALESCE(mi.display_name, mi.subject) AS display_name,
+                          COALESCE(mi.role, 'operator') AS role,
+                          s.csrf_hash,
+                          s.expires_at
+                   FROM member_sessions s
+                   JOIN member_identities mi
+                     ON mi.provider = s.provider AND mi.subject = s.subject
+                   WHERE s.token_hash = ?
+                     AND s.expires_at > ?
+                     AND s.organizer = 1
+                     AND mi.active = 1""",
+                (_digest_hex(token), now_iso),
+            )
+        )
     if not operator:
         raise HTTPException(401, "Operator session expired.")
     return operator
@@ -154,36 +255,68 @@ def current_operator(
 
 def mutation_operator(
     request: Request,
-    operator: Annotated[dict, Depends(current_operator)],
+    operator: Annotated[dict[str, Any], Depends(current_operator)],
     csrf_header: Annotated[str | None, Header(alias="X-CSRF-Token")] = None,
     csrf_cookie: Annotated[str | None, Cookie(alias=CSRF_COOKIE)] = None,
-) -> dict:
+) -> dict[str, Any]:
     origin = request.headers.get("origin")
     allowed = getattr(request.app.state, "frontend_origins", ())
     if origin and origin not in allowed:
         raise HTTPException(403, "Untrusted request origin.")
-    if not csrf_header or not csrf_cookie or not hmac.compare_digest(csrf_header, csrf_cookie):
+    if (
+        not csrf_header
+        or not csrf_cookie
+        or not hmac.compare_digest(csrf_header, csrf_cookie)
+    ):
         raise HTTPException(403, "CSRF validation failed.")
-    if not hmac.compare_digest(_digest(csrf_header), bytes(operator["csrf_hash"])):
+    if not operator.get("csrf_hash") or not hmac.compare_digest(
+        _digest_hex(csrf_header), operator["csrf_hash"]
+    ):
         raise HTTPException(403, "CSRF validation failed.")
     return operator
 
 
 @router.post("/auth/operator/login")
-def login(payload: LoginRequest, request: Request, response: Response) -> dict:
-    with psycopg.connect(_database_url(request), row_factory=dict_row) as db:
-        operator = db.execute(
-            "SELECT id, username, display_name, role, password_hash FROM operators WHERE username = %s AND active",
-            (payload.username,),
-        ).fetchone()
-        if not operator or not verify_password(payload.password, operator["password_hash"]):
+def login(
+    payload: LoginRequest, request: Request, response: Response
+) -> dict[str, Any]:
+    db_url, auth_token = _database_config(request)
+    with open_db(db_url, auth_token=auth_token) as db:
+        operator = _dict_one(
+            db.execute(
+                """SELECT member_id AS id,
+                          subject AS username,
+                          COALESCE(display_name, subject) AS display_name,
+                          COALESCE(role, 'operator') AS role,
+                          password_hash
+                   FROM member_identities
+                   WHERE provider = 'hive'
+                     AND subject = ?
+                     AND organizer = 1
+                     AND active = 1""",
+                (payload.username,),
+            )
+        )
+        if not operator or not verify_password(
+            payload.password, operator["password_hash"]
+        ):
             raise HTTPException(401, "Invalid operator credentials.")
         token = secrets.token_urlsafe(32)
         csrf = secrets.token_urlsafe(24)
-        expires = datetime.now(UTC) + timedelta(hours=SESSION_HOURS)
+        now = datetime.now(UTC)
+        expires = now + timedelta(hours=SESSION_HOURS)
+        expires_iso = _utc_iso(expires)
         db.execute(
-            "INSERT INTO operator_sessions(token_hash, operator_id, csrf_hash, expires_at) VALUES (%s, %s, %s, %s)",
-            (_digest(token), operator["id"], _digest(csrf), expires),
+            """INSERT INTO member_sessions
+                   (token_hash, provider, subject, organizer, csrf_hash, expires_at, created_at)
+               VALUES (?, 'hive', ?, 1, ?, ?, ?)""",
+            (
+                _digest_hex(token),
+                operator["username"],
+                _digest_hex(csrf),
+                expires_iso,
+                _utc_iso(now),
+            ),
         )
     secure = os.environ.get("COOKIE_SECURE", "0") == "1"
     response.set_cookie(
@@ -206,25 +339,27 @@ def login(payload: LoginRequest, request: Request, response: Response) -> dict:
     )
     return {
         "operator": {
-            "id": str(operator["id"]),
+            "id": operator["id"],
             "username": operator["username"],
             "display_name": operator["display_name"],
             "role": operator["role"],
         },
-        "expires_at": expires.isoformat(),
+        "expires_at": expires_iso,
     }
 
 
 @router.get("/auth/session")
-def session(operator: Annotated[dict, Depends(current_operator)]) -> dict:
+def session(
+    operator: Annotated[dict[str, Any], Depends(current_operator)],
+) -> dict[str, Any]:
     return {
         "operator": {
-            "id": str(operator["id"]),
+            "id": operator["id"],
             "username": operator["username"],
             "display_name": operator["display_name"],
             "role": operator["role"],
         },
-        "expires_at": operator["expires_at"].isoformat(),
+        "expires_at": operator["expires_at"],
     }
 
 
@@ -232,106 +367,228 @@ def session(operator: Annotated[dict, Depends(current_operator)]) -> dict:
 def logout(
     request: Request,
     response: Response,
-    operator: Annotated[dict, Depends(mutation_operator)],
+    operator: Annotated[dict[str, Any], Depends(mutation_operator)],
     token: Annotated[str | None, Cookie(alias=SESSION_COOKIE)] = None,
 ) -> None:
     del operator
     if token:
-        with psycopg.connect(_database_url(request)) as db:
-            db.execute("DELETE FROM operator_sessions WHERE token_hash = %s", (_digest(token),))
+        db_url, auth_token = _database_config(request)
+        with open_db(db_url, auth_token=auth_token) as db:
+            db.execute(
+                "DELETE FROM member_sessions WHERE token_hash = ?",
+                (_digest_hex(token),),
+            )
     response.delete_cookie(SESSION_COOKIE, path="/")
     response.delete_cookie(CSRF_COOKIE, path="/")
 
 
-def _printer_rows(db) -> list[dict]:
-    rows = db.execute(
-        """SELECT id, display_name, manufacturer, build_width_mm, build_depth_mm,
-                  build_height_mm, state, held, bed_cleared, relay_connected,
-                  telemetry, last_telemetry_at, version
-           FROM printers ORDER BY display_name"""
-    ).fetchall()
-    return [_row_json(row) for row in rows]
+def _printer_rows(db) -> list[dict[str, Any]]:
+    rows = _dicts(
+        db.execute(
+            """SELECT id,
+                      name AS display_name,
+                      manufacturer,
+                      bed_x_mm AS build_width_mm,
+                      bed_y_mm AS build_depth_mm,
+                      bed_z_mm AS build_height_mm,
+                      status AS state,
+                      held,
+                      bed_clear AS bed_cleared,
+                      active_batch_id AS current_plate_id,
+                      relay_connected,
+                      telemetry,
+                      last_telemetry_at,
+                      version
+               FROM printers
+               ORDER BY name"""
+        )
+    )
+    for row in rows:
+        row["held"] = bool(row["held"])
+        row["bed_cleared"] = bool(row["bed_cleared"])
+        row["relay_connected"] = bool(row["relay_connected"])
+        row["telemetry"] = _json_load(row["telemetry"], {})
+    return rows
 
 
 @router.get("/operator/dashboard")
-def dashboard(request: Request, operator: Annotated[dict, Depends(current_operator)]) -> dict:
-    with psycopg.connect(_database_url(request), row_factory=dict_row) as db:
-        shift = db.execute(
-            """SELECT id, starts_at, ends_at FROM staff_shifts
-               WHERE starts_at <= now() AND ends_at > now()
-               ORDER BY ends_at LIMIT 1"""
-        ).fetchone()
-        tasks = db.execute(
-            """SELECT p.id, p.title, p.printer_id, p.finished_at, p.version,
-                      pr.display_name AS printer_name, count(pp.part_id) AS part_count
-               FROM print_plates p JOIN printers pr ON pr.id = p.printer_id
-               LEFT JOIN print_plate_parts pp ON pp.plate_id = p.id
-               WHERE p.status = 'awaiting_clearance'
-               GROUP BY p.id, pr.display_name ORDER BY p.finished_at NULLS LAST"""
-        ).fetchall()
-        upcoming = db.execute(
-            """SELECT id, title, printer_id, status, duration_s, started_at
-               FROM print_plates WHERE status IN ('printing', 'dispatch_pending', 'planned')
-               ORDER BY created_at LIMIT 6"""
-        ).fetchall()
+def dashboard(
+    request: Request,
+    operator: Annotated[dict[str, Any], Depends(current_operator)],
+) -> dict[str, Any]:
+    db_url, auth_token = _database_config(request)
+    now_iso = _utc_iso()
+    with open_db(db_url, auth_token=auth_token) as db:
+        shift = _dict_one(
+            db.execute(
+                """SELECT id, starts_at, ends_at
+                   FROM staff_shifts
+                   WHERE starts_at <= ? AND ends_at > ?
+                   ORDER BY ends_at
+                   LIMIT 1""",
+                (now_iso, now_iso),
+            )
+        )
+        tasks = _dicts(
+            db.execute(
+                """SELECT b.id,
+                          b.title,
+                          b.printer_id,
+                          pr.name AS printer_name,
+                          b.finished_at,
+                          b.version,
+                          count(bi.part_id) AS part_count
+                   FROM dispatch_batches b
+                   JOIN printers pr ON pr.id = b.printer_id
+                   LEFT JOIN dispatch_batch_items bi ON bi.batch_id = b.id
+                   WHERE b.state = 'awaiting_clearance'
+                   GROUP BY b.id, b.title, b.printer_id, pr.name, b.finished_at, b.version
+                   ORDER BY (b.finished_at IS NULL), b.finished_at"""
+            )
+        )
+        upcoming = _dicts(
+            db.execute(
+                """SELECT id, title, printer_id, state AS status, duration_s, started_at
+                   FROM dispatch_batches
+                   WHERE state IN ('printing', 'dispatch_pending', 'ready')
+                   ORDER BY created_at
+                   LIMIT 6"""
+            )
+        )
         printers = _printer_rows(db)
     return {
         "operator": {
-            "id": str(operator["id"]),
+            "id": operator["id"],
             "display_name": operator["display_name"],
             "role": operator["role"],
         },
-        "shift": _row_json(shift),
-        "tasks": [_row_json(row) for row in tasks],
-        "upcoming": [_row_json(row) for row in upcoming],
+        "shift": shift,
+        "tasks": tasks,
+        "upcoming": upcoming,
         "printers": printers,
-        "server_time": datetime.now(UTC).isoformat(),
+        "server_time": now_iso,
     }
 
 
 @router.get("/operator/printers")
-def printers(request: Request, _: Annotated[dict, Depends(current_operator)]) -> dict:
-    with psycopg.connect(_database_url(request), row_factory=dict_row) as db:
-        return {"printers": _printer_rows(db), "server_time": datetime.now(UTC).isoformat()}
+def printers(
+    request: Request,
+    _: Annotated[dict[str, Any], Depends(current_operator)],
+) -> dict[str, Any]:
+    db_url, auth_token = _database_config(request)
+    with open_db(db_url, auth_token=auth_token) as db:
+        return {"printers": _printer_rows(db), "server_time": _utc_iso()}
 
 
 @router.get("/operator/clearance-tasks/{plate_id}")
 def clearance_task(
-    plate_id: UUID, request: Request, _: Annotated[dict, Depends(current_operator)]
-) -> dict:
-    with psycopg.connect(_database_url(request), row_factory=dict_row) as db:
-        plate = db.execute(
-            """SELECT p.*, pr.display_name AS printer_name, pr.state AS printer_state,
-                      pr.telemetry, pr.relay_connected
-               FROM print_plates p JOIN printers pr ON pr.id = p.printer_id
-               WHERE p.id = %s""",
-            (plate_id,),
-        ).fetchone()
+    plate_id: UUID,
+    request: Request,
+    _: Annotated[dict[str, Any], Depends(current_operator)],
+) -> dict[str, Any]:
+    batch_id = str(plate_id)
+    db_url, auth_token = _database_config(request)
+    with open_db(db_url, auth_token=auth_token) as db:
+        plate = _dict_one(
+            db.execute(
+                """SELECT b.id,
+                          b.printer_id,
+                          b.printer_model_key,
+                          b.title,
+                          b.material,
+                          b.color,
+                          b.profile,
+                          b.state AS status,
+                          b.duration_s,
+                          b.started_at,
+                          b.finished_at,
+                          b.cleared_at,
+                          b.cleared_by,
+                          b.version,
+                          b.created_at,
+                          pr.name AS printer_name,
+                          pr.status AS printer_state,
+                          pr.telemetry,
+                          pr.relay_connected
+                   FROM dispatch_batches b
+                   JOIN printers pr ON pr.id = b.printer_id
+                   WHERE b.id = ?""",
+                (batch_id,),
+            )
+        )
         if not plate:
             raise HTTPException(404, "Clearance task not found.")
-        parts = db.execute(
-            """SELECT pp.part_id, pp.x_mm, pp.y_mm, pp.width_mm, pp.height_mm,
-                      pp.rotated, pp.outcome, pp.failure_note, pp.cubby_code,
-                      sp.filename, sp.settings, sp.lifecycle_status,
-                      s.title, s.email, s.id AS submission_id
-               FROM print_plate_parts pp
-               JOIN print_submission_parts sp ON sp.id = pp.part_id
-               JOIN print_submissions s ON s.id = sp.submission_id
-               WHERE pp.plate_id = %s ORDER BY sp.position""",
-            (plate_id,),
-        ).fetchall()
-        next_plate = db.execute(
-            """SELECT id, title, duration_s, material, color FROM print_plates
-               WHERE printer_id = %s AND status = 'planned' ORDER BY created_at LIMIT 1""",
-            (plate["printer_id"],),
-        ).fetchone()
-        cubbies = [row["code"] for row in db.execute(
-            "SELECT code FROM cubbies WHERE active ORDER BY code"
-        ).fetchall()]
+        plate["telemetry"] = _json_load(plate["telemetry"], {})
+        plate["relay_connected"] = bool(plate["relay_connected"])
+        parts = _dicts(
+            db.execute(
+                """SELECT bi.part_id,
+                          COALESCE(bi.placement_x_mm, 0) AS x_mm,
+                          COALESCE(bi.placement_y_mm, 0) AS y_mm,
+                          bi.width_mm,
+                          bi.height_mm,
+                          bi.rotated_90 AS rotated,
+                          bi.outcome,
+                          bi.failure_note,
+                          bi.cubby_code,
+                          sp.filename,
+                          sp.profile,
+                          sp.material,
+                          sp.color,
+                          sp.supports,
+                          sp.support_angle,
+                          sp.units,
+                          sp.scale_percent,
+                          sp.copies,
+                          sp.mirror,
+                          sp.rotation,
+                          sp.lifecycle_status,
+                          s.title,
+                          s.email,
+                          s.id AS submission_id
+                   FROM dispatch_batch_items bi
+                   JOIN print_submission_parts sp ON sp.id = bi.part_id
+                   JOIN print_submissions s ON s.id = sp.submission_id
+                   WHERE bi.batch_id = ?
+                   ORDER BY sp.position, bi.copy_index""",
+                (batch_id,),
+            )
+        )
+        for part in parts:
+            part["rotated"] = bool(part["rotated"])
+            part["settings"] = {
+                "profile": part.pop("profile"),
+                "material": part.pop("material"),
+                "color": part.pop("color"),
+                "supports": part.pop("supports"),
+                "supportAngle": part.pop("support_angle"),
+                "units": part.pop("units"),
+                "scalePercent": part.pop("scale_percent"),
+                "copies": part.pop("copies"),
+                "mirror": bool(part.pop("mirror")),
+                "rotation": _json_load(part.pop("rotation"), []),
+            }
+        next_plate = _dict_one(
+            db.execute(
+                """SELECT id, title, duration_s, material, color
+                   FROM dispatch_batches
+                   WHERE (printer_id = ? OR (printer_id IS NULL AND printer_model_key = ?))
+                     AND state = 'ready'
+                   ORDER BY created_at, id
+                   LIMIT 1""",
+                (plate["printer_id"], plate["printer_model_key"]),
+            )
+        )
+        cubbies = [
+            row[0]
+            for row in db.execute(
+                "SELECT code FROM cubbies WHERE active = 1 ORDER BY code"
+            ).fetchall()
+        ]
     return {
-        "plate": _row_json(plate),
-        "parts": [_row_json(row) for row in parts],
-        "next_plate": _row_json(next_plate),
+        "plate": plate,
+        "parts": parts,
+        "next_plate": next_plate,
         "available_cubbies": cubbies,
     }
 
@@ -342,43 +599,78 @@ def set_part_outcome(
     part_id: UUID,
     payload: PartOutcomeRequest,
     request: Request,
-    operator: Annotated[dict, Depends(mutation_operator)],
-) -> dict:
-    with psycopg.connect(_database_url(request), row_factory=dict_row) as db, db.transaction():
-        plate = db.execute(
-            "SELECT id, status, version FROM print_plates WHERE id = %s FOR UPDATE",
-            (plate_id,),
-        ).fetchone()
+    operator: Annotated[dict[str, Any], Depends(mutation_operator)],
+) -> dict[str, Any]:
+    batch_id = str(plate_id)
+    part_id_str = str(part_id)
+    now_iso = _utc_iso()
+    db_url, auth_token = _database_config(request)
+    with open_db(db_url, auth_token=auth_token) as db:
+        plate = _dict_one(
+            db.execute(
+                "SELECT id, state, version FROM dispatch_batches WHERE id = ?",
+                (batch_id,),
+            )
+        )
         if not plate:
             raise HTTPException(404, "Clearance task not found.")
-        if plate["status"] != "awaiting_clearance":
+        if plate["state"] != "awaiting_clearance":
             raise HTTPException(409, "This plate is no longer awaiting clearance.")
         if plate["version"] != payload.expected_version:
             raise HTTPException(409, "This task changed. Refresh before continuing.")
         cubby = payload.cubby_code.strip().upper() if payload.cubby_code else None
         if payload.outcome == "success" and not cubby:
             raise HTTPException(422, "Choose a pickup cubby for a successful part.")
-        if cubby and not db.execute(
-            "SELECT 1 FROM cubbies WHERE code = %s AND active", (cubby,)
-        ).fetchone():
+        if (
+            cubby
+            and not db.execute(
+                "SELECT 1 FROM cubbies WHERE code = ? AND active = 1", (cubby,)
+            ).fetchone()
+        ):
             raise HTTPException(422, "Choose an active pickup cubby.")
         updated = db.execute(
-            """UPDATE print_plate_parts SET outcome = %s, cubby_code = %s,
-                      failure_note = %s, removed_at = now()
-               WHERE plate_id = %s AND part_id = %s""",
-            (payload.outcome, cubby, payload.failure_note, plate_id, part_id),
-        )
-        if updated.rowcount != 1:
+            """UPDATE dispatch_batch_items
+               SET outcome = ?, cubby_code = ?, failure_note = ?, removed_at = ?
+               WHERE batch_id = ? AND part_id = ?
+               RETURNING part_id""",
+            (
+                payload.outcome,
+                cubby,
+                payload.failure_note,
+                now_iso,
+                batch_id,
+                part_id_str,
+            ),
+        ).fetchone()
+        if updated is None:
             raise HTTPException(404, "Part is not on this plate.")
-        version = db.execute(
-            "UPDATE print_plates SET version = version + 1 WHERE id = %s RETURNING version",
-            (plate_id,),
-        ).fetchone()["version"]
+        bumped = db.execute(
+            """UPDATE dispatch_batches
+               SET version = version + 1, updated_at = ?
+               WHERE id = ? AND state = 'awaiting_clearance' AND version = ?
+               RETURNING version""",
+            (now_iso, batch_id, payload.expected_version),
+        ).fetchone()
+        if bumped is None:
+            raise HTTPException(409, "This task changed. Refresh before continuing.")
+        version = bumped[0]
         db.execute(
-            "INSERT INTO audit_events(operator_id, event_type, entity_type, entity_id, details) VALUES (%s, 'part_outcome', 'part', %s, %s)",
-            (operator["id"], str(part_id), Jsonb({"outcome": payload.outcome, "cubby": cubby})),
+            """INSERT INTO audit_events
+                   (member_id, event_type, entity_type, entity_id, details, created_at)
+               VALUES (?, 'part_outcome', 'part', ?, ?, ?)""",
+            (
+                operator["id"],
+                part_id_str,
+                json.dumps({"outcome": payload.outcome, "cubby": cubby}),
+                now_iso,
+            ),
         )
-    return {"part_id": str(part_id), "outcome": payload.outcome, "cubby_code": cubby, "version": version}
+    return {
+        "part_id": part_id_str,
+        "outcome": payload.outcome,
+        "cubby_code": cubby,
+        "version": version,
+    }
 
 
 @router.post("/operator/clearance-tasks/{plate_id}/complete")
@@ -386,42 +678,57 @@ def complete_clearance(
     plate_id: UUID,
     payload: CompleteClearanceRequest,
     request: Request,
-    operator: Annotated[dict, Depends(mutation_operator)],
-) -> dict:
+    operator: Annotated[dict[str, Any], Depends(mutation_operator)],
+) -> dict[str, Any]:
     if not all(payload.checklist.model_dump().values()):
-        raise HTTPException(422, "Complete every safety check before clearing the bed.")
-    with psycopg.connect(_database_url(request), row_factory=dict_row) as db, db.transaction():
-        db.execute(
-            "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
-            (payload.idempotency_key,),
+        raise HTTPException(
+            422, "Complete every safety check before clearing the bed."
         )
-        duplicate = db.execute(
-            "SELECT response FROM operator_actions WHERE idempotency_key = %s",
-            (payload.idempotency_key,),
-        ).fetchone()
+    batch_id = str(plate_id)
+    now_dt = datetime.now(UTC)
+    now_iso = _utc_iso(now_dt)
+    db_url, auth_token = _database_config(request)
+    with open_db(db_url, auth_token=auth_token) as db:
+        duplicate = _dict_one(
+            db.execute(
+                "SELECT response FROM operator_actions WHERE idempotency_key = ?",
+                (payload.idempotency_key,),
+            )
+        )
         if duplicate:
-            return {**duplicate["response"], "idempotent_replay": True}
-        plate = db.execute(
-            "SELECT * FROM print_plates WHERE id = %s FOR UPDATE", (plate_id,)
-        ).fetchone()
+            return {
+                **_json_load(duplicate["response"], {}),
+                "idempotent_replay": True,
+            }
+        plate = _dict_one(
+            db.execute("SELECT * FROM dispatch_batches WHERE id = ?", (batch_id,))
+        )
         if not plate:
             raise HTTPException(404, "Clearance task not found.")
-        if plate["status"] != "awaiting_clearance" or plate["version"] != payload.expected_version:
-            raise HTTPException(409, "This clearance task changed. Refresh before continuing.")
-        db.execute(
-            "SELECT * FROM printers WHERE id = %s FOR UPDATE", (plate["printer_id"],)
-        ).fetchone()
+        if (
+            plate["state"] != "awaiting_clearance"
+            or plate["version"] != payload.expected_version
+        ):
+            raise HTTPException(
+                409, "This clearance task changed. Refresh before continuing."
+            )
         missing = db.execute(
-            "SELECT count(*) AS count FROM print_plate_parts WHERE plate_id = %s AND outcome IS NULL",
-            (plate_id,),
-        ).fetchone()["count"]
+            "SELECT count(*) FROM dispatch_batch_items WHERE batch_id = ? AND outcome IS NULL",
+            (batch_id,),
+        ).fetchone()[0]
         if missing:
-            raise HTTPException(422, "Record an outcome for every part before clearing the bed.")
+            raise HTTPException(
+                422, "Record an outcome for every part before clearing the bed."
+            )
 
-        parts = db.execute(
-            "SELECT part_id, outcome, cubby_code, failure_note FROM print_plate_parts WHERE plate_id = %s",
-            (plate_id,),
-        ).fetchall()
+        parts = _dicts(
+            db.execute(
+                """SELECT part_id, outcome, cubby_code, failure_note
+                   FROM dispatch_batch_items
+                   WHERE batch_id = ?""",
+                (batch_id,),
+            )
+        )
         for part in parts:
             if part["outcome"] == "success":
                 state = "ready_for_pickup"
@@ -430,108 +737,230 @@ def complete_clearance(
             else:
                 state = "requeued"
             db.execute(
-                """UPDATE print_submission_parts SET lifecycle_status = %s,
-                          current_cubby_code = %s, retry_count = retry_count + %s,
-                          updated_at = now(), version = version + 1 WHERE id = %s""",
-                (state, part["cubby_code"], 0 if state == "ready_for_pickup" else 1, part["part_id"]),
+                """UPDATE print_submission_parts
+                   SET lifecycle_status = ?,
+                       current_cubby_code = ?,
+                       retry_count = retry_count + ?,
+                       updated_at = ?,
+                       version = version + 1
+                   WHERE id = ?""",
+                (
+                    state,
+                    part["cubby_code"],
+                    0 if state == "ready_for_pickup" else 1,
+                    now_iso,
+                    part["part_id"],
+                ),
             )
             db.execute(
-                """INSERT INTO notification_outbox(part_id, event_type, payload)
-                   VALUES (%s, %s, %s)""",
+                """INSERT INTO notification_outbox
+                       (id, part_id, event_type, payload, created_at)
+                   VALUES (?, ?, ?, ?, ?)""",
                 (
+                    str(uuid4()),
                     part["part_id"],
                     "ready_for_pickup" if state == "ready_for_pickup" else state,
-                    Jsonb({"cubby": part["cubby_code"], "reason": part["failure_note"]}),
+                    json.dumps(
+                        {"cubby": part["cubby_code"], "reason": part["failure_note"]}
+                    ),
+                    now_iso,
                 ),
             )
 
-        db.execute(
-            """UPDATE print_plates SET status = 'completed', cleared_at = now(),
-                      cleared_by = %s, version = version + 1 WHERE id = %s""",
-            (operator["id"], plate_id),
-        )
+        cleared = db.execute(
+            """UPDATE dispatch_batches
+               SET state = 'completed',
+                   cleared_at = ?,
+                   cleared_by = ?,
+                   version = version + 1,
+                   updated_at = ?
+               WHERE id = ? AND state = 'awaiting_clearance' AND version = ?
+               RETURNING id""",
+            (
+                now_iso,
+                operator["id"],
+                now_iso,
+                batch_id,
+                payload.expected_version,
+            ),
+        ).fetchone()
+        if cleared is None:
+            raise HTTPException(
+                409, "This clearance task changed. Refresh before continuing."
+            )
 
         command = None
         next_plate = None
         if payload.printer_action == "start_next":
-            shift = db.execute(
-                """SELECT ends_at FROM staff_shifts WHERE starts_at <= now() AND ends_at > now()
-                   ORDER BY ends_at DESC LIMIT 1"""
-            ).fetchone()
+            shift = _dict_one(
+                db.execute(
+                    """SELECT ends_at
+                       FROM staff_shifts
+                       WHERE starts_at <= ? AND ends_at > ?
+                       ORDER BY ends_at DESC
+                       LIMIT 1""",
+                    (now_iso, now_iso),
+                )
+            )
             if shift:
-                remaining = (shift["ends_at"] - datetime.now(UTC)).total_seconds()
-                next_plate = db.execute(
-                    """SELECT * FROM print_plates
-                       WHERE printer_id = %s AND status = 'planned' AND duration_s < %s
-                       ORDER BY created_at, id FOR UPDATE SKIP LOCKED LIMIT 1""",
-                    (plate["printer_id"], remaining),
-                ).fetchone()
+                remaining = (
+                    datetime.fromisoformat(shift["ends_at"]).astimezone(UTC) - now_dt
+                ).total_seconds()
+                next_plate = _dict_one(
+                    db.execute(
+                        """SELECT id, title, duration_s, material, color
+                           FROM dispatch_batches
+                           WHERE (printer_id = ? OR (printer_id IS NULL AND printer_model_key = ?))
+                             AND state = 'ready'
+                             AND duration_s IS NOT NULL
+                             AND duration_s < ?
+                           ORDER BY initial_priority DESC, submitted_at, id
+                           LIMIT 1""",
+                        (plate["printer_id"], plate["printer_model_key"], remaining),
+                    )
+                )
             if next_plate:
                 db.execute(
-                    "UPDATE print_plates SET status = 'dispatch_pending', version = version + 1 WHERE id = %s",
-                    (next_plate["id"],),
+                    """UPDATE dispatch_batches
+                       SET state = 'dispatch_pending',
+                           printer_id = ?,
+                           version = version + 1,
+                           updated_at = ?
+                       WHERE id = ?""",
+                    (plate["printer_id"], now_iso, next_plate["id"]),
                 )
                 db.execute(
-                    """UPDATE printers SET state = 'dispatch_pending', bed_cleared = FALSE,
-                              held = FALSE, current_plate_id = %s, version = version + 1 WHERE id = %s""",
-                    (next_plate["id"], plate["printer_id"]),
-                )
-                command = db.execute(
-                    """INSERT INTO printer_commands
-                           (printer_id, plate_id, command_type, idempotency_key, payload)
-                       VALUES (%s, %s, 'dispatch', %s, %s)
-                       RETURNING id, printer_id, plate_id, status""",
+                    """UPDATE printers
+                       SET status = 'dispatch_pending',
+                           bed_clear = 0,
+                           bed_cleared_by = ?,
+                           bed_cleared_at = ?,
+                           held = 0,
+                           active_batch_id = ?,
+                           version = version + 1,
+                           updated_at = ?
+                       WHERE id = ?""",
                     (
-                        plate["printer_id"],
+                        operator["id"],
+                        now_iso,
                         next_plate["id"],
-                        payload.idempotency_key,
-                        Jsonb({"plate_id": str(next_plate["id"])}),
+                        now_iso,
+                        plate["printer_id"],
                     ),
-                ).fetchone()
+                )
+                command_id = str(uuid4())
+                command = _dict_one(
+                    db.execute(
+                        """INSERT INTO printer_commands
+                               (id, printer_id, batch_id, command_type, status,
+                                idempotency_key, payload, created_at)
+                           VALUES (?, ?, ?, 'dispatch', 'pending', ?, ?, ?)
+                           RETURNING id, printer_id, batch_id AS plate_id, status""",
+                        (
+                            command_id,
+                            plate["printer_id"],
+                            next_plate["id"],
+                            payload.idempotency_key,
+                            json.dumps({"plate_id": next_plate["id"]}),
+                            now_iso,
+                        ),
+                    )
+                )
             else:
                 db.execute(
-                    "UPDATE printers SET state = 'available', bed_cleared = TRUE, held = FALSE, current_plate_id = NULL, version = version + 1 WHERE id = %s",
-                    (plate["printer_id"],),
+                    """UPDATE printers
+                       SET status = 'available',
+                           bed_clear = 1,
+                           bed_cleared_by = ?,
+                           bed_cleared_at = ?,
+                           held = 0,
+                           active_batch_id = NULL,
+                           version = version + 1,
+                           updated_at = ?
+                       WHERE id = ?""",
+                    (operator["id"], now_iso, now_iso, plate["printer_id"]),
                 )
         else:
             state = "held" if payload.printer_action == "hold" else "maintenance"
-            command = db.execute(
-                """INSERT INTO printer_commands
-                       (printer_id, command_type, idempotency_key, payload)
-                   VALUES (%s, %s, %s, %s) RETURNING id, printer_id, plate_id, status""",
-                (
-                    plate["printer_id"],
-                    "hold" if state == "held" else "offline",
-                    payload.idempotency_key,
-                    Jsonb({"reason": "operator_clearance"}),
-                ),
-            ).fetchone()
+            command_id = str(uuid4())
+            command = _dict_one(
+                db.execute(
+                    """INSERT INTO printer_commands
+                           (id, printer_id, command_type, status, idempotency_key, payload, created_at)
+                       VALUES (?, ?, ?, 'pending', ?, ?, ?)
+                       RETURNING id, printer_id, batch_id AS plate_id, status""",
+                    (
+                        command_id,
+                        plate["printer_id"],
+                        "hold" if state == "held" else "offline",
+                        payload.idempotency_key,
+                        json.dumps({"reason": "operator_clearance"}),
+                        now_iso,
+                    ),
+                )
+            )
             db.execute(
-                """UPDATE printers SET state = %s, bed_cleared = TRUE, held = %s,
-                          current_plate_id = NULL, version = version + 1 WHERE id = %s""",
-                (state, state == "held", plate["printer_id"]),
+                """UPDATE printers
+                   SET status = ?,
+                       bed_clear = 1,
+                       bed_cleared_by = ?,
+                       bed_cleared_at = ?,
+                       held = ?,
+                       active_batch_id = NULL,
+                       version = version + 1,
+                       updated_at = ?
+                   WHERE id = ?""",
+                (
+                    state,
+                    operator["id"],
+                    now_iso,
+                    int(state == "held"),
+                    now_iso,
+                    plate["printer_id"],
+                ),
             )
         db.execute(
-            """INSERT INTO audit_events(operator_id, event_type, entity_type, entity_id, details)
-               VALUES (%s, 'bed_cleared', 'plate', %s, %s)""",
+            """INSERT INTO audit_events
+                   (member_id, event_type, entity_type, entity_id, details, created_at)
+               VALUES (?, 'bed_cleared', 'plate', ?, ?, ?)""",
             (
                 operator["id"],
-                str(plate_id),
-                Jsonb({"printer_action": payload.printer_action, "checklist": payload.checklist.model_dump()}),
+                batch_id,
+                json.dumps(
+                    {
+                        "printer_action": payload.printer_action,
+                        "checklist": payload.checklist.model_dump(),
+                    }
+                ),
+                now_iso,
             ),
         )
         result = {
             "task_status": "completed",
-            "printer_status": "dispatch_pending" if next_plate else ("available" if payload.printer_action == "start_next" else payload.printer_action),
-            "next_plate": _row_json(next_plate),
-            "command": _row_json(command),
+            "printer_status": (
+                "dispatch_pending"
+                if next_plate
+                else (
+                    "available"
+                    if payload.printer_action == "start_next"
+                    else payload.printer_action
+                )
+            ),
+            "next_plate": next_plate,
+            "command": command,
             "notifications_queued": len(parts),
         }
         db.execute(
             """INSERT INTO operator_actions
-                   (idempotency_key, operator_id, action_type, entity_id, response)
-               VALUES (%s, %s, 'complete_clearance', %s, %s)""",
-            (payload.idempotency_key, operator["id"], str(plate_id), Jsonb(result)),
+                   (idempotency_key, member_id, action_type, entity_id, response, created_at)
+               VALUES (?, ?, 'complete_clearance', ?, ?, ?)""",
+            (
+                payload.idempotency_key,
+                operator["id"],
+                batch_id,
+                json.dumps(result),
+                now_iso,
+            ),
         )
     return result
 
@@ -539,50 +968,75 @@ def complete_clearance(
 @router.get("/operator/completed-prints")
 def completed_prints(
     request: Request,
-    _: Annotated[dict, Depends(current_operator)],
+    _: Annotated[dict[str, Any], Depends(current_operator)],
     range: Literal["today", "week"] = "today",
-) -> dict:
-    interval = "1 day" if range == "today" else "7 days"
-    with psycopg.connect(_database_url(request), row_factory=dict_row) as db:
-        rows = db.execute(
-            """SELECT sp.id AS part_id, s.title, s.email, p.display_name AS printer_name,
-                      pl.finished_at, pl.cleared_at, o.display_name AS cleared_by,
-                      sp.current_cubby_code AS cubby_code, sp.lifecycle_status,
-                      pp.outcome, pp.failure_note
-               FROM print_submission_parts sp
-               JOIN print_submissions s ON s.id = sp.submission_id
-               LEFT JOIN print_plate_parts pp ON pp.part_id = sp.id
-               LEFT JOIN print_plates pl ON pl.id = pp.plate_id
-               LEFT JOIN printers p ON p.id = pl.printer_id
-               LEFT JOIN operators o ON o.id = pl.cleared_by
-               WHERE pl.finished_at >= now() - %s::interval
-               ORDER BY pl.finished_at DESC, s.created_at DESC""",
-            (interval,),
-        ).fetchall()
-    return {"prints": [_row_json(row) for row in rows]}
+) -> dict[str, Any]:
+    days = 1 if range == "today" else 7
+    cutoff = _utc_iso(datetime.now(UTC) - timedelta(days=days))
+    db_url, auth_token = _database_config(request)
+    with open_db(db_url, auth_token=auth_token) as db:
+        rows = _dicts(
+            db.execute(
+                """SELECT sp.id AS part_id,
+                          s.title,
+                          s.email,
+                          p.name AS printer_name,
+                          pl.finished_at,
+                          pl.cleared_at,
+                          (
+                              SELECT COALESCE(mi.display_name, mi.subject)
+                              FROM member_identities mi
+                              WHERE mi.member_id = pl.cleared_by
+                              ORDER BY mi.provider
+                              LIMIT 1
+                          ) AS cleared_by,
+                          sp.current_cubby_code AS cubby_code,
+                          sp.lifecycle_status,
+                          bi.outcome,
+                          bi.failure_note
+                   FROM print_submission_parts sp
+                   JOIN print_submissions s ON s.id = sp.submission_id
+                   LEFT JOIN dispatch_batch_items bi ON bi.part_id = sp.id
+                   LEFT JOIN dispatch_batches pl ON pl.id = bi.batch_id
+                   LEFT JOIN printers p ON p.id = pl.printer_id
+                   WHERE pl.finished_at >= ?
+                   ORDER BY pl.finished_at DESC, s.created_at DESC""",
+                (cutoff,),
+            )
+        )
+    return {"prints": rows}
 
 
 @router.post("/operator/parts/{part_id}/picked-up")
 def mark_picked_up(
     part_id: UUID,
     request: Request,
-    operator: Annotated[dict, Depends(mutation_operator)],
-) -> dict:
-    with psycopg.connect(_database_url(request), row_factory=dict_row) as db, db.transaction():
-        row = db.execute(
-            """UPDATE print_submission_parts SET lifecycle_status = 'picked_up',
-                      updated_at = now(), version = version + 1
-               WHERE id = %s AND lifecycle_status = 'ready_for_pickup'
-               RETURNING id, lifecycle_status, current_cubby_code""",
-            (part_id,),
-        ).fetchone()
+    operator: Annotated[dict[str, Any], Depends(mutation_operator)],
+) -> dict[str, Any]:
+    part_id_str = str(part_id)
+    now_iso = _utc_iso()
+    db_url, auth_token = _database_config(request)
+    with open_db(db_url, auth_token=auth_token) as db:
+        row = _dict_one(
+            db.execute(
+                """UPDATE print_submission_parts
+                   SET lifecycle_status = 'picked_up',
+                       updated_at = ?,
+                       version = version + 1
+                   WHERE id = ? AND lifecycle_status = 'ready_for_pickup'
+                   RETURNING id, lifecycle_status, current_cubby_code""",
+                (now_iso, part_id_str),
+            )
+        )
         if not row:
             raise HTTPException(409, "This part is not ready for pickup.")
         db.execute(
-            "INSERT INTO audit_events(operator_id, event_type, entity_type, entity_id) VALUES (%s, 'picked_up', 'part', %s)",
-            (operator["id"], str(part_id)),
+            """INSERT INTO audit_events
+                   (member_id, event_type, entity_type, entity_id, created_at)
+               VALUES (?, 'picked_up', 'part', ?, ?)""",
+            (operator["id"], part_id_str, now_iso),
         )
-    return _row_json(row)
+    return row
 
 
 @router.post("/operator/printers/{printer_id}/maintenance")
@@ -590,35 +1044,64 @@ def take_offline(
     printer_id: str,
     payload: MaintenanceRequest,
     request: Request,
-    operator: Annotated[dict, Depends(mutation_operator)],
-) -> dict:
-    with psycopg.connect(_database_url(request), row_factory=dict_row) as db, db.transaction():
-        db.execute(
-            "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
-            (payload.idempotency_key,),
+    operator: Annotated[dict[str, Any], Depends(mutation_operator)],
+) -> dict[str, Any]:
+    now_iso = _utc_iso()
+    db_url, auth_token = _database_config(request)
+    with open_db(db_url, auth_token=auth_token) as db:
+        existing = _dict_one(
+            db.execute(
+                "SELECT id, status FROM printer_commands WHERE idempotency_key = ?",
+                (payload.idempotency_key,),
+            )
         )
-        existing = db.execute(
-            "SELECT id, status FROM printer_commands WHERE idempotency_key = %s",
-            (payload.idempotency_key,),
-        ).fetchone()
         if existing:
-            return {"printer_id": printer_id, "state": "maintenance", "command": _row_json(existing)}
-        printer = db.execute(
-            "UPDATE printers SET state = 'maintenance', held = TRUE, version = version + 1 WHERE id = %s RETURNING id, state, version",
-            (printer_id,),
-        ).fetchone()
+            return {
+                "printer_id": printer_id,
+                "state": "maintenance",
+                "command": existing,
+            }
+        printer = _dict_one(
+            db.execute(
+                """UPDATE printers
+                   SET status = 'maintenance',
+                       held = 1,
+                       version = version + 1,
+                       updated_at = ?
+                   WHERE id = ?
+                   RETURNING id, status AS state, version""",
+                (now_iso, printer_id),
+            )
+        )
         if not printer:
             raise HTTPException(404, "Printer not found.")
-        command = db.execute(
-            """INSERT INTO printer_commands(printer_id, command_type, idempotency_key, payload)
-               VALUES (%s, 'offline', %s, %s) RETURNING id, status""",
-            (printer_id, payload.idempotency_key, Jsonb({"reason": payload.reason})),
-        ).fetchone()
-        db.execute(
-            "INSERT INTO audit_events(operator_id, event_type, entity_type, entity_id, details) VALUES (%s, 'printer_maintenance', 'printer', %s, %s)",
-            (operator["id"], printer_id, Jsonb({"reason": payload.reason})),
+        command = _dict_one(
+            db.execute(
+                """INSERT INTO printer_commands
+                       (id, printer_id, command_type, status, idempotency_key, payload, created_at)
+                   VALUES (?, ?, 'offline', 'pending', ?, ?, ?)
+                   RETURNING id, status""",
+                (
+                    str(uuid4()),
+                    printer_id,
+                    payload.idempotency_key,
+                    json.dumps({"reason": payload.reason}),
+                    now_iso,
+                ),
+            )
         )
-    return {**_row_json(printer), "command": _row_json(command)}
+        db.execute(
+            """INSERT INTO audit_events
+                   (member_id, event_type, entity_type, entity_id, details, created_at)
+               VALUES (?, 'printer_maintenance', 'printer', ?, ?, ?)""",
+            (
+                operator["id"],
+                printer_id,
+                json.dumps({"reason": payload.reason}),
+                now_iso,
+            ),
+        )
+    return {**printer, "command": command}
 
 
 @router.post("/edge/printers/{printer_id}/telemetry")
@@ -627,49 +1110,100 @@ def update_telemetry(
     payload: EdgeTelemetryRequest,
     request: Request,
     _: Annotated[None, Depends(edge_authorized)],
-) -> dict:
+) -> dict[str, Any]:
     if len(json.dumps(payload.telemetry)) > 32_000:
         raise HTTPException(413, "Telemetry payload is too large.")
-    with psycopg.connect(_database_url(request), row_factory=dict_row) as db, db.transaction():
-        if not db.execute("SELECT 1 FROM printers WHERE id = %s", (printer_id,)).fetchone():
+    now_iso = _utc_iso()
+    batch_id = str(payload.current_plate_id) if payload.current_plate_id else None
+    nozzle_c = payload.telemetry.get("nozzle_c")
+    bed_c = payload.telemetry.get("bed_c")
+    progress = payload.telemetry.get("progress_pct")
+    nozzle_val = float(nozzle_c) if isinstance(nozzle_c, (int, float)) and not isinstance(nozzle_c, bool) else None
+    bed_val = float(bed_c) if isinstance(bed_c, (int, float)) and not isinstance(bed_c, bool) else None
+    progress_val = float(progress) if isinstance(progress, (int, float)) and not isinstance(progress, bool) else None
+
+    db_url, auth_token = _database_config(request)
+    with open_db(db_url, auth_token=auth_token) as db:
+        if not db.execute(
+            "SELECT 1 FROM printers WHERE id = ?", (printer_id,)
+        ).fetchone():
             raise HTTPException(404, "Printer not found.")
         inserted = db.execute(
-            """INSERT INTO edge_events(event_id, printer_id, payload)
-               VALUES (%s, %s, %s) ON CONFLICT DO NOTHING RETURNING event_id""",
-            (payload.event_id, printer_id, Jsonb(payload.model_dump(mode="json"))),
-        ).fetchone()
-        if not inserted:
-            return {"printer_id": printer_id, "state": payload.state, "idempotent_replay": True}
-        printer = db.execute(
-            """UPDATE printers SET state = %s, current_plate_id = %s,
-                      relay_connected = TRUE, telemetry = %s, last_telemetry_at = now(),
-                      bed_cleared = CASE WHEN %s IN ('available', 'held', 'maintenance')
-                                         THEN TRUE ELSE bed_cleared END,
-                      version = version + 1
-               WHERE id = %s RETURNING id, state, version""",
+            """INSERT INTO edge_events (event_id, printer_id, payload, received_at)
+               VALUES (?, ?, ?, ?)
+               ON CONFLICT (event_id) DO NOTHING
+               RETURNING event_id""",
             (
-                payload.state,
-                payload.current_plate_id,
-                Jsonb(payload.telemetry),
-                payload.state,
+                payload.event_id,
                 printer_id,
+                json.dumps(payload.model_dump(mode="json")),
+                now_iso,
             ),
         ).fetchone()
-        if payload.current_plate_id and payload.state == "printing":
+        if not inserted:
+            return {
+                "printer_id": printer_id,
+                "state": payload.state,
+                "idempotent_replay": True,
+            }
+        printer = _dict_one(
             db.execute(
-                """UPDATE print_plates SET status = 'printing', started_at = COALESCE(started_at, now()),
-                          version = version + 1
-                   WHERE id = %s AND printer_id = %s AND status IN ('planned', 'dispatch_pending')""",
-                (payload.current_plate_id, printer_id),
+                """UPDATE printers
+                   SET status = ?,
+                       active_batch_id = ?,
+                       relay_connected = 1,
+                       telemetry = ?,
+                       nozzle_temp_c = COALESCE(?, nozzle_temp_c),
+                       bed_temp_c = COALESCE(?, bed_temp_c),
+                       progress_pct = COALESCE(?, progress_pct),
+                       last_telemetry_at = ?,
+                       bed_clear = CASE
+                           WHEN ? IN ('available', 'held', 'maintenance') THEN 1
+                           ELSE bed_clear
+                       END,
+                       version = version + 1,
+                       updated_at = ?
+                   WHERE id = ?
+                   RETURNING id, status AS state, version""",
+                (
+                    payload.state,
+                    batch_id,
+                    json.dumps(payload.telemetry),
+                    nozzle_val,
+                    bed_val,
+                    progress_val,
+                    now_iso,
+                    payload.state,
+                    now_iso,
+                    printer_id,
+                ),
             )
-        elif payload.current_plate_id and payload.state == "finished_needs_clearing":
+        )
+        if batch_id and payload.state == "printing":
             db.execute(
-                """UPDATE print_plates SET status = 'awaiting_clearance', finished_at = COALESCE(finished_at, now()),
-                          version = version + 1
-                   WHERE id = %s AND printer_id = %s AND status IN ('dispatch_pending', 'printing')""",
-                (payload.current_plate_id, printer_id),
+                """UPDATE dispatch_batches
+                   SET state = 'printing',
+                       started_at = COALESCE(started_at, ?),
+                       version = version + 1,
+                       updated_at = ?
+                   WHERE id = ?
+                     AND printer_id = ?
+                     AND state IN ('ready', 'claimed', 'dispatch_pending')""",
+                (now_iso, now_iso, batch_id, printer_id),
             )
-    return _row_json(printer)
+        elif batch_id and payload.state == "finished_needs_clearing":
+            db.execute(
+                """UPDATE dispatch_batches
+                   SET state = 'awaiting_clearance',
+                       finished_at = COALESCE(finished_at, ?),
+                       version = version + 1,
+                       updated_at = ?
+                   WHERE id = ?
+                     AND printer_id = ?
+                     AND state IN ('dispatch_pending', 'printing')""",
+                (now_iso, now_iso, batch_id, printer_id),
+            )
+    return printer or {}
 
 
 @router.get("/edge/printers/{printer_id}/commands")
@@ -677,15 +1211,22 @@ def pending_commands(
     printer_id: str,
     request: Request,
     _: Annotated[None, Depends(edge_authorized)],
-) -> dict:
-    with psycopg.connect(_database_url(request), row_factory=dict_row) as db:
-        commands = db.execute(
-            """SELECT id, plate_id, command_type, payload, created_at
-               FROM printer_commands WHERE printer_id = %s AND status = 'pending'
-               ORDER BY created_at LIMIT 20""",
-            (printer_id,),
-        ).fetchall()
-    return {"commands": [_row_json(command) for command in commands]}
+) -> dict[str, Any]:
+    db_url, auth_token = _database_config(request)
+    with open_db(db_url, auth_token=auth_token) as db:
+        commands = _dicts(
+            db.execute(
+                """SELECT id, batch_id AS plate_id, command_type, payload, created_at
+                   FROM printer_commands
+                   WHERE printer_id = ? AND status = 'pending'
+                   ORDER BY created_at
+                   LIMIT 20""",
+                (printer_id,),
+            )
+        )
+    for command in commands:
+        command["payload"] = _json_load(command["payload"], {})
+    return {"commands": commands}
 
 
 @router.post("/edge/commands/{command_id}/ack")
@@ -694,14 +1235,23 @@ def acknowledge_command(
     payload: CommandAckRequest,
     request: Request,
     _: Annotated[None, Depends(edge_authorized)],
-) -> dict:
-    with psycopg.connect(_database_url(request), row_factory=dict_row) as db:
-        command = db.execute(
-            """UPDATE printer_commands SET status = %s,
-                      acknowledged_at = CASE WHEN %s = 'acknowledged' THEN now() ELSE NULL END
-               WHERE id = %s AND status = 'pending' RETURNING id, printer_id, status""",
-            (payload.status, payload.status, command_id),
-        ).fetchone()
+) -> dict[str, Any]:
+    now_iso = _utc_iso()
+    db_url, auth_token = _database_config(request)
+    with open_db(db_url, auth_token=auth_token) as db:
+        command = _dict_one(
+            db.execute(
+                """UPDATE printer_commands
+                   SET status = ?,
+                       acknowledged_at = CASE
+                           WHEN ? = 'acknowledged' THEN ?
+                           ELSE NULL
+                       END
+                   WHERE id = ? AND status = 'pending'
+                   RETURNING id, printer_id, status""",
+                (payload.status, payload.status, now_iso, str(command_id)),
+            )
+        )
     if not command:
         raise HTTPException(404, "Pending command not found.")
-    return _row_json(command)
+    return command
