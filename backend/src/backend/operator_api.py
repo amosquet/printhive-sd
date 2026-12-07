@@ -6,6 +6,7 @@ import base64
 import hashlib
 import hmac
 import json
+import logging
 import os
 import secrets
 from datetime import UTC, datetime, timedelta
@@ -80,6 +81,9 @@ def verify_password(password: str, encoded: str | None) -> bool:
         )
     except (ValueError, TypeError):
         return False
+
+
+LOG = logging.getLogger(__name__)
 
 
 def _utc_iso(dt: datetime | None = None) -> str:
@@ -182,43 +186,6 @@ class MaintenanceRequest(BaseModel):
     reason: str = Field(min_length=1, max_length=1000)
     idempotency_key: Annotated[str, StringConstraints(min_length=8, max_length=200)]
 
-
-class EdgeTelemetryRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    event_id: Annotated[str, StringConstraints(min_length=8, max_length=200)]
-    state: Literal[
-        "offline",
-        "available",
-        "dispatch_pending",
-        "printing",
-        "finished_needs_clearing",
-        "error",
-        "maintenance",
-        "held",
-    ]
-    current_plate_id: UUID | None = None
-    telemetry: dict[str, float | int | str | bool | None] = Field(
-        default_factory=dict
-    )
-
-
-class CommandAckRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    status: Literal["acknowledged", "failed"]
-
-
-def edge_authorized(
-    authorization: Annotated[str | None, Header()] = None,
-) -> None:
-    expected = os.environ.get("EDGE_RELAY_TOKEN")
-    if (
-        not expected
-        or not authorization
-        or not authorization.startswith("Bearer ")
-    ):
-        raise HTTPException(401, "Edge relay authentication required.")
-    if not hmac.compare_digest(authorization[7:], expected):
-        raise HTTPException(401, "Invalid edge relay credentials.")
 
 
 def current_operator(
@@ -419,6 +386,7 @@ def dashboard(
 ) -> dict[str, Any]:
     db_url, auth_token = _database_config(request)
     now_iso = _utc_iso()
+    _refresh_printers(db_url, auth_token)
     with open_db(db_url, auth_token=auth_token) as db:
         shift = _dict_one(
             db.execute(
@@ -477,8 +445,26 @@ def printers(
     _: Annotated[dict[str, Any], Depends(current_operator)],
 ) -> dict[str, Any]:
     db_url, auth_token = _database_config(request)
+    _refresh_printers(db_url, auth_token)
     with open_db(db_url, auth_token=auth_token) as db:
         return {"printers": _printer_rows(db), "server_time": _utc_iso()}
+
+
+def _refresh_printers(db_url: str, auth_token: str | None) -> None:
+    """Best-effort telemetry pull from every configured printer via the gateway.
+
+    The backend is the only component that talks to printers: Prusa Connect
+    directly, LAN printers through the edge node tunnel (see printer_gateway).
+    """
+    from .printer_gateway import refresh_printer
+
+    with open_db(db_url, auth_token=auth_token) as db:
+        printer_ids = [row[0] for row in db.execute("SELECT id FROM printers").fetchall()]
+    for printer_id in printer_ids:
+        try:
+            refresh_printer(printer_id, db_url, auth_token)
+        except Exception:
+            LOG.debug("telemetry refresh failed for %s", printer_id, exc_info=True)
 
 
 @router.get("/operator/clearance-tasks/{plate_id}")
@@ -1105,154 +1091,3 @@ def take_offline(
     return {**printer, "command": command}
 
 
-@router.post("/edge/printers/{printer_id}/telemetry")
-def update_telemetry(
-    printer_id: str,
-    payload: EdgeTelemetryRequest,
-    request: Request,
-    _: Annotated[None, Depends(edge_authorized)],
-) -> dict[str, Any]:
-    if len(json.dumps(payload.telemetry)) > 32_000:
-        raise HTTPException(413, "Telemetry payload is too large.")
-    now_iso = _utc_iso()
-    batch_id = str(payload.current_plate_id) if payload.current_plate_id else None
-    nozzle_c = payload.telemetry.get("nozzle_c")
-    bed_c = payload.telemetry.get("bed_c")
-    progress = payload.telemetry.get("progress_pct")
-    nozzle_val = float(nozzle_c) if isinstance(nozzle_c, (int, float)) and not isinstance(nozzle_c, bool) else None
-    bed_val = float(bed_c) if isinstance(bed_c, (int, float)) and not isinstance(bed_c, bool) else None
-    progress_val = float(progress) if isinstance(progress, (int, float)) and not isinstance(progress, bool) else None
-
-    db_url, auth_token = _database_config(request)
-    with open_db(db_url, auth_token=auth_token) as db:
-        if not db.execute(
-            "SELECT 1 FROM printers WHERE id = ?", (printer_id,)
-        ).fetchone():
-            raise HTTPException(404, "Printer not found.")
-        inserted = db.execute(
-            """INSERT INTO edge_events (event_id, printer_id, payload, received_at)
-               VALUES (?, ?, ?, ?)
-               ON CONFLICT (event_id) DO NOTHING
-               RETURNING event_id""",
-            (
-                payload.event_id,
-                printer_id,
-                json.dumps(payload.model_dump(mode="json")),
-                now_iso,
-            ),
-        ).fetchone()
-        if not inserted:
-            return {
-                "printer_id": printer_id,
-                "state": payload.state,
-                "idempotent_replay": True,
-            }
-        printer = _dict_one(
-            db.execute(
-                """UPDATE printers
-                   SET status = ?,
-                       active_batch_id = ?,
-                       relay_connected = 1,
-                       telemetry = ?,
-                       nozzle_temp_c = COALESCE(?, nozzle_temp_c),
-                       bed_temp_c = COALESCE(?, bed_temp_c),
-                       progress_pct = COALESCE(?, progress_pct),
-                       last_telemetry_at = ?,
-                       bed_clear = CASE
-                           WHEN ? IN ('available', 'held', 'maintenance') THEN 1
-                           ELSE bed_clear
-                       END,
-                       version = version + 1,
-                       updated_at = ?
-                   WHERE id = ?
-                   RETURNING id, status AS state, version""",
-                (
-                    payload.state,
-                    batch_id,
-                    json.dumps(payload.telemetry),
-                    nozzle_val,
-                    bed_val,
-                    progress_val,
-                    now_iso,
-                    payload.state,
-                    now_iso,
-                    printer_id,
-                ),
-            )
-        )
-        if batch_id and payload.state == "printing":
-            db.execute(
-                """UPDATE dispatch_batches
-                   SET state = 'printing',
-                       started_at = COALESCE(started_at, ?),
-                       version = version + 1,
-                       updated_at = ?
-                   WHERE id = ?
-                     AND printer_id = ?
-                     AND state IN ('ready', 'claimed', 'dispatch_pending')""",
-                (now_iso, now_iso, batch_id, printer_id),
-            )
-        elif batch_id and payload.state == "finished_needs_clearing":
-            db.execute(
-                """UPDATE dispatch_batches
-                   SET state = 'awaiting_clearance',
-                       finished_at = COALESCE(finished_at, ?),
-                       version = version + 1,
-                       updated_at = ?
-                   WHERE id = ?
-                     AND printer_id = ?
-                     AND state IN ('dispatch_pending', 'printing')""",
-                (now_iso, now_iso, batch_id, printer_id),
-            )
-    return printer or {}
-
-
-@router.get("/edge/printers/{printer_id}/commands")
-def pending_commands(
-    printer_id: str,
-    request: Request,
-    _: Annotated[None, Depends(edge_authorized)],
-) -> dict[str, Any]:
-    db_url, auth_token = _database_config(request)
-    with open_db(db_url, auth_token=auth_token) as db:
-        commands = _dicts(
-            db.execute(
-                """SELECT id, batch_id AS plate_id, command_type, payload, created_at
-                   FROM printer_commands
-                   WHERE printer_id = ? AND status = 'pending'
-                   ORDER BY created_at
-                   LIMIT 20""",
-                (printer_id,),
-            )
-        )
-    for command in commands:
-        command["payload"] = _json_load(command["payload"], {})
-    return {"commands": commands}
-
-
-@router.post("/edge/commands/{command_id}/ack")
-def acknowledge_command(
-    command_id: UUID,
-    payload: CommandAckRequest,
-    request: Request,
-    _: Annotated[None, Depends(edge_authorized)],
-) -> dict[str, Any]:
-    now_iso = _utc_iso()
-    db_url, auth_token = _database_config(request)
-    with open_db(db_url, auth_token=auth_token) as db:
-        command = _dict_one(
-            db.execute(
-                """UPDATE printer_commands
-                   SET status = ?,
-                       acknowledged_at = CASE
-                           WHEN ? = 'acknowledged' THEN ?
-                           ELSE NULL
-                       END
-                   WHERE id = ? AND status = 'pending'
-                   RETURNING id, printer_id, status""",
-                (payload.status, payload.status, now_iso, str(command_id)),
-            )
-        )
-    if not command:
-        raise HTTPException(404, "Pending command not found.")
-    return command

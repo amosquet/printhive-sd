@@ -263,6 +263,26 @@ export const printers = sqliteTable(
   ],
 );
 
+export const printerConnections = sqliteTable(
+  'printer_connections',
+  {
+    printerId: text('printer_id').primaryKey().references(() => printers.id, { onDelete: 'cascade' }),
+    // 'link' = PrusaLink local API on the LAN, 'connect' = Prusa Connect cloud API.
+    mode: text('mode', { enum: ['link', 'connect'] }).notNull(),
+    baseUrl: text('base_url'),
+    authType: text('auth_type', { enum: ['api_key', 'password'] }),
+    apiKey: text('api_key'),
+    username: text('username'),
+    password: text('password'),
+    connectPrinterId: text('connect_printer_id'),
+    connectClientId: text('connect_client_id'),
+    connectClientSecret: text('connect_client_secret'),
+    connectTokenUrl: text('connect_token_url'),
+    updatedAt: text('updated_at').notNull().default(utcNow),
+  },
+  (table) => [index('printer_connections_mode_idx').on(table.mode)],
+);
+
 export const dispatchBatches = sqliteTable(
   'dispatch_batches',
   {

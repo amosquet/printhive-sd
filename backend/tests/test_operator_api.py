@@ -177,54 +177,20 @@ def test_login_session_logout_csrf_and_edge_relay(operator_database):
         assert changed.status_code == 200
         assert changed.json()["state"] == "maintenance"
 
-        # Edge relay commands and ack
+        # Printer communication is backend-mediated now: the old edge push
+        # endpoints are gone (the edge node is a tunnel driven by the backend).
         assert (
-            client.get("/api/edge/printers/bambu-h2d-pro/commands").status_code == 401
+            client.get("/api/edge/printers/bambu-h2d-pro/commands").status_code == 404
         )
-        cmds = client.get(
-            "/api/edge/printers/bambu-h2d-pro/commands",
-            headers={"Authorization": "Bearer test-edge-token"},
-        )
-        assert cmds.status_code == 200
-        assert len(cmds.json()["commands"]) == 1
-        cmd_id = cmds.json()["commands"][0]["id"]
-        ack = client.post(
-            f"/api/edge/commands/{cmd_id}/ack",
-            json={"status": "acknowledged"},
-            headers={"Authorization": "Bearer test-edge-token"},
-        )
-        assert ack.status_code == 200
-        assert ack.json()["status"] == "acknowledged"
-
-        telemetry = {
-            "event_id": "telemetry-event-0001",
-            "state": "printing",
-            "current_plate_id": None,
-            "telemetry": {"bed_c": 60, "nozzle_c": 215, "progress_pct": 64},
-        }
         assert (
             client.post(
-                "/api/edge/printers/bambu-h2d-pro/telemetry", json=telemetry
+                "/api/edge/printers/bambu-h2d-pro/telemetry",
+                json={"event_id": "x", "state": "printing", "telemetry": {}},
             ).status_code
-            == 401
+            == 404
         )
-        edge = client.post(
-            "/api/edge/printers/bambu-h2d-pro/telemetry",
-            json=telemetry,
-            headers={"Authorization": "Bearer test-edge-token"},
-        )
-        assert edge.status_code == 200
-        assert edge.json()["state"] == "printing"
         printers_after = client.get("/api/operator/printers").json()["printers"]
-        bambu = next(p for p in printers_after if p["id"] == "bambu-h2d-pro")
-        assert bambu["progress_pct"] == 64.0
-        replay = client.post(
-            "/api/edge/printers/bambu-h2d-pro/telemetry",
-            json=telemetry,
-            headers={"Authorization": "Bearer test-edge-token"},
-        )
-        assert replay.status_code == 200
-        assert replay.json()["idempotent_replay"] is True
+        assert len(printers_after) == 2
 
         # Logout revokes session
         logged_out = client.delete(
@@ -286,18 +252,16 @@ def test_clearance_flow_updates_parts_cubbies_and_dispatches_next(operator_datab
         )
 
     with TestClient(create_app(), base_url="http://testserver") as client:
-        # Transition batch to awaiting_clearance via edge telemetry
-        finished_tel = client.post(
-            "/api/edge/printers/bambu-h2d-pro/telemetry",
-            json={
-                "event_id": "telemetry-finish-0001",
-                "state": "finished_needs_clearing",
-                "current_plate_id": plate_id,
-                "telemetry": {"bed_c": 32, "nozzle_c": 45},
-            },
-            headers={"Authorization": "Bearer test-edge-token"},
-        )
-        assert finished_tel.status_code == 200
+        # Transition batch to awaiting_clearance (backend pulls telemetry via the
+        # printer gateway now; here we set the state directly in the DB)
+        with open_db(operator_database) as db:
+            db.execute(
+                "UPDATE dispatch_batches SET state='awaiting_clearance', finished_at=?, version=version+1 WHERE id=?",
+                (_utc_iso(), plate_id),
+            )
+            db.execute(
+                "UPDATE printers SET status='finished_needs_clearing', bed_clear=0 WHERE id='bambu-h2d-pro'"
+            )
 
         login = client.post(
             "/api/auth/operator/login",

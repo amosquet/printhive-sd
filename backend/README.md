@@ -54,12 +54,17 @@ uv run printhive-create-operator artus.m "Artus M."
 Operator endpoints use an HTTP-only session cookie backed by `member_sessions`
 (`organizer = 1`), a separate CSRF token, origin checks, optimistic task
 versions, idempotency keys, audit events, and durable command/notification
-outboxes. Set `COOKIE_SECURE=1` behind HTTPS. The edge relay authenticates with
-`Authorization: Bearer $EDGE_RELAY_TOKEN` and uses
-`/api/edge/printers/{printer_id}/telemetry`,
-`/api/edge/printers/{printer_id}/commands`, and
-`/api/edge/commands/{command_id}/ack` for idempotent state updates and command
-delivery.
+outboxes. Set `COOKIE_SECURE=1` behind HTTPS.
+
+Printer communication is backend-mediated (`printer_gateway.py`): the backend
+pulls telemetry and sends commands itself — via the Prusa Connect cloud API for
+`connect` printers, or through the edge node for LAN `link` printers. The edge
+node (`python -m backend.edge_relay`, local box or cloud VM) is a thin tunnel:
+authenticated with `Authorization: Bearer $EDGE_RELAY_TOKEN`, it forwards
+`/tunnel/{printer_id}/...` calls to the printer's local PrusaLink API using the
+credentials in `printer_connections`. Per-printer connection mode and
+credentials live in the `printer_connections` table (see `prusa.py` for the
+PrusaLink / Prusa Connect auth details).
 
 `uv run --locked pytest tests/` runs `tests/test_submissions.py`,
 `tests/test_slice_worker_integration.py`, and `tests/test_operator_api.py`
