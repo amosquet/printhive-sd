@@ -11,16 +11,58 @@ import OperatorLayout from "../../layouts/OperatorLayout.astro";
 		import { escapeHtml as escape, printerProgressPercent, printerStateLabel } from "../../scripts/operator-ui";
 		const root = document.querySelector<HTMLElement>("#dashboard")!;
 		const count = document.querySelector<HTMLElement>("#task-count")!;
+
+		function shiftLabel(shift: any): string {
+			if (!shift?.starts_at || !shift?.ends_at) return "";
+			return `staffed ${formatTime(shift.starts_at)}–${formatTime(shift.ends_at)}`;
+		}
+		function estReady(startedAt: string | null, durationS: number | null): string | null {
+			if (!startedAt || !durationS) return null;
+			const ready = new Date(new Date(startedAt).getTime() + durationS * 1000);
+			if (Number.isNaN(ready.getTime())) return null;
+			return `~${formatTime(ready.toISOString())}`;
+		}
+		function plateSummary(task: any): string {
+			const parts = (task.parts ?? []) as any[];
+			if (!parts.length) return "";
+			const items = parts.map((p) => `${escape(p.title)} (${escape(p.email)})`).join(" + ");
+			const first = parts[0];
+			return `Shared plate: ${items} · ${escape(first.material)} ${escape(first.color)}`;
+		}
+		function holdNote(task: any, upcoming: any[]): string {
+			const next = upcoming.find((u) => String(u.printer_id) === String(task.printer_id) && u.status !== "printing")
+				?? upcoming.find((u) => u.status !== "printing");
+			if (!next) return "";
+			return `The next job, “${escape(next.title)}”, will not start until you confirm the bed is cleared (FR-14).`;
+		}
+
 		try {
 			const data = await api("/api/operator/dashboard");
-			count.textContent = data.tasks.length ? `${data.tasks.length} task${data.tasks.length === 1 ? "" : "s"} need you` : "✓ 0 tasks · all plates clear";
+			count.textContent = data.tasks.length ? `${data.tasks.length} task${data.tasks.length === 1 ? "" : "s"} need${data.tasks.length === 1 ? "s" : ""} you · ${formatTime(data.server_time)}` : "✓ 0 tasks · all plates clear";
 			count.classList.toggle("amber", data.tasks.length > 0);
+
+			const shiftLine = data.shift
+				? `<section class="operator-panel"><h2>Today’s shift · ${escape(shiftLabel(data.shift))}</h2><p class="operator-muted">Staffed — short and batched jobs finish here (FR-10). Long jobs run in the unstaffed overnight window.</p></section>`
+				: "";
+
 			if (data.tasks.length) {
-				root.innerHTML = data.tasks.map((task: any) => `<article class="operator-panel attention"><p class="operator-muted">PRINTER LOCKED · Finished ${formatTime(task.finished_at)}</p><h2>Remove ${task.part_count} finished part${task.part_count === 1 ? "" : "s"} from ${escape(task.printer_name)}</h2><p>${escape(task.title)}</p><div class="task-actions"><a class="button primary" href="/operators/clearance?id=${encodeURIComponent(task.id)}">Start guided plate clear →</a><a class="button secondary" href="/operators/clearance?id=${encodeURIComponent(task.id)}&quick=1">Quick clear</a></div></article>`).join("");
+				root.innerHTML = shiftLine + data.tasks.map((task: any) => `<article class="operator-panel attention"><p class="operator-muted">PRINTER LOCKED · CLEAR PLATE · Finished ${formatTime(task.finished_at)}</p><h2>Remove ${task.part_count} finished part${task.part_count === 1 ? "" : "s"} from ${escape(task.printer_name)}</h2>${plateSummary(task) ? `<p>${plateSummary(task)}</p>` : ""}<p class="operator-muted">${holdNote(task, data.upcoming ?? [])}</p><div class="task-actions"><a class="button primary" href="/operators/clearance?id=${encodeURIComponent(task.id)}">Start guided plate clear (2 steps) →</a><a class="button secondary" href="/operators/clearance?id=${encodeURIComponent(task.id)}&quick=1">Quick clear: bed is already empty</a>${(task.parts ?? []).length ? `<a class="button danger" href="/operators/failure?plate=${encodeURIComponent(task.id)}&part=${encodeURIComponent(task.parts[0].part_id)}">Report print failure</a>` : ""}</div></article>`).join("");
 			} else {
-				root.innerHTML = `<section class="operator-panel success"><h2>✓ All build plates are clear — nothing needed from you right now</h2><p>Printer dispatch is running normally. The next finished plate will appear here automatically.</p><div class="inline-actions"><a class="button secondary" href="/operators/completed">View completed prints</a><a class="button secondary" href="/operators/printers">View printers</a></div></section>`;
+				const printing = (data.printers ?? []).find((p: any) => p.state === "printing" && p.current_job_title);
+				const nextTask = (data.upcoming ?? []).filter((u: any) => u.status === "printing").sort((a: any, b: any) => new Date(a.started_at).getTime() + (a.duration_s ?? 0) * 1000 - (new Date(b.started_at).getTime() + (b.duration_s ?? 0) * 1000))[0];
+				const cleared = new URLSearchParams(location.search).get("cleared") === "1";
+				const bullets = cleared
+					? `<ul>${printing ? `<li>${escape(printing.display_name)} is unlocked and printing “${escape(printing.current_job_title)}” (ready ${escape(estReady(printing.current_job_started_at, printing.current_job_duration_s) ?? "soon")}).</li>` : ""}<li>Pickup emails sent to the students with their cubby locations.</li>${nextTask ? `<li>Next expected task: ${escape(estReady(nextTask.started_at, nextTask.duration_s) ?? "soon")}, when ${escape(nextTask.printer_name ?? "a printer")} finishes ${escape(nextTask.title)}.</li>` : ""}</ul>`
+					: "";
+				root.innerHTML = shiftLine + `<section class="operator-panel success"><h2>✓ All build plates are clear — nothing needed from you right now</h2>${bullets}<p>Printer dispatch is running normally. The next finished plate will appear here automatically.</p><div class="inline-actions"><a class="button secondary" href="/operators/completed">View completed prints</a><a class="button secondary" href="/operators/printers">View printers</a></div></section>`;
 			}
-			root.insertAdjacentHTML("beforeend", `<h2>Printers</h2><div class="operator-grid">${data.printers.map((printer: any) => { const progress = printerProgressPercent(printer); return `<article class="operator-panel"><div class="printer-header"><h3>${escape(printer.display_name)}</h3><span class="status-pill ${printer.state.includes("finished") ? "amber" : ""}">${escape(printerStateLabel(printer))}</span></div>${progress !== null ? `<div class="printer-progress-row"><progress class="printer-progress" max="100" value="${progress}" aria-label="${escape(printer.display_name)} print progress"></progress></div>` : ""}<p class="operator-muted">${printer.relay_connected ? "Edge relay connected" : "Edge relay offline"}</p></article>`; }).join("")}</div>`);
+
+			const forecast = (data.upcoming ?? []).slice(0, 3);
+			if (forecast.length) {
+				root.insertAdjacentHTML("beforeend", `<h2>Coming up during your shift</h2><section class="operator-panel">${forecast.map((u: any) => `<p>${escape(u.status === "printing" ? `${estReady(u.started_at, u.duration_s) ?? "soon"} · ${u.printer_name ?? "unassigned"}` : "queued next · " + (u.printer_name ?? "unassigned"))} — ${escape(u.title)} (${escape(u.material)} ${escape(u.color)})${u.status === "printing" ? " will finish — you’ll get a new task to clear it" : " starts once its plate is clear (FR-10)"}.</p>`).join("")}</section>`);
+			}
+
+			root.insertAdjacentHTML("beforeend", `<h2>Printers</h2><div class="operator-grid">${data.printers.map((printer: any) => { const progress = printerProgressPercent(printer); return `<article class="operator-panel"><div class="printer-header"><h3>${escape(printer.display_name)}</h3><span class="status-pill ${printer.state.includes("finished") ? "amber" : ""}">${escape(printerStateLabel(printer))}</span></div>${progress !== null ? `<div class="printer-progress-row"><progress class="printer-progress" max="100" value="${progress}" aria-label="${escape(printer.display_name)} print progress"></progress></div>` : ""}<p class="operator-muted">${printer.relay_connected ? "Edge relay connected" : "Edge relay offline"}</p></article>`; }).join("")}</div><div class="inline-actions"><a class="button secondary" href="/operators/printers">View printers →</a></div>`);
 		} catch (reason) { root.innerHTML = `<p class="error-message">${escape(reason instanceof Error ? reason.message : "Unable to load the inbox.")}</p>`; }
 	</script>
 </OperatorLayout>

@@ -399,7 +399,23 @@ def _printer_rows(db) -> list[dict[str, Any]]:
                       progress_pct,
                       telemetry,
                       last_telemetry_at,
-                      version
+                      version,
+                      (SELECT cb.title FROM dispatch_batches cb
+                        WHERE cb.id = printers.active_batch_id) AS current_job_title,
+                      (SELECT cb.material FROM dispatch_batches cb
+                        WHERE cb.id = printers.active_batch_id) AS current_job_material,
+                      (SELECT cb.color FROM dispatch_batches cb
+                        WHERE cb.id = printers.active_batch_id) AS current_job_color,
+                      (SELECT cb.started_at FROM dispatch_batches cb
+                        WHERE cb.id = printers.active_batch_id) AS current_job_started_at,
+                      (SELECT cb.duration_s FROM dispatch_batches cb
+                        WHERE cb.id = printers.active_batch_id) AS current_job_duration_s,
+                      (SELECT lb.title FROM dispatch_batches lb
+                        WHERE lb.printer_id = printers.id AND lb.state = 'completed'
+                        ORDER BY lb.finished_at DESC LIMIT 1) AS last_job_title,
+                      (SELECT lb.finished_at FROM dispatch_batches lb
+                        WHERE lb.printer_id = printers.id AND lb.state = 'completed'
+                        ORDER BY lb.finished_at DESC LIMIT 1) AS last_job_finished_at
                FROM printers
                ORDER BY name"""
         )
@@ -449,14 +465,34 @@ def dashboard(
         )
         upcoming = _dicts(
             db.execute(
-                """SELECT id, title, printer_id, state AS status, duration_s, started_at
-                   FROM dispatch_batches
-                   WHERE state IN ('printing', 'dispatch_pending', 'ready')
-                   ORDER BY created_at
+                """SELECT b.id, b.title, b.printer_id, pr.name AS printer_name, b.state AS status,
+                          b.duration_s, b.started_at, b.material, b.color
+                   FROM dispatch_batches b
+                   LEFT JOIN printers pr ON pr.id = b.printer_id
+                   WHERE b.state IN ('printing', 'dispatch_pending', 'ready')
+                   ORDER BY b.created_at
                    LIMIT 6"""
             )
         )
         printers = _printer_rows(db)
+        task_parts: dict[str, list[dict[str, Any]]] = {}
+        task_ids = [str(t["id"]) for t in tasks]
+        if task_ids:
+            placeholders = ",".join("?" for _ in task_ids)
+            for row in _dicts(
+                db.execute(
+                    f"""SELECT bi.batch_id, bi.part_id, sp.filename, s.title, s.email,
+                               sp.material, sp.color
+                        FROM dispatch_batch_items bi
+                        JOIN print_submission_parts sp ON sp.id = bi.part_id
+                        JOIN print_submissions s ON s.id = sp.submission_id
+                        WHERE bi.batch_id IN ({placeholders})""",
+                    tuple(task_ids),
+                )
+            ):
+                task_parts.setdefault(str(row["batch_id"]), []).append(row)
+        for task in tasks:
+            task["parts"] = task_parts.get(str(task["id"]), [])
     return {
         "operator": {
             "id": operator["id"],
@@ -586,11 +622,22 @@ def clearance_task(
                 "SELECT code FROM cubbies WHERE active = 1 ORDER BY code"
             ).fetchall()
         ]
+        shift = _dict_one(
+            db.execute(
+                """SELECT id, starts_at, ends_at
+                   FROM staff_shifts
+                   WHERE starts_at <= ? AND ends_at > ?
+                   ORDER BY ends_at
+                   LIMIT 1""",
+                (_utc_iso(), _utc_iso()),
+            )
+        )
     return {
         "plate": plate,
         "parts": parts,
         "next_plate": next_plate,
         "available_cubbies": cubbies,
+        "shift": shift,
     }
 
 

@@ -31,6 +31,7 @@ const currentPath = Astro.url.pathname;
 					<a class:list={[{ active: currentPath.startsWith("/operators") }]} href="/operators" id="nav-operator" hidden={!currentPath.startsWith("/operators")} aria-current={currentPath.startsWith("/operators") ? "page" : undefined}>Operator Dashboard</a>
 				</nav>
 				<div class="header-account">
+					{portal === "operator" && <span class="operator-badge" id="operator-badge" hidden></span>}
 					<a class:list={["nav-sign-in", { active: currentPath === "/sign-in" }]} href="/sign-in" id="nav-sign-in" aria-current={currentPath === "/sign-in" ? "page" : undefined}>Sign in</a>
 					<div class="member-account" id="member-account" hidden>
 						<span class="member-account-name" id="member-account-name"></span>
@@ -50,6 +51,7 @@ const currentPath = Astro.url.pathname;
 			import { accountDisplayName, fetchMe, signOut } from "../scripts/auth-api";
 
 			const signInLink = document.querySelector<HTMLAnchorElement>("#nav-sign-in");
+			const operatorBadge = document.querySelector<HTMLElement>("#operator-badge");
 			const operatorLink = document.querySelector<HTMLAnchorElement>("#nav-operator");
 			const accountBox = document.querySelector<HTMLElement>("#member-account");
 			const accountName = document.querySelector<HTMLElement>("#member-account-name");
@@ -72,6 +74,10 @@ const currentPath = Astro.url.pathname;
 						return;
 					}
 					const label = accountDisplayName(session.member);
+					if (operatorBadge) {
+						operatorBadge.textContent = `Operator · ${label}`;
+						operatorBadge.hidden = false;
+					}
 					if (signInLink) signInLink.hidden = true;
 					if (operatorLink) operatorLink.hidden = !session.member.organizer;
 					if (accountName) {
