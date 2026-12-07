@@ -459,3 +459,111 @@ def test_clearance_flow_updates_parts_cubbies_and_dispatches_next(operator_datab
             "SELECT response FROM operator_actions WHERE idempotency_key = 'clearance-integration-key'"
         ).fetchone()
         assert json.loads(action[0])["task_status"] == "completed"
+
+
+def _login_organizer(client: TestClient) -> None:
+    response = client.post(
+        "/api/auth/operator/login",
+        json={"username": "artus.m", "password": "long-test-password"},
+    )
+    assert response.status_code == 200
+
+
+def test_dashboard_printers_and_clearance_payload_fields(operator_database):
+    """PR #41 review: cover the new dashboard/printers/clearance_task payload fields."""
+    now = datetime.now(UTC)
+    now_iso = _utc_iso(now)
+    plate_id = str(uuid4())
+    printing_id = str(uuid4())
+    ready_id = str(uuid4())
+
+    with open_db(operator_database) as db:
+        _, (part_id,) = _insert_submission_with_parts(
+            db, title="Phone stand", email="pete@purdue.edu", filenames=["phone_stand.stl"]
+        )
+        db.execute(
+            """INSERT INTO dispatch_batches
+               (id, printer_id, printer_model_key, material, color, profile, state,
+                initial_priority, duration_s, submitted_at, started_at, finished_at,
+                requeue_count, created_at, updated_at, title, version)
+               VALUES (?, 'bambu-h2d-pro', 'bambu-h2d-pro', 'PLA', 'black', 'standard',
+                       'awaiting_clearance', 0, 3600, ?, ?, ?, 0, ?, ?, 'Plate A', 1)""",
+            (plate_id, now_iso, _utc_iso(now - timedelta(hours=1)), _utc_iso(now - timedelta(minutes=5)), now_iso, now_iso),
+        )
+        db.execute(
+            "INSERT INTO dispatch_batch_items (batch_id, part_id, copy_index) VALUES (?, ?, 0)",
+            (plate_id, part_id),
+        )
+        db.execute(
+            """INSERT INTO dispatch_batches
+               (id, printer_id, printer_model_key, material, color, profile, state,
+                initial_priority, duration_s, submitted_at, started_at, finished_at,
+                requeue_count, created_at, updated_at, title, version)
+               VALUES (?, 'prusa-core-one+', 'prusa-core-one+', 'PLA', 'white', 'standard',
+                       'printing', 0, 7500, ?, ?, NULL, 0, ?, ?, 'Bracket v2', 1)""",
+            (printing_id, now_iso, _utc_iso(now - timedelta(hours=1)), now_iso, now_iso),
+        )
+        db.execute(
+            """INSERT INTO dispatch_batches
+               (id, printer_id, printer_model_key, material, color, profile, state,
+                initial_priority, duration_s, submitted_at, started_at, finished_at,
+                requeue_count, created_at, updated_at, title, version)
+               VALUES (?, NULL, 'bambu-h2d-pro', 'PLA', 'black', 'standard',
+                       'ready', 0, 3900, ?, NULL, NULL, 0, ?, ?, 'Drone arm ×3', 1)""",
+            (ready_id, now_iso, now_iso, now_iso),
+        )
+        db.execute(
+            """UPDATE printers SET active_batch_id = ?, status = 'finished_needs_clearing'
+               WHERE id = 'bambu-h2d-pro'""",
+            (plate_id,),
+        )
+        db.execute(
+            """UPDATE printers SET active_batch_id = ?, status = 'printing', progress_pct = 96
+               WHERE id = 'prusa-core-one+'""",
+            (printing_id,),
+        )
+        db.execute(
+            """INSERT INTO staff_shifts (id, staff_name, starts_at, ends_at)
+               VALUES (?, 'Artus M.', ?, ?)""",
+            (str(uuid4()), _utc_iso(now - timedelta(hours=1)), _utc_iso(now + timedelta(hours=3))),
+        )
+
+    with TestClient(create_app(), base_url="http://testserver") as client:
+        _login_organizer(client)
+
+        dashboard = client.get("/api/operator/dashboard")
+        assert dashboard.status_code == 200
+        payload = dashboard.json()
+        assert payload["shift"]["starts_at"]
+        task = next(t for t in payload["tasks"] if t["id"] == plate_id)
+        assert task["part_count"] == 1
+        assert task["parts"][0]["email"] == "pete@purdue.edu"
+        assert task["parts"][0]["title"] == "Phone stand"
+        upcoming = {u["id"]: u for u in payload["upcoming"]}
+        assert upcoming[printing_id]["printer_name"] == "Prusa Core ONE+"
+        assert upcoming[printing_id]["material"] == "PLA"
+        assert upcoming[ready_id]["printer_name"] is None
+
+        printers = client.get("/api/operator/printers").json()["printers"]
+        bambu = next(p for p in printers if p["id"] == "bambu-h2d-pro")
+        assert bambu["current_job_title"] == "Plate A"
+        prusa = next(p for p in printers if p["id"] == "prusa-core-one+")
+        assert prusa["current_job_title"] == "Bracket v2"
+        assert prusa["last_job_title"] is None  # no completed batch yet
+
+        task_detail = client.get(f"/api/operator/clearance-tasks/{plate_id}")
+        assert task_detail.status_code == 200
+        assert task_detail.json()["shift"]["starts_at"]
+        assert task_detail.json()["next_plate"]["id"] == ready_id
+
+
+def test_dashboard_empty_tasks_and_no_shift(operator_database):
+    """Empty inbox and no active staff shift should return empty tasks / null shift."""
+    with TestClient(create_app(), base_url="http://testserver") as client:
+        _login_organizer(client)
+        payload = client.get("/api/operator/dashboard").json()
+        assert payload["tasks"] == []
+        assert payload["upcoming"] == []
+        assert payload["shift"] is None
+        printers = client.get("/api/operator/printers").json()["printers"]
+        assert all(p["current_job_title"] is None and p["last_job_title"] is None for p in printers)
