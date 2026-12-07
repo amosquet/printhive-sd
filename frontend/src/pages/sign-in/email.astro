@@ -1,0 +1,88 @@
+---
+import BaseLayout from "../../layouts/BaseLayout.astro";
+---
+<BaseLayout title="Continue to PrintHive | PrintHive" description="Confirm your HIVE email link to sign in to PrintHive.">
+	<main class="page">
+		<section class="login-panel member-login">
+			<h1>Continue to PrintHive</h1>
+			<p class="notice error" id="link-error" role="alert" hidden></p>
+			<p class="operator-muted" id="link-loading">Checking your sign-in link…</p>
+			<form id="redeem-form" hidden>
+				<p id="link-prompt"></p>
+				<button type="submit" class="button primary" id="redeem-button">Sign in</button>
+			</form>
+			<div class="member-actions">
+				<a id="fallback-link" href="/sign-in">Request a new sign-in link</a>
+			</div>
+		</section>
+	</main>
+	<script>
+		import {
+			hiveSignInDestination,
+			previewHiveLink,
+			redeemHiveLink,
+		} from "../../scripts/auth-api";
+
+		const params = new URLSearchParams(window.location.search);
+		const token = params.get("token") ?? "";
+		const next = hiveSignInDestination(params.get("next"));
+
+		const errorNode = document.querySelector<HTMLElement>("#link-error")!;
+		const loadingNode = document.querySelector<HTMLElement>("#link-loading")!;
+		const formNode = document.querySelector<HTMLFormElement>("#redeem-form")!;
+		const promptNode = document.querySelector<HTMLElement>("#link-prompt")!;
+		const buttonNode = document.querySelector<HTMLButtonElement>("#redeem-button")!;
+		const fallbackLink = document.querySelector<HTMLAnchorElement>("#fallback-link")!;
+
+		fallbackLink.href = `/sign-in?${new URLSearchParams({ next }).toString()}`;
+
+		if (!token) {
+			loadingNode.hidden = true;
+			errorNode.textContent = "This link is invalid, expired, or was already used.";
+			errorNode.hidden = false;
+		} else {
+			previewHiveLink(token)
+				.then((preview) => {
+					loadingNode.hidden = true;
+					promptNode.textContent = preview.linking ? "Link " : "Sign in as ";
+					const strong = document.createElement("strong");
+					strong.textContent = preview.email;
+					promptNode.appendChild(strong);
+					buttonNode.textContent = preview.linking ? "Link email" : "Sign in";
+					formNode.hidden = false;
+					if (preview.linking) {
+						fallbackLink.textContent = "Back to My prints";
+						fallbackLink.href = "/my-prints";
+					} else {
+						fallbackLink.textContent = "Back to sign in";
+					}
+				})
+				.catch((reason) => {
+					loadingNode.hidden = true;
+					errorNode.textContent =
+						reason instanceof Error
+							? reason.message
+							: "This link is invalid, expired, or was already used.";
+					errorNode.hidden = false;
+				});
+		}
+
+		formNode.addEventListener("submit", async (event) => {
+			event.preventDefault();
+			errorNode.hidden = true;
+			errorNode.textContent = "";
+			buttonNode.disabled = true;
+			try {
+				const outcome = await redeemHiveLink(token);
+				location.assign(outcome.result === "linked" ? "/my-prints?linked=1" : next);
+			} catch (reason) {
+				errorNode.textContent =
+					reason instanceof Error
+						? reason.message
+						: "PrintHive could not open this link. Try again shortly.";
+				errorNode.hidden = false;
+				buttonNode.disabled = false;
+			}
+		});
+	</script>
+</BaseLayout>

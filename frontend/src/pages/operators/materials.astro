@@ -1,0 +1,297 @@
+---
+import OperatorLayout from "../../layouts/OperatorLayout.astro";
+---
+<OperatorLayout title="Manage materials · PrintHive" description="Manage available 3D printing materials, colour swatches, and defaults." active="materials">
+	<main class="failure-stack">
+		<div class="operator-heading">
+			<h1 class="operator-title">Manage materials &amp; colours</h1>
+			<a class="button secondary" href="/operators">Back to inbox</a>
+		</div>
+		<p class="notice" id="materials-status" role="status" hidden></p>
+		<p class="notice error" id="materials-error" role="alert" hidden></p>
+
+		<div class="operator-management">
+			<section id="materials-list" aria-label="Available materials and colours">
+				<p class="loading">Loading materials…</p>
+			</section>
+
+			<section class="operator-panel operator-editor" aria-label="Add new material">
+				<h2>Add material type</h2>
+				<form id="add-material-form">
+					<fieldset id="add-material-fieldset">
+						<label class="field">
+							Material name
+							<input id="new-material-name" name="material_name" required maxlength="50" placeholder="e.g. PETG, ABS, TPU" autocomplete="off" />
+						</label>
+						<label class="field">
+							Initial colour name
+							<input id="new-material-color" name="color_name" value="black" required maxlength="50" placeholder="e.g. Black, White, Orange" autocomplete="off" />
+						</label>
+						<label class="field">
+							Initial colour shade
+							<div class="color-picker-row">
+								<input id="new-material-code" type="color" value="#353832" />
+								<span class="mono small" id="new-material-hex">#353832</span>
+							</div>
+						</label>
+						<div class="inline-actions">
+							<button type="submit" class="button primary" id="add-material-submit">Add material</button>
+						</div>
+					</fieldset>
+				</form>
+			</section>
+		</div>
+	</main>
+	<script>
+		import { api, requireSession } from "../../scripts/operator-api";
+		import { escapeHtml as escape } from "../../scripts/operator-ui";
+		import { resolveColor, type Material, type MaterialColor } from "../../scripts/print-settings";
+
+		const statusNode = document.querySelector<HTMLElement>("#materials-status")!;
+		const errorNode = document.querySelector<HTMLElement>("#materials-error")!;
+		const listNode = document.querySelector<HTMLElement>("#materials-list")!;
+		const addForm = document.querySelector<HTMLFormElement>("#add-material-form")!;
+		const addFieldset = document.querySelector<HTMLFieldSetElement>("#add-material-fieldset")!;
+		const addSubmit = document.querySelector<HTMLButtonElement>("#add-material-submit")!;
+		const newMatInput = document.querySelector<HTMLInputElement>("#new-material-name")!;
+		const newColorInput = document.querySelector<HTMLInputElement>("#new-material-color")!;
+		const newCodeInput = document.querySelector<HTMLInputElement>("#new-material-code")!;
+		const newHexLabel = document.querySelector<HTMLElement>("#new-material-hex")!;
+
+		let materials: Material[] = [];
+		let busy = false;
+		const draftColorInputs = new Map<number, { name: string; code: string; customCode: boolean }>();
+
+		function showStatus(text: string) {
+			errorNode.hidden = true;
+			statusNode.textContent = text;
+			statusNode.hidden = false;
+		}
+
+		function showError(text: string) {
+			statusNode.hidden = true;
+			errorNode.textContent = text;
+			errorNode.hidden = false;
+		}
+
+		function setBusy(nextBusy: boolean) {
+			busy = nextBusy;
+			addFieldset.disabled = nextBusy;
+			addSubmit.textContent = nextBusy ? "Saving…" : "Add material";
+			renderMaterials();
+		}
+
+		function renderMaterials() {
+			if (!materials.length) {
+				listNode.innerHTML = `<p class="operator-muted">No materials configured yet.</p>`;
+				return;
+			}
+			listNode.innerHTML = materials
+				.map((mat) => {
+					const draft = draftColorInputs.get(mat.id) ?? { name: "", code: "#2563eb", customCode: false };
+					const onlyOneMaterial = materials.length === 1;
+					const onlyOneColor = mat.colors.length === 1;
+					return `<article class="material-card" data-material-id="${mat.id}">
+						<div class="material-card-top">
+							<div class="material-card-title">
+								<h3>${escape(mat.name)}</h3>
+								${mat.is_default ? `<span class="default-filament-badge">Default material</span>` : ""}
+							</div>
+							<div class="material-card-actions">
+								${!mat.is_default ? `<button type="button" class="text-button" data-default-material="${mat.id}" ${busy ? "disabled" : ""} aria-label="Set ${escape(mat.name)} as default material">Set as default</button>` : ""}
+								<button type="button" class="text-button remove-operator" data-remove-material="${mat.id}" ${busy || onlyOneMaterial ? "disabled" : ""} title="${onlyOneMaterial ? "At least one material must remain." : `Remove material ${escape(mat.name)}`}">Remove material</button>
+							</div>
+						</div>
+						<div class="color-badge-list" aria-label="Colours for ${escape(mat.name)}">
+							${mat.colors
+								.map((col: MaterialColor) => {
+									const swatch = resolveColor(col.name, col.code);
+									return `<span class="color-badge ${col.is_default ? "is-default" : ""}">
+										<i class="swatch" style="background-color: ${escape(swatch)}"></i>
+										<span>${escape(col.name)}</span>
+										${
+											col.is_default
+												? `<span class="color-default-tag" aria-label="Default colour for ${escape(mat.name)}">Default</span>`
+												: `<button type="button" class="set-default-color" data-default-color="${mat.id}:${col.id}" ${busy ? "disabled" : ""} aria-label="Set ${escape(col.name)} as default colour for ${escape(mat.name)}">Set default</button>`
+										}
+										<button type="button" class="remove-color" data-remove-color="${mat.id}:${col.id}" ${busy || onlyOneColor ? "disabled" : ""} title="${onlyOneColor ? "Each material must have at least one colour." : `Remove colour ${escape(col.name)}`}" aria-label="Remove colour ${escape(col.name)} from ${escape(mat.name)}">×</button>
+									</span>`;
+								})
+								.join("")}
+						</div>
+						<form class="add-color-form" data-add-color-form="${mat.id}">
+							<label class="sr-only" for="color-name-${mat.id}">Colour name for ${escape(mat.name)}</label>
+							<input id="color-name-${mat.id}" data-color-name="${mat.id}" type="text" placeholder="New colour (e.g. Blue)" maxlength="50" value="${escape(draft.name)}" ${busy ? "disabled" : ""} required />
+							<label class="sr-only" for="color-picker-${mat.id}">Colour swatch for ${escape(mat.name)}</label>
+							<input id="color-picker-${mat.id}" data-color-picker="${mat.id}" type="color" value="${escape(draft.code)}" ${busy ? "disabled" : ""} title="Select colour shade" />
+							<button type="submit" class="button secondary" ${busy ? "disabled" : ""}>Add colour</button>
+						</form>
+					</article>`;
+				})
+				.join("");
+
+			for (const btn of listNode.querySelectorAll<HTMLButtonElement>("[data-default-material]")) {
+				btn.addEventListener("click", async () => {
+					const id = Number(btn.dataset.defaultMaterial);
+					const mat = materials.find((item) => item.id === id);
+					setBusy(true);
+					try {
+						const data = await api(`/api/materials/${id}/default`, { method: "POST" });
+						materials = data.materials;
+						showStatus(`“${mat?.name ?? "Material"}” set as the default material.`);
+					} catch (reason) {
+						showError(reason instanceof Error ? reason.message : "Could not set default material.");
+					} finally {
+						setBusy(false);
+					}
+				});
+			}
+
+			for (const btn of listNode.querySelectorAll<HTMLButtonElement>("[data-remove-material]")) {
+				btn.addEventListener("click", async () => {
+					const id = Number(btn.dataset.removeMaterial);
+					const mat = materials.find((item) => item.id === id);
+					if (!mat || !window.confirm(`Remove material “${mat.name}” and all its colours?`)) return;
+					setBusy(true);
+					try {
+						const data = await api(`/api/materials/${id}`, { method: "DELETE" });
+						materials = data.materials;
+						showStatus(`Material “${mat.name}” removed.`);
+					} catch (reason) {
+						showError(reason instanceof Error ? reason.message : "Could not remove material.");
+					} finally {
+						setBusy(false);
+					}
+				});
+			}
+
+			for (const btn of listNode.querySelectorAll<HTMLButtonElement>("[data-default-color]")) {
+				btn.addEventListener("click", async () => {
+					const [matId, colId] = btn.dataset.defaultColor!.split(":").map(Number);
+					const mat = materials.find((m) => m.id === matId);
+					const col = mat?.colors.find((c) => c.id === colId);
+					setBusy(true);
+					try {
+						const data = await api(`/api/materials/${matId}/colors/${colId}/default`, { method: "POST" });
+						materials = data.materials;
+						showStatus(`“${col?.name ?? "Colour"}” set as the default colour for ${mat?.name ?? "material"}.`);
+					} catch (reason) {
+						showError(reason instanceof Error ? reason.message : "Could not set default colour.");
+					} finally {
+						setBusy(false);
+					}
+				});
+			}
+
+			for (const btn of listNode.querySelectorAll<HTMLButtonElement>("[data-remove-color]")) {
+				btn.addEventListener("click", async () => {
+					const [matId, colId] = btn.dataset.removeColor!.split(":").map(Number);
+					const mat = materials.find((m) => m.id === matId);
+					const col = mat?.colors.find((c) => c.id === colId);
+					if (!col || !window.confirm(`Remove colour “${col.name}”?`)) return;
+					setBusy(true);
+					try {
+						const data = await api(`/api/materials/${matId}/colors/${colId}`, { method: "DELETE" });
+						materials = data.materials;
+						showStatus(`Colour “${col.name}” removed.`);
+					} catch (reason) {
+						showError(reason instanceof Error ? reason.message : "Could not remove colour.");
+					} finally {
+						setBusy(false);
+					}
+				});
+			}
+
+			for (const input of listNode.querySelectorAll<HTMLInputElement>("[data-color-name]")) {
+				input.addEventListener("input", () => {
+					const matId = Number(input.dataset.colorName);
+					const prev = draftColorInputs.get(matId) ?? { name: "", code: "#2563eb", customCode: false };
+					const code = prev.customCode ? prev.code : resolveColor(input.value);
+					draftColorInputs.set(matId, { ...prev, name: input.value, code });
+					const picker = listNode.querySelector<HTMLInputElement>(`[data-color-picker="${matId}"]`);
+					if (picker && !prev.customCode) picker.value = code;
+				});
+			}
+
+			for (const picker of listNode.querySelectorAll<HTMLInputElement>("[data-color-picker]")) {
+				picker.addEventListener("input", () => {
+					const matId = Number(picker.dataset.colorPicker);
+					const prev = draftColorInputs.get(matId) ?? { name: "", code: "#2563eb", customCode: false };
+					draftColorInputs.set(matId, { ...prev, code: picker.value, customCode: true });
+				});
+			}
+
+			for (const form of listNode.querySelectorAll<HTMLFormElement>("[data-add-color-form]")) {
+				form.addEventListener("submit", async (event) => {
+					event.preventDefault();
+					const matId = Number(form.dataset.addColorForm);
+					const draft = draftColorInputs.get(matId);
+					const name = draft?.name.trim() ?? "";
+					if (!name) return;
+					const code = draft?.code ?? resolveColor(name);
+					setBusy(true);
+					try {
+						const data = await api(`/api/materials/${matId}/colors`, {
+							method: "POST",
+							body: JSON.stringify({ name, code }),
+						});
+						draftColorInputs.delete(matId);
+						materials = data.materials;
+						showStatus(`Colour “${data.color.name}” added.`);
+					} catch (reason) {
+						showError(reason instanceof Error ? reason.message : "Could not add colour.");
+					} finally {
+						setBusy(false);
+					}
+				});
+			}
+		}
+
+		newColorInput.addEventListener("input", () => {
+			const resolved = resolveColor(newColorInput.value);
+			newCodeInput.value = resolved;
+			newHexLabel.textContent = resolved;
+		});
+
+		newCodeInput.addEventListener("input", () => {
+			newHexLabel.textContent = newCodeInput.value;
+		});
+
+		addForm.addEventListener("submit", async (event) => {
+			event.preventDefault();
+			const name = newMatInput.value.trim();
+			if (!name) return;
+			const colorName = newColorInput.value.trim() || "black";
+			const colorCode = newCodeInput.value;
+			setBusy(true);
+			try {
+				const data = await api("/api/materials", {
+					method: "POST",
+					body: JSON.stringify({
+						name,
+						colors: [{ name: colorName, code: colorCode }],
+					}),
+				});
+				materials = data.materials;
+				newMatInput.value = "";
+				newColorInput.value = "black";
+				newCodeInput.value = "#353832";
+				newHexLabel.textContent = "#353832";
+				showStatus(`Material “${data.material.name}” added.`);
+			} catch (reason) {
+				showError(reason instanceof Error ? reason.message : "Could not add material.");
+			} finally {
+				setBusy(false);
+			}
+		});
+
+		Promise.all([requireSession(), api("/api/materials")])
+			.then(([, data]) => {
+				materials = data.materials;
+				renderMaterials();
+			})
+			.catch((reason) => {
+				listNode.innerHTML = `<p class="error-message">${escape(reason instanceof Error ? reason.message : "Unable to load materials.")}</p>`;
+			});
+	</script>
+</OperatorLayout>

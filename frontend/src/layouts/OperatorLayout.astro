@@ -2,36 +2,26 @@
 import BaseLayout from "./BaseLayout.astro";
 import "../styles/operator.css";
 
-interface Props { title: string; description: string; active?: "inbox" | "printers" | "completed"; }
+interface Props { title: string; description: string; active?: "inbox" | "printers" | "completed" | "materials" | "hive-members"; }
 const { title, description, active } = Astro.props;
-const showSession = Astro.url.pathname !== "/operators/sign-in";
+const checkSession = Astro.url.pathname !== "/operators/sign-in";
 ---
 <BaseLayout title={title} description={description} portal="operator">
-	<div class="operator-shell">
-		{showSession && <div class="operator-session" id="operator-session" hidden>
-			<span id="operator-name"></span>
-			<button class="text-button" id="sign-out" type="button">Sign out</button>
-		</div>}
+	<div class="operator-shell" data-require-session={checkSession ? "1" : undefined}>
 		{active && <nav class="operator-tabs" aria-label="Operator workspace">
 			<a class:list={[{ selected: active === "inbox" }]} href="/operators">Action inbox</a>
 			<a class:list={[{ selected: active === "printers" }]} href="/operators/printers">Printers</a>
 			<a class:list={[{ selected: active === "completed" }]} href="/operators/completed">Completed prints</a>
+			<a class:list={[{ selected: active === "materials" }]} href="/operators/materials">Materials &amp; colours</a>
+			<a class:list={[{ selected: active === "hive-members" }]} href="/operators/hive-members">HIVE whitelist</a>
 		</nav>}
 		<slot />
 	</div>
 	<script>
-		import { api, requireSession } from "../scripts/operator-api";
-		const sessionNode = document.querySelector<HTMLElement>("#operator-session");
-		const nameNode = document.querySelector<HTMLElement>("#operator-name");
-		if (sessionNode && nameNode) {
-			requireSession().then((session) => {
-				nameNode.textContent = `Operator · ${session.operator.display_name}`;
-				sessionNode.hidden = false;
-			}).catch(() => undefined);
-			document.querySelector("#sign-out")?.addEventListener("click", async () => {
-				await api("/api/auth/session", { method: "DELETE" });
-				location.assign("/operators/sign-in");
-			});
+		import { requireSession } from "../scripts/operator-api";
+		const shell = document.querySelector<HTMLElement>(".operator-shell");
+		if (shell?.dataset.requireSession === "1") {
+			requireSession().catch(() => undefined);
 		}
 	</script>
 </BaseLayout>

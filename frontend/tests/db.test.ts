@@ -13,6 +13,8 @@ import {
   dispatchBatchItems,
   edgeEvents,
   hiveWhitelist,
+  materialColors,
+  materials,
   memberEmails,
   memberIdentities,
   memberLinks,
@@ -311,5 +313,35 @@ describe('Drizzle + Turso schema', () => {
       .where(eq(partSlices.partId, partId));
     expect(remainingParts).toHaveLength(0);
     expect(remainingSlices).toHaveLength(0);
+  });
+
+  test('enforces single-default constraints and cascade delete for materials and colors', async () => {
+    const [pla] = await db
+      .insert(materials)
+      .values({ name: 'PLA', isDefault: true })
+      .returning();
+    expect(pla).toBeDefined();
+
+    await expect(
+      db.insert(materials).values({ name: 'PETG', isDefault: true }).execute(),
+    ).rejects.toThrow();
+
+    await db
+      .insert(materialColors)
+      .values({ materialId: pla!.id, name: 'black', code: '#353832', isDefault: true });
+
+    await expect(
+      db
+        .insert(materialColors)
+        .values({ materialId: pla!.id, name: 'white', code: '#ffffff', isDefault: true })
+        .execute(),
+    ).rejects.toThrow();
+
+    await db.delete(materials).where(eq(materials.id, pla!.id));
+    const leftoverColors = await db
+      .select()
+      .from(materialColors)
+      .where(eq(materialColors.materialId, pla!.id));
+    expect(leftoverColors).toHaveLength(0);
   });
 });
