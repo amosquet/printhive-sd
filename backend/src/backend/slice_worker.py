@@ -278,9 +278,11 @@ def slice_part_for_printer(
         duration = parsed.duration_s
         if duration is None or not math.isfinite(duration) or duration <= 0:
             raise UnsupportedJob("Slicer did not produce a positive estimated duration")
-        filament_mm = parsed.filament_mm
-        if filament_mm is None or not math.isfinite(filament_mm) or filament_mm < 0:
-            raise UnsupportedJob("Slicer did not produce a valid filament estimate")
+        filament_mm = (
+            float(parsed.filament_mm)
+            if (parsed.filament_mm is not None and math.isfinite(parsed.filament_mm) and parsed.filament_mm >= 0)
+            else 0.0
+        )
 
         min_x, min_y, max_x, max_y = parsed.footprint
         now_iso = _utc_iso()
@@ -314,7 +316,7 @@ def slice_part_for_printer(
                     min_y,
                     max_x,
                     max_y,
-                    parsed.layer_count,
+                    len(parsed.layers),
                     now_iso,
                     existing[0],
                 ),
@@ -338,7 +340,7 @@ def slice_part_for_printer(
                     min_y,
                     max_x,
                     max_y,
-                    parsed.layer_count,
+                    len(parsed.layers),
                     now_iso,
                     now_iso,
                 ),
@@ -512,11 +514,6 @@ def process_one(
             min_x, min_y, max_x, max_y = parsed.footprint
             gcode_sha256 = sha256(gcode).hexdigest()
         done_iso = _utc_iso()
-        if apply_transforms:
-            with open_db(database_url, auth_token=auth_token) as db:
-                slice_part_for_printer(db, str(part_id), printer, slicer=slicer)
-            return UUID(submission_id)
-
         with open_db(database_url, auth_token=auth_token) as db:
             updated = db.execute(
                 """UPDATE part_slices
