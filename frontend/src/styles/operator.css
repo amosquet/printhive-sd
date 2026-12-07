@@ -18,10 +18,18 @@
 .task-actions .button { min-height: 36px; }
 .operator-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px; }
 .operator-grid.three { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-.printer-operator-card { display: flex; flex-direction: column; gap: 14px; }
-.printer-operator-card .camera { max-width: none; height: 210px; }
+#printer-list.operator-grid { grid-template-columns: repeat(auto-fill, minmax(340px, 1fr)); gap: 14px; }
+.printer-operator-card { width: 100%; max-width: 480px; display: flex; flex-direction: column; gap: 10px; padding: 12px 14px; }
+.printer-operator-card .camera { max-width: none; height: auto; aspect-ratio: 16 / 9; }
+.printer-operator-card .printer-header h2 { font-size: 18px; }
+.printer-operator-card .printer-lab { font-size: 10px; margin-bottom: 2px; }
+.printer-operator-card .tele-card { padding: 7px 10px; }
+.printer-operator-card .tele-card strong { font-size: 13px; }
+.printer-operator-card .inline-actions { gap: 6px; margin-top: 4px; }
+.printer-operator-card .inline-actions .button { padding: 6px 10px; font-size: 12px; }
+.printer-operator-card > p { margin: 0; font-size: 13px; }
 .printer-header { display: flex; justify-content: space-between; gap: 12px; align-items: flex-start; }
-.printer-header h2 { margin: 0; font-size: 24px; }
+.printer-header h2 { margin: 0; font-size: 20px; }
 .printer-progress-row { display: flex; flex-direction: column; gap: 6px; margin-top: 10px; }
 .printer-progress-meta { display: flex; justify-content: space-between; font-size: 13px; color: var(--muted); }
 .printer-progress-meta strong { color: var(--ink); }

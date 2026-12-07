@@ -83,8 +83,8 @@ test("the queue home matches the final design S0 (hero, live queue, printers)", 
 	assert.match(queuePage, /id="queue-main"/);
 	assert.doesNotMatch(queuePage, /id="my-print"/, "the MY PRINT panel lives on /my-prints, not the queue home");
 	assert.match(queuePage, /Updates every 15 seconds\./);
-	assert.match(queuePage, /Bambu H2D Pro/);
-	assert.match(queuePage, /Prusa Core ONE\+/);
+	assert.match(queuePage, /id="printers"/);
+	assert.match(queuePage, /Loading printers…/);
 	assert.match(queuePage, />Printing</);
 	assert.match(queuePage, />Queued</);
 	assert.doesNotMatch(queuePage, /Details ›/, "no dead Details links on the queue home");

@@ -24,26 +24,7 @@ CSRF_COOKIE = "printhive_csrf"
 SESSION_HOURS = 8
 LOG = logging.getLogger(__name__)
 
-PRINTER_SEEDS = (
-    (
-        "bambu-h2d-pro",
-        "Bambu H2D Pro",
-        "bambu-h2d-pro",
-        "Bambu Lab",
-        350.0,
-        320.0,
-        325.0,
-    ),
-    (
-        "prusa-core-one+",
-        "Prusa Core ONE+",
-        "prusa-core-one+",
-        "Prusa Research",
-        250.0,
-        220.0,
-        270.0,
-    ),
-)
+PRINTER_SEEDS: tuple[tuple[Any, ...], ...] = ()
 
 router = APIRouter(prefix="/api", tags=["operator"])
 

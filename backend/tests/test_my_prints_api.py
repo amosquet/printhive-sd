@@ -248,3 +248,122 @@ def test_authenticated_session_returns_member_submissions(my_prints_db):
         assert res.status_code == 200
         prints = res.json()["prints"]
         assert [p["id"] for p in prints] == [sub_owned]
+
+
+def test_my_print_camera_snapshot_returns_frame_when_printing(
+    my_prints_db, monkeypatch
+) -> None:
+    from backend import printer_gateway
+    from backend.printers import CameraFrame
+
+    with open_db(my_prints_db) as db:
+        queued_sub, _ = _insert_submission(
+            db, title="Queued Print", email="q@purdue.edu"
+        )
+        printing_sub, part_id = _insert_submission(
+            db, title="Printing Print", email="p@purdue.edu"
+        )
+        slice_id = str(uuid4())
+        db.execute(
+            """INSERT INTO part_slices (id, part_id, printer_model_key, status, duration_s)
+               VALUES (?, ?, 'prusa-core-one+', 'completed', 900.0)""",
+            (slice_id, part_id),
+        )
+        batch_id = str(uuid4())
+        db.execute(
+            """INSERT INTO dispatch_batches
+                   (id, printer_id, printer_model_key, title, material, color,
+                    profile, state, submitted_at, started_at)
+               VALUES (?, 'prusa-core-one+', 'prusa-core-one+', 'Batch', 'PLA', 'black',
+                       'standard', 'printing', ?, ?)""",
+            (batch_id, _utc_iso(), _utc_iso()),
+        )
+        db.execute(
+            """INSERT INTO dispatch_batch_items (batch_id, part_id, copy_index, part_slice_id)
+               VALUES (?, ?, 0, ?)""",
+            (batch_id, part_id, slice_id),
+        )
+
+    monkeypatch.setattr(
+        printer_gateway,
+        "fetch_printer_camera_snapshot",
+        lambda printer_id, db_url, auth_token=None: CameraFrame(
+            content=b"\xff\xd8\xff\xe0jpeg",
+            content_type="image/jpeg",
+        ),
+    )
+
+    with TestClient(create_app()) as client:
+        missing = client.get("/api/my-prints/not-a-uuid/camera/snapshot")
+        assert missing.status_code == 404
+
+        not_printing = client.get(f"/api/my-prints/{queued_sub}/camera/snapshot")
+        assert not_printing.status_code == 204
+
+        live = client.get(f"/api/my-prints/{printing_sub}/camera/snapshot")
+        assert live.status_code == 200
+        assert live.headers["content-type"].startswith("image/jpeg")
+        assert live.content == b"\xff\xd8\xff\xe0jpeg"
+
+    monkeypatch.setattr(
+        printer_gateway,
+        "fetch_printer_camera_snapshot",
+        lambda printer_id, db_url, auth_token=None: None,
+    )
+    with TestClient(create_app()) as client:
+        no_feed = client.get(f"/api/my-prints/{printing_sub}/camera/snapshot")
+        assert no_feed.status_code == 204
+
+
+def test_public_queue_returns_printing_and_queued_jobs_without_pii(
+    my_prints_db,
+) -> None:
+    with open_db(my_prints_db) as db:
+        _, queued_part = _insert_submission(
+            db, title="Queued Bracket", email="secret@purdue.edu"
+        )
+        db.execute(
+            """INSERT INTO part_slices (id, part_id, printer_model_key, status, duration_s)
+               VALUES (?, ?, 'prusa-core-one+', 'completed', 600.0)""",
+            (str(uuid4()), queued_part),
+        )
+        _, printing_part = _insert_submission(
+            db, title="Active Print", email="secret2@purdue.edu"
+        )
+        slice_id = str(uuid4())
+        db.execute(
+            """INSERT INTO part_slices (id, part_id, printer_model_key, status, duration_s)
+               VALUES (?, ?, 'prusa-core-one+', 'completed', 1200.0)""",
+            (slice_id, printing_part),
+        )
+        batch_id = str(uuid4())
+        db.execute(
+            """UPDATE printers SET status = 'printing', progress_pct = 35
+               WHERE id = 'prusa-core-one+'"""
+        )
+        db.execute(
+            """INSERT INTO dispatch_batches
+                   (id, printer_id, printer_model_key, title, material, color,
+                    profile, state, duration_s, submitted_at, started_at)
+               VALUES (?, 'prusa-core-one+', 'prusa-core-one+', 'Active Print', 'PLA', 'black',
+                       'standard', 'printing', 1200.0, ?, ?)""",
+            (batch_id, _utc_iso(), _utc_iso()),
+        )
+        db.execute(
+            """INSERT INTO dispatch_batch_items (batch_id, part_id, copy_index, part_slice_id)
+               VALUES (?, ?, 0, ?)""",
+            (batch_id, printing_part, slice_id),
+        )
+
+    with TestClient(create_app()) as client:
+        res = client.get("/api/queue")
+        assert res.status_code == 200
+        data = res.json()
+        assert len(data["printing"]) == 1
+        assert data["printing"][0]["title"] == "Active Print"
+        assert data["printing"][0]["progress"] == 35
+        assert len(data["queued"]) == 1
+        assert data["queued"][0]["title"] == "Queued Bracket ×2"
+        assert "secret@purdue.edu" not in res.text
+        assert "secret2@purdue.edu" not in res.text
+        assert len(data["printers"]) >= 1

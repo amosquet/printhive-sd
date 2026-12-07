@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Annotated, Any
 from uuid import UUID
 
-from fastapi import APIRouter, Cookie, Request, Response
+from fastapi import APIRouter, Cookie, HTTPException, Request, Response
 
 from .db import open_db
 from .operator_api import (
@@ -340,3 +340,229 @@ def list_my_prints(
             )
         )
         return {"prints": [_build_print_record(db, sub) for sub in submissions]}
+
+
+@router.get("/queue")
+def public_queue(request: Request, response: Response) -> dict[str, Any]:
+    response.headers["Cache-Control"] = "no-store"
+    db_url, auth_token = _database_config(request)
+    with open_db(db_url, auth_token=auth_token) as db:
+        printing_rows = _dicts(
+            db.execute(
+                """SELECT b.id,
+                          b.title,
+                          b.material,
+                          b.color,
+                          b.profile,
+                          b.duration_s,
+                          b.started_at,
+                          p.name AS printer_name,
+                          p.progress_pct AS progress_pct,
+                          p.telemetry AS telemetry
+                   FROM dispatch_batches b
+                   LEFT JOIN printers p ON p.id = b.printer_id
+                   WHERE b.state = 'printing'
+                   ORDER BY b.started_at DESC, b.updated_at DESC"""
+            )
+        )
+        printing = [
+            {
+                "id": row["id"],
+                "title": row["title"],
+                "printer": row.get("printer_name") or "Assigned printer",
+                "material": row.get("material") or "PLA",
+                "color": row.get("color") or "black",
+                "profile_name": _PROFILE_LABELS.get(
+                    row.get("profile") or "standard", row.get("profile") or "Standard"
+                ),
+                "progress": _printer_progress(row),
+                "duration_s": row.get("duration_s"),
+                "started_at": row.get("started_at"),
+            }
+            for row in printing_rows
+        ]
+
+        queued: list[dict[str, Any]] = []
+        pending_batches = _dicts(
+            db.execute(
+                """SELECT b.id,
+                          b.title,
+                          b.material,
+                          b.color,
+                          b.profile,
+                          b.duration_s,
+                          b.state,
+                          b.submitted_at,
+                          p.name AS printer_name
+                   FROM dispatch_batches b
+                   LEFT JOIN printers p ON p.id = b.printer_id
+                   WHERE b.state IN ('dispatch_pending', 'ready')
+                   ORDER BY b.submitted_at ASC"""
+            )
+        )
+        for row in pending_batches:
+            queued.append(
+                {
+                    "id": row["id"],
+                    "title": row["title"],
+                    "printer": row.get("printer_name") or "Pending printer assignment",
+                    "material": row.get("material") or "PLA",
+                    "color": row.get("color") or "black",
+                    "profile_name": _PROFILE_LABELS.get(
+                        row.get("profile") or "standard",
+                        row.get("profile") or "Standard",
+                    ),
+                    "est_duration_seconds": row.get("duration_s"),
+                    "queue_state": row.get("state") or "ready",
+                    "created_at": row.get("submitted_at"),
+                }
+            )
+
+        sub_rows = _dicts(
+            db.execute(
+                """SELECT id, title, approval_status, created_at
+                   FROM print_submissions s
+                   WHERE s.status = 'submitted'
+                     AND COALESCE(s.approval_status, 'pending') != 'rejected'
+                     AND NOT EXISTS (
+                         SELECT 1
+                         FROM print_submission_parts p
+                         JOIN dispatch_batch_items i ON i.part_id = p.id
+                         JOIN dispatch_batches b ON b.id = i.batch_id
+                         WHERE p.submission_id = s.id
+                           AND b.state NOT IN ('failed', 'canceled')
+                     )
+                   ORDER BY s.priority DESC, s.created_at ASC
+                   LIMIT ?""",
+                (_MAX_PRINTS,),
+            )
+        )
+        for sub in sub_rows:
+            parts = _dicts(
+                db.execute(
+                    """SELECT id, profile, material, color, copies
+                       FROM print_submission_parts
+                       WHERE submission_id = ?
+                       ORDER BY position ASC""",
+                    (sub["id"],),
+                )
+            )
+            part_ids = [p["id"] for p in parts]
+            slices: list[dict[str, Any]] = []
+            if part_ids:
+                placeholders = ",".join("?" for _ in part_ids)
+                slices = _dicts(
+                    db.execute(
+                        f"""SELECT part_id, status, duration_s, error, updated_at
+                            FROM part_slices
+                            WHERE part_id IN ({placeholders})
+                            ORDER BY updated_at DESC""",
+                        tuple(part_ids),
+                    )
+                )
+            slice_status, _, est_duration_seconds = _derive_slice_summary(parts, slices)
+            if slice_status == "failed":
+                continue
+            first_part = parts[0] if parts else None
+            raw_profile = first_part["profile"] if first_part else "standard"
+            total_copies = sum(int(p.get("copies") or 1) for p in parts)
+            title = (
+                sub["title"]
+                if total_copies <= 1
+                else f"{sub['title']} ×{total_copies}"
+            )
+            queued.append(
+                {
+                    "id": sub["id"],
+                    "title": title,
+                    "printer": "Pending printer assignment",
+                    "material": first_part["material"] if first_part else "PLA",
+                    "color": first_part["color"] if first_part else "black",
+                    "profile_name": _PROFILE_LABELS.get(raw_profile, raw_profile),
+                    "est_duration_seconds": est_duration_seconds,
+                    "queue_state": (
+                        "slicing" if slice_status == "processing" else "queued"
+                    ),
+                    "created_at": sub["created_at"],
+                }
+            )
+
+        printer_rows = _dicts(
+            db.execute(
+                """SELECT p.id, p.name, p.model_key, p.manufacturer,
+                          p.bed_x_mm, p.bed_y_mm, p.bed_z_mm,
+                          p.loaded_material, p.loaded_color, p.status
+                   FROM printers p
+                   WHERE EXISTS (
+                       SELECT 1 FROM printer_connections pc
+                       WHERE pc.printer_id = p.id
+                         AND pc.enabled = 1
+                   )
+                   OR p.status = 'printing'
+                   ORDER BY p.name ASC"""
+            )
+        )
+        return {
+            "printing": printing,
+            "queued": queued,
+            "printers": printer_rows,
+        }
+
+
+@router.get("/my-prints/{submission_id}/camera/snapshot")
+def my_print_camera_snapshot(
+    submission_id: str,
+    request: Request,
+) -> Response:
+    from .printer_gateway import fetch_printer_camera_snapshot
+    from .printers import PrinterAuthError, PrinterConfigError, PrinterUnavailableError
+
+    try:
+        normalized_id = str(UUID(submission_id))
+    except ValueError as exc:
+        raise HTTPException(404, "Print submission not found.") from exc
+
+    db_url, auth_token = _database_config(request)
+    with open_db(db_url, auth_token=auth_token) as db:
+        sub = _dict_one(
+            db.execute(
+                "SELECT id, status FROM print_submissions WHERE id = ?",
+                (normalized_id,),
+            )
+        )
+        if sub is None:
+            raise HTTPException(404, "Print submission not found.")
+
+        batch = _dict_one(
+            db.execute(
+                """SELECT b.printer_id, b.state
+                   FROM dispatch_batch_items i
+                   JOIN dispatch_batches b ON b.id = i.batch_id
+                   JOIN print_submission_parts p ON p.id = i.part_id
+                   WHERE p.submission_id = ?
+                     AND b.printer_id IS NOT NULL
+                   ORDER BY CASE WHEN b.state = 'printing' THEN 0 ELSE 1 END,
+                            b.updated_at DESC
+                   LIMIT 1""",
+                (normalized_id,),
+            )
+        )
+        if not batch or not batch.get("printer_id") or (
+            batch.get("state") != "printing" and sub.get("status") != "printing"
+        ):
+            return Response(status_code=204)
+        printer_id = str(batch["printer_id"])
+
+    try:
+        frame = fetch_printer_camera_snapshot(printer_id, db_url, auth_token=auth_token)
+    except PrinterConfigError as error:
+        raise HTTPException(422, str(error)) from error
+    except (PrinterAuthError, PrinterUnavailableError) as error:
+        raise HTTPException(502, str(error)) from error
+    if frame is None:
+        return Response(status_code=204)
+    return Response(
+        content=frame.content,
+        media_type=frame.content_type,
+        headers={"Cache-Control": "no-store"},
+    )
