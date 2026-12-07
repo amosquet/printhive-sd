@@ -224,11 +224,28 @@ function renderMyPrintRow(print: MyPrint, selectedId: string | null): string {
 </button>`;
 }
 
+/** Terminal prints are archived out of the main list but stay viewable below. */
+const ARCHIVED_STATUSES: ReadonlySet<MyPrintStatus> = new Set(['picked_up', 'canceled', 'failed']);
+
 function renderMyPrintsSection(prints: MyPrint[], selectedId: string | null): string {
+	const active = prints.filter((p) => !ARCHIVED_STATUSES.has(p.status));
+	const archived = prints.filter((p) => ARCHIVED_STATUSES.has(p.status));
+	const activeList = active.length
+		? active.map((p) => renderMyPrintRow(p, selectedId)).join('')
+		: `<div class="job-row"><div class="job-info">
+    <p class="job-title">No active prints</p>
+    <p class="job-meta">${archived.length ? 'Finished prints are archived below.' : 'Submit a print and it will appear here.'}</p>
+  </div></div>`;
+	const archiveSection = archived.length
+		? `<details class="queue-section archive">
+  <summary class="section-head"><h2>Past prints</h2><span class="count-chip">${archived.length}</span></summary>
+  <div class="job-list">${archived.map((p) => renderMyPrintRow(p, selectedId)).join('')}</div>
+</details>`
+		: '';
 	return `<section class="queue-section" aria-label="My prints">
-  <div class="section-head"><h2>My prints</h2><span class="count-chip">${prints.length}</span></div>
-  <div class="job-list">${prints.map((p) => renderMyPrintRow(p, selectedId)).join('')}</div>
-</section>`;
+  <div class="section-head"><h2>My prints</h2><span class="count-chip">${active.length}</span></div>
+  <div class="job-list">${activeList}</div>
+</section>${archiveSection}`;
 }
 
 // ---------- banner + inspector panel (S5/S6/S7) ----------
