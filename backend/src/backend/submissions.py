@@ -26,6 +26,7 @@ from pydantic import (
 from starlette.datastructures import UploadFile
 
 from .db import get_database_config, open_db
+from .my_prints_api import router as my_prints_router
 from .operator_api import router as operator_router
 from .operator_api import seed_operator_defaults
 
@@ -202,6 +203,7 @@ def create_app() -> FastAPI:
         allow_headers=["Content-Type", "X-CSRF-Token"],
     )
     app.include_router(operator_router)
+    app.include_router(my_prints_router)
 
     @app.post("/api/prints", response_model=Receipt, status_code=201)
     async def submit_print(request: Request) -> Receipt:

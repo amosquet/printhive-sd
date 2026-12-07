@@ -154,6 +154,7 @@ nav .nav-divider { width: 1px; height: 30px; background: var(--line); }
 .badge-yellow { background: var(--yellow); color: var(--ink); }
 .badge-amber { background: var(--amber-soft); color: var(--amber-ink); }
 .badge-gray { background: var(--gray-soft); color: var(--muted); }
+.badge-red { background: var(--red-soft); color: var(--red); }
 .job-info { flex: 1 1 0; min-width: 0; display: flex; flex-direction: column; gap: 4px; }
 .job-title { margin: 0; font-size: 15px; font-weight: 600; color: var(--ink); }
 .job-meta { margin: 0; font-size: 12px; color: var(--muted); }
@@ -171,17 +172,23 @@ nav .nav-divider { width: 1px; height: 30px; background: var(--line); }
 .panel-label { margin: 0; font-size: 11px; font-weight: 600; color: var(--muted); }
 .panel-title-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .panel-title { margin: 0; font-size: 24px; font-weight: 500; color: var(--ink); overflow-wrap: anywhere; }
-.steps { display: flex; align-items: flex-start; margin: 0; padding: 0; list-style: none; }
-.step { display: flex; flex-direction: column; align-items: center; gap: 6px; }
+.steps { width: 100%; display: flex; align-items: flex-start; margin: 0; padding: 0; list-style: none; }
+.step { display: flex; flex-direction: column; align-items: center; gap: 6px; flex-shrink: 0; }
 .step-circle { width: 28px; height: 28px; border-radius: 999px; display: flex; align-items: center; justify-content: center; font-size: 12px; font-weight: 700; background: var(--surface); border: 1px solid var(--line-soft); color: var(--ink); }
 .step-label { font-size: 11px; font-weight: 500; color: var(--muted); white-space: nowrap; }
 .step.done .step-circle { background: var(--ink); border-color: var(--ink); color: #fff; }
 .step.done .step-label { color: var(--ink); }
 .step.current .step-circle { background: var(--yellow); border-color: var(--ink); }
 .step.current .step-label { color: var(--ink); font-weight: 700; }
-.step.canceled .step-circle { background: var(--red-soft); border-color: var(--red); color: var(--red); }
-.step-connector { width: 34px; height: 2px; background: var(--line-soft); margin-top: 13px; flex-shrink: 0; list-style: none; }
+.step.canceled .step-circle, .step.failed .step-circle { background: var(--red-soft); border-color: var(--red); color: var(--red); }
+.step.canceled .step-label, .step.failed .step-label { color: var(--red); font-weight: 600; }
+.step-connector { flex: 1 1 0; min-width: 12px; height: 2px; background: var(--line-soft); margin-top: 13px; list-style: none; }
 .step-connector.done { background: var(--ink); }
+.steps-compact { margin-top: 8px; max-width: 220px; align-items: center; }
+.steps-compact .step { position: relative; gap: 0; }
+.steps-compact .step-circle { width: 18px; height: 18px; font-size: 10px; }
+.steps-compact .step-connector { min-width: 8px; margin-top: 0; }
+.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; }
 .why-box { background: var(--purple-soft); border: 1px solid var(--purple-line); border-radius: 8px; padding: 14px 16px; display: flex; flex-direction: column; gap: 6px; }
 .slice-box { background: var(--gray-soft); border: 1px solid var(--line); border-radius: 8px; padding: 14px 16px; display: flex; flex-direction: column; gap: 6px; }
 .pickup-box { background: var(--green-soft); border: 1px solid var(--green-line); border-radius: 8px; padding: 14px 16px; display: flex; flex-direction: column; gap: 6px; }
