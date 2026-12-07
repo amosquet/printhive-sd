@@ -131,7 +131,7 @@ test("unsupported, oversized, empty and over-batch files produce separate errors
 	assert.equal(unsupported.ok, false);
 	assert.match(unsupported.error, /unsupported format/);
 	assert.equal(oversized.ok, false);
-	assert.match(oversized.error, /larger than 50 MB/);
+	assert.match(oversized.error, /larger than 500 MB/);
 	assert.equal(empty.ok, false);
 	assert.match(empty.error, /empty/);
 	assert.equal(tooMany.ok, false);

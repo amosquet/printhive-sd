@@ -31,7 +31,7 @@ from .operator_api import router as operator_router
 from .operator_api import seed_operator_defaults
 
 MAX_FILES = 10
-MAX_FILE_BYTES = 50 * 1024 * 1024
+MAX_FILE_BYTES = 500 * 1024 * 1024
 MAX_METADATA_BYTES = 32 * 1024
 MAX_REQUEST_BYTES = MAX_FILES * MAX_FILE_BYTES + 256 * 1024
 LOG = logging.getLogger(__name__)
@@ -250,7 +250,7 @@ def create_app() -> FastAPI:
                 if not upload.size:
                     raise HTTPException(422, "Upload non-empty model files.")
                 if upload.size > MAX_FILE_BYTES:
-                    raise HTTPException(413, "Each model must be 50 MB or smaller.")
+                    raise HTTPException(413, "Each model must be 500 MB or smaller.")
             try:
                 return await run_in_threadpool(
                     store_submission, database_url, details, files, auth_token

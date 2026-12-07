@@ -1,4 +1,4 @@
-export const MAX_FILE_SIZE = 50 * 1024 * 1024;
+export const MAX_FILE_SIZE = 500 * 1024 * 1024;
 export const MAX_BATCH_SIZE = 10;
 export const SUPPORTED_EXTENSIONS = new Set(["stl", "obj"]);
 
@@ -15,7 +15,7 @@ export function validateFiles(files) {
 	if (oversized) {
 		return oversized.size === 0
 			? { ok: false, error: `${oversized.name} is empty. Choose a non-empty STL or OBJ file.` }
-			: { ok: false, error: `${oversized.name} is larger than 50 MB. Choose a smaller model.` };
+			: { ok: false, error: `${oversized.name} is larger than 500 MB. Choose a smaller model.` };
 	}
 
 	if (files.length > MAX_BATCH_SIZE) {
