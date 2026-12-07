@@ -46,7 +46,7 @@ jobs:
           fi
 
       - name: PR Agent action step
-        uses: the-pr-agent/pr-agent@v0.50.0 # pinned release tag; dependabot bumps it weekly (use @main if you prefer)
+        uses: the-pr-agent/pr-agent@v0.51.0 # pinned release tag; dependabot bumps it weekly (use @main if you prefer)
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
