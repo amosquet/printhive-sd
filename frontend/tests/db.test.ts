@@ -344,4 +344,55 @@ describe('Drizzle + Turso schema', () => {
       .where(eq(materialColors.materialId, pla!.id));
     expect(leftoverColors).toHaveLength(0);
   });
+
+  test('defaults print_submissions approvalStatus to pending and persists approval/rejection metadata', async () => {
+    const [pendingSub] = await db
+      .insert(printSubmissions)
+      .values({
+        id: crypto.randomUUID(),
+        title: 'Bracket v1',
+        email: 'student@purdue.edu',
+        requestHash: 'hash-approval-1',
+      })
+      .returning();
+
+    expect(pendingSub).toBeDefined();
+    expect(pendingSub!.approvalStatus).toBe('pending');
+    expect(pendingSub!.reviewedBy).toBeNull();
+    expect(pendingSub!.reviewedAt).toBeNull();
+    expect(pendingSub!.rejectionMessage).toBeNull();
+    expect(pendingSub!.operatorNote).toBeNull();
+
+    const [approvedSub] = await db
+      .update(printSubmissions)
+      .set({
+        approvalStatus: 'approved',
+        reviewedBy: 'op@purdue.edu',
+        reviewedAt: '2026-12-07T22:00:00Z',
+        operatorNote: 'Rotated flat for stronger layers',
+        status: 'queued',
+      })
+      .where(eq(printSubmissions.id, pendingSub!.id))
+      .returning();
+
+    expect(approvedSub!.approvalStatus).toBe('approved');
+    expect(approvedSub!.reviewedBy).toBe('op@purdue.edu');
+    expect(approvedSub!.operatorNote).toBe('Rotated flat for stronger layers');
+
+    const [rejectedSub] = await db
+      .update(printSubmissions)
+      .set({
+        approvalStatus: 'rejected',
+        reviewedBy: 'op@purdue.edu',
+        reviewedAt: '2026-12-07T22:05:00Z',
+        rejectionMessage: 'Floating overhang needs supports or split mesh.',
+        status: 'canceled',
+      })
+      .where(eq(printSubmissions.id, pendingSub!.id))
+      .returning();
+
+    expect(rejectedSub!.approvalStatus).toBe('rejected');
+    expect(rejectedSub!.rejectionMessage).toBe('Floating overhang needs supports or split mesh.');
+    expect(rejectedSub!.status).toBe('canceled');
+  });
 });

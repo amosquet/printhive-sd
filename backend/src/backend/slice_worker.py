@@ -365,6 +365,7 @@ def eligibility(
                JOIN print_submissions s ON s.id = p.submission_id
                WHERE ps.status = 'completed'
                  AND ps.printer_model_key = ?
+                 AND s.approval_status != 'rejected'
                  AND (
                      SELECT count(*)
                      FROM print_submission_parts p2

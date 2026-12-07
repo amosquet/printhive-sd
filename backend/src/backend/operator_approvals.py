@@ -1,0 +1,630 @@
+"""Operator print-queue screening and approval APIs."""
+
+from __future__ import annotations
+
+import json
+import math
+from typing import Annotated, Any, Literal
+from uuid import uuid4
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from .db import open_db
+from .operator_api import (
+    _database_config,
+    _dict_one,
+    _dicts,
+    _json_load,
+    _utc_iso,
+    current_operator,
+    mutation_operator,
+)
+from .operator_settings import _list_materials_with_colors, resolve_color_code
+
+router = APIRouter(prefix="/api", tags=["operator-approvals"])
+
+
+class PartModification(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    part_id: str = Field(..., min_length=1, max_length=128)
+    rotation: list[float] | None = None
+    mirror: bool | None = None
+    scale_percent: float | None = Field(default=None, gt=0, le=1000)
+    units: Literal["mm", "m", "in"] | None = None
+    material: str | None = Field(default=None, min_length=1, max_length=64)
+    color: str | None = Field(default=None, min_length=1, max_length=64)
+    profile: Literal["draft", "standard", "high_strength"] | None = None
+    supports: Literal["operator", "none", "tree", "normal"] | None = None
+    support_angle: int | None = Field(default=None, ge=0, le=90)
+    copies: int | None = Field(default=None, ge=1, le=100)
+
+    @field_validator("rotation")
+    @classmethod
+    def _validate_rotation(cls, value: list[float] | None) -> list[float] | None:
+        if value is None:
+            return None
+        if len(value) != 9 or any(not math.isfinite(float(v)) for v in value):
+            raise ValueError("rotation must be a finite 3x3 matrix (9 numbers).")
+        return [float(v) for v in value]
+
+
+class ApproveSubmissionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    operator_note: str | None = Field(default=None, max_length=2000)
+    parts: list[PartModification] = Field(default_factory=list)
+
+
+class RejectSubmissionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    message: str = Field(..., min_length=1, max_length=2000)
+
+    @field_validator("message")
+    @classmethod
+    def _strip_message(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Rejection message cannot be blank.")
+        return cleaned
+
+
+def _color_lookup(materials: list[dict[str, Any]]) -> dict[tuple[str, str], str]:
+    lookup: dict[tuple[str, str], str] = {}
+    for mat in materials:
+        mat_name = str(mat["name"]).strip().lower()
+        for col in mat.get("colors", []):
+            col_name = str(col["name"]).strip().lower()
+            lookup[(mat_name, col_name)] = str(col["code"])
+    return lookup
+
+
+def _load_parts_for_submissions(
+    db,
+    submission_ids: list[str],
+    materials: list[dict[str, Any]],
+) -> dict[str, list[dict[str, Any]]]:
+    if not submission_ids:
+        return {}
+    placeholders = ",".join("?" for _ in submission_ids)
+    part_rows = _dicts(
+        db.execute(
+            f"""SELECT id,
+                       submission_id,
+                       position,
+                       filename,
+                       file_size_bytes,
+                       file_sha256,
+                       profile,
+                       material,
+                       color,
+                       supports,
+                       support_angle,
+                       units,
+                       scale_percent,
+                       copies,
+                       mirror,
+                       rotation,
+                       bbox_x_mm,
+                       bbox_y_mm,
+                       bbox_z_mm,
+                       lifecycle_status,
+                       version
+                FROM print_submission_parts
+                WHERE submission_id IN ({placeholders})
+                ORDER BY position ASC""",
+            tuple(submission_ids),
+        )
+    )
+    part_ids = [str(p["id"]) for p in part_rows]
+    slices_by_part: dict[str, list[dict[str, Any]]] = {}
+    if part_ids:
+        part_placeholders = ",".join("?" for _ in part_ids)
+        slice_rows = _dicts(
+            db.execute(
+                f"""SELECT part_id,
+                           printer_model_key,
+                           status,
+                           duration_s,
+                           filament_mm,
+                           updated_at
+                    FROM part_slices
+                    WHERE part_id IN ({part_placeholders})
+                    ORDER BY updated_at DESC""",
+                tuple(part_ids),
+            )
+        )
+        for row in slice_rows:
+            slices_by_part.setdefault(str(row["part_id"]), []).append(row)
+
+    colors = _color_lookup(materials)
+    by_submission: dict[str, list[dict[str, Any]]] = {}
+    for row in part_rows:
+        part_id = str(row["id"])
+        sub_id = str(row["submission_id"])
+        mat_key = str(row["material"]).strip().lower()
+        col_key = str(row["color"]).strip().lower()
+        color_code = colors.get((mat_key, col_key)) or resolve_color_code(str(row["color"]))
+        rotation = _json_load(row["rotation"], [1, 0, 0, 0, 1, 0, 0, 0, 1])
+        slices = slices_by_part.get(part_id, [])
+        completed_slice = next((s for s in slices if s["status"] == "completed"), None)
+        by_submission.setdefault(sub_id, []).append(
+            {
+                "id": part_id,
+                "submission_id": sub_id,
+                "position": row["position"],
+                "filename": row["filename"],
+                "file_size_bytes": row["file_size_bytes"],
+                "file_sha256": row["file_sha256"],
+                "profile": row["profile"],
+                "material": row["material"],
+                "color": row["color"],
+                "color_code": color_code,
+                "supports": row["supports"],
+                "support_angle": row["support_angle"],
+                "units": row["units"],
+                "scale_percent": float(row["scale_percent"]),
+                "copies": int(row["copies"]),
+                "mirror": bool(row["mirror"]),
+                "rotation": rotation,
+                "bbox_x_mm": row["bbox_x_mm"],
+                "bbox_y_mm": row["bbox_y_mm"],
+                "bbox_z_mm": row["bbox_z_mm"],
+                "lifecycle_status": row["lifecycle_status"],
+                "version": row["version"],
+                "model_url": f"/api/operator/approvals/{sub_id}/parts/{part_id}/model",
+                "slice_summary": (
+                    {
+                        "printer_model_key": completed_slice["printer_model_key"],
+                        "duration_s": completed_slice["duration_s"],
+                        "filament_mm": completed_slice["filament_mm"],
+                    }
+                    if completed_slice
+                    else None
+                ),
+            }
+        )
+    return by_submission
+
+
+def _approval_counts(db) -> dict[str, int]:
+    rows = _dicts(
+        db.execute(
+            """SELECT approval_status, count(*) AS total
+               FROM print_submissions
+               GROUP BY approval_status"""
+        )
+    )
+    counts = {"pending": 0, "approved": 0, "rejected": 0}
+    for row in rows:
+        key = str(row["approval_status"])
+        if key in counts:
+            counts[key] = int(row["total"])
+    return counts
+
+
+def _fetch_submission_detail(db, submission_id: str) -> dict[str, Any] | None:
+    sub = _dict_one(
+        db.execute(
+            """SELECT id,
+                      title,
+                      email,
+                      notes,
+                      status,
+                      approval_status,
+                      reviewed_by,
+                      reviewed_at,
+                      rejection_message,
+                      operator_note,
+                      created_at,
+                      updated_at
+               FROM print_submissions
+               WHERE id = ?""",
+            (submission_id,),
+        )
+    )
+    if sub is None:
+        return None
+    materials = _list_materials_with_colors(db)
+    parts_map = _load_parts_for_submissions(db, [submission_id], materials)
+    sub["parts"] = parts_map.get(submission_id, [])
+    return sub
+
+
+@router.get("/operator/approvals")
+def list_approvals(
+    request: Request,
+    _operator: Annotated[dict[str, Any], Depends(current_operator)],
+    status: Literal["pending", "approved", "rejected", "all"] = Query(default="pending"),
+) -> dict[str, Any]:
+    db_url, auth_token = _database_config(request)
+    with open_db(db_url, auth_token=auth_token) as db:
+        materials = _list_materials_with_colors(db)
+        counts = _approval_counts(db)
+        if status == "all":
+            submissions = _dicts(
+                db.execute(
+                    """SELECT id, title, email, notes, status, approval_status,
+                              reviewed_by, reviewed_at, rejection_message, operator_note,
+                              created_at, updated_at
+                       FROM print_submissions
+                       ORDER BY (approval_status != 'pending'), created_at ASC"""
+                )
+            )
+        else:
+            order = "created_at ASC" if status == "pending" else "reviewed_at DESC, created_at DESC"
+            submissions = _dicts(
+                db.execute(
+                    f"""SELECT id, title, email, notes, status, approval_status,
+                               reviewed_by, reviewed_at, rejection_message, operator_note,
+                               created_at, updated_at
+                        FROM print_submissions
+                        WHERE approval_status = ?
+                        ORDER BY {order}""",
+                    (status,),
+                )
+            )
+        parts_map = _load_parts_for_submissions(
+            db, [str(s["id"]) for s in submissions], materials
+        )
+        for sub in submissions:
+            sub["parts"] = parts_map.get(str(sub["id"]), [])
+    return {
+        "submissions": submissions,
+        "counts": counts,
+        "materials": materials,
+        "server_time": _utc_iso(),
+    }
+
+
+@router.get("/operator/approvals/{submission_id}")
+def get_approval_detail(
+    submission_id: str,
+    request: Request,
+    _operator: Annotated[dict[str, Any], Depends(current_operator)],
+) -> dict[str, Any]:
+    db_url, auth_token = _database_config(request)
+    with open_db(db_url, auth_token=auth_token) as db:
+        sub = _fetch_submission_detail(db, submission_id)
+        if sub is None:
+            raise HTTPException(404, "Submission not found.")
+        materials = _list_materials_with_colors(db)
+    return {
+        "submission": sub,
+        "materials": materials,
+        "server_time": _utc_iso(),
+    }
+
+
+@router.get("/operator/approvals/{submission_id}/parts/{part_id}/model")
+def get_approval_part_model(
+    submission_id: str,
+    part_id: str,
+    request: Request,
+    _operator: Annotated[dict[str, Any], Depends(current_operator)],
+) -> Response:
+    db_url, auth_token = _database_config(request)
+    with open_db(db_url, auth_token=auth_token) as db:
+        row = _dict_one(
+            db.execute(
+                """SELECT filename, model
+                   FROM print_submission_parts
+                   WHERE id = ? AND submission_id = ?""",
+                (part_id, submission_id),
+            )
+        )
+    if row is None or row["model"] is None:
+        raise HTTPException(404, "Part model not found.")
+    safe_name = str(row["filename"]).replace('"', "").replace("\r", "").replace("\n", "")
+    return Response(
+        content=bytes(row["model"]),
+        media_type="application/octet-stream",
+        headers={
+            "Content-Disposition": f'inline; filename="{safe_name}"',
+            "Cache-Control": "private, max-age=300",
+        },
+    )
+
+
+@router.post("/operator/approvals/{submission_id}/approve")
+def approve_submission(
+    submission_id: str,
+    body: ApproveSubmissionRequest,
+    request: Request,
+    operator: Annotated[dict[str, Any], Depends(mutation_operator)],
+) -> dict[str, Any]:
+    db_url, auth_token = _database_config(request)
+    now_iso = _utc_iso()
+    operator_note = body.operator_note.strip() if body.operator_note else None
+    if operator_note == "":
+        operator_note = None
+
+    with open_db(db_url, auth_token=auth_token) as db:
+        sub = _dict_one(
+            db.execute(
+                """SELECT id, title, email, status, approval_status
+                   FROM print_submissions
+                   WHERE id = ?""",
+                (submission_id,),
+            )
+        )
+        if sub is None:
+            raise HTTPException(404, "Submission not found.")
+        if sub["approval_status"] == "approved":
+            raise HTTPException(409, "Submission is already approved.")
+
+        existing_parts = {
+            str(row["id"]): row
+            for row in _dicts(
+                db.execute(
+                    """SELECT id, profile, material, color, supports, support_angle,
+                              units, scale_percent, copies, mirror, rotation, lifecycle_status
+                       FROM print_submission_parts
+                       WHERE submission_id = ?""",
+                    (submission_id,),
+                )
+            )
+        }
+
+        modified_parts: list[str] = []
+        invalidated_slices = 0
+        for mod in body.parts:
+            existing = existing_parts.get(mod.part_id)
+            if existing is None:
+                raise HTTPException(404, f"Part '{mod.part_id}' not found in submission.")
+
+            existing_rot = _json_load(existing["rotation"], [1, 0, 0, 0, 1, 0, 0, 0, 1])
+            new_rot = mod.rotation if mod.rotation is not None else existing_rot
+            new_mirror = mod.mirror if mod.mirror is not None else bool(existing["mirror"])
+            new_scale = (
+                mod.scale_percent
+                if mod.scale_percent is not None
+                else float(existing["scale_percent"])
+            )
+            new_units = mod.units if mod.units is not None else str(existing["units"])
+            new_material = (
+                mod.material.strip() if mod.material is not None else str(existing["material"])
+            )
+            new_color = mod.color.strip() if mod.color is not None else str(existing["color"])
+            new_profile = mod.profile if mod.profile is not None else str(existing["profile"])
+            new_supports = mod.supports if mod.supports is not None else str(existing["supports"])
+            new_support_angle = (
+                mod.support_angle
+                if "support_angle" in mod.model_fields_set
+                else existing["support_angle"]
+            )
+            new_copies = mod.copies if mod.copies is not None else int(existing["copies"])
+
+            slice_sensitive_changed = any(
+                [
+                    new_rot != existing_rot,
+                    new_mirror != bool(existing["mirror"]),
+                    abs(new_scale - float(existing["scale_percent"])) > 1e-6,
+                    new_units != str(existing["units"]),
+                    new_material != str(existing["material"]),
+                    new_profile != str(existing["profile"]),
+                    new_supports != str(existing["supports"]),
+                    new_support_angle != existing["support_angle"],
+                ]
+            )
+            any_changed = (
+                slice_sensitive_changed
+                or new_color != str(existing["color"])
+                or new_copies != int(existing["copies"])
+            )
+
+            if any_changed:
+                modified_parts.append(mod.part_id)
+                db.execute(
+                    """UPDATE print_submission_parts
+                       SET rotation = ?,
+                           mirror = ?,
+                           scale_percent = ?,
+                           units = ?,
+                           material = ?,
+                           color = ?,
+                           profile = ?,
+                           supports = ?,
+                           support_angle = ?,
+                           copies = ?,
+                           lifecycle_status = CASE
+                               WHEN lifecycle_status = 'canceled' THEN 'submitted'
+                               ELSE lifecycle_status
+                           END,
+                           version = version + 1,
+                           updated_at = ?
+                       WHERE id = ?""",
+                    (
+                        json.dumps(new_rot),
+                        1 if new_mirror else 0,
+                        new_scale,
+                        new_units,
+                        new_material,
+                        new_color,
+                        new_profile,
+                        new_supports,
+                        new_support_angle,
+                        new_copies,
+                        now_iso,
+                        mod.part_id,
+                    ),
+                )
+                if slice_sensitive_changed:
+                    cursor = db.execute(
+                        "DELETE FROM part_slices WHERE part_id = ?",
+                        (mod.part_id,),
+                    )
+                    invalidated_slices += int(cursor.rowcount or 0)
+
+        # If submission was previously rejected/canceled, restore part lifecycle_status.
+        if sub["status"] == "canceled":
+            db.execute(
+                """UPDATE print_submission_parts
+                   SET lifecycle_status = 'submitted',
+                       updated_at = ?
+                   WHERE submission_id = ? AND lifecycle_status = 'canceled'""",
+                (now_iso, submission_id),
+            )
+
+        db.execute(
+            """UPDATE print_submissions
+               SET approval_status = 'approved',
+                   reviewed_by = ?,
+                   reviewed_at = ?,
+                   operator_note = ?,
+                   rejection_message = NULL,
+                   status = CASE WHEN status = 'canceled' THEN 'submitted' ELSE status END,
+                   updated_at = ?
+               WHERE id = ?""",
+            (
+                operator["display_name"],
+                now_iso,
+                operator_note,
+                now_iso,
+                submission_id,
+            ),
+        )
+        db.execute(
+            """INSERT INTO audit_events (
+                   member_id, event_type, entity_type, entity_id, details, created_at
+               ) VALUES (NULL, 'submission_approved', 'submission', ?, ?, ?)""",
+            (
+                submission_id,
+                json.dumps(
+                    {
+                        "reviewed_by": operator["display_name"],
+                        "operator_note": operator_note,
+                        "modified_parts": modified_parts,
+                        "invalidated_slices": invalidated_slices,
+                    }
+                ),
+                now_iso,
+            ),
+        )
+        first_part_id = next(iter(existing_parts), None)
+        db.execute(
+            """INSERT INTO notification_outbox (
+                   id, part_id, event_type, payload, created_at
+               ) VALUES (?, ?, 'submission_approved', ?, ?)""",
+            (
+                str(uuid4()),
+                first_part_id,
+                json.dumps(
+                    {
+                        "submission_id": submission_id,
+                        "recipient": sub["email"],
+                        "title": sub["title"],
+                        "operator_note": operator_note,
+                    }
+                ),
+                now_iso,
+            ),
+        )
+        db.commit()
+        updated = _fetch_submission_detail(db, submission_id)
+
+    return {
+        "submission": updated,
+        "modified_parts": modified_parts,
+        "invalidated_slices": invalidated_slices,
+        "server_time": now_iso,
+    }
+
+
+@router.post("/operator/approvals/{submission_id}/reject")
+def reject_submission(
+    submission_id: str,
+    body: RejectSubmissionRequest,
+    request: Request,
+    operator: Annotated[dict[str, Any], Depends(mutation_operator)],
+) -> dict[str, Any]:
+    db_url, auth_token = _database_config(request)
+    now_iso = _utc_iso()
+
+    with open_db(db_url, auth_token=auth_token) as db:
+        sub = _dict_one(
+            db.execute(
+                """SELECT id, title, email, approval_status
+                   FROM print_submissions
+                   WHERE id = ?""",
+                (submission_id,),
+            )
+        )
+        if sub is None:
+            raise HTTPException(404, "Submission not found.")
+        if sub["approval_status"] == "approved":
+            raise HTTPException(409, "Approved submissions cannot be rejected here.")
+
+        db.execute(
+            """UPDATE print_submissions
+               SET approval_status = 'rejected',
+                   reviewed_by = ?,
+                   reviewed_at = ?,
+                   rejection_message = ?,
+                   status = 'canceled',
+                   updated_at = ?
+               WHERE id = ?""",
+            (
+                operator["display_name"],
+                now_iso,
+                body.message,
+                now_iso,
+                submission_id,
+            ),
+        )
+        db.execute(
+            """UPDATE print_submission_parts
+               SET lifecycle_status = 'canceled',
+                   version = version + 1,
+                   updated_at = ?
+               WHERE submission_id = ?""",
+            (now_iso, submission_id),
+        )
+        db.execute(
+            """INSERT INTO audit_events (
+                   member_id, event_type, entity_type, entity_id, details, created_at
+               ) VALUES (NULL, 'submission_rejected', 'submission', ?, ?, ?)""",
+            (
+                submission_id,
+                json.dumps(
+                    {
+                        "reviewed_by": operator["display_name"],
+                        "message": body.message,
+                    }
+                ),
+                now_iso,
+            ),
+        )
+        first_part_row = _dict_one(
+            db.execute(
+                "SELECT id FROM print_submission_parts WHERE submission_id = ? ORDER BY position LIMIT 1",
+                (submission_id,),
+            )
+        )
+        db.execute(
+            """INSERT INTO notification_outbox (
+                   id, part_id, event_type, payload, created_at
+               ) VALUES (?, ?, 'submission_rejected', ?, ?)""",
+            (
+                str(uuid4()),
+                first_part_row["id"] if first_part_row else None,
+                json.dumps(
+                    {
+                        "submission_id": submission_id,
+                        "recipient": sub["email"],
+                        "title": sub["title"],
+                        "message": body.message,
+                    }
+                ),
+                now_iso,
+            ),
+        )
+        db.commit()
+        updated = _fetch_submission_detail(db, submission_id)
+
+    return {
+        "submission": updated,
+        "server_time": now_iso,
+    }

@@ -107,6 +107,15 @@ export const printSubmissions = sqliteTable(
       .default('submitted'),
     priority: real('priority').notNull().default(0),
     cubby: text('cubby'),
+    approvalStatus: text('approval_status', {
+      enum: ['pending', 'approved', 'rejected'],
+    })
+      .notNull()
+      .default('pending'),
+    reviewedBy: text('reviewed_by'),
+    reviewedAt: text('reviewed_at'),
+    rejectionMessage: text('rejection_message'),
+    operatorNote: text('operator_note'),
     createdAt: text('created_at').notNull().default(utcNow),
     updatedAt: text('updated_at').notNull().default(utcNow),
   },
@@ -114,6 +123,7 @@ export const printSubmissions = sqliteTable(
     index('print_submissions_member_id_idx').on(table.memberId, table.createdAt),
     index('print_submissions_email_idx').on(table.email),
     index('print_submissions_status_idx').on(table.status),
+    index('print_submissions_approval_status_idx').on(table.approvalStatus, table.createdAt),
     index('print_submissions_created_at_idx').on(table.createdAt),
   ],
 );

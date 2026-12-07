@@ -29,8 +29,19 @@ import OperatorLayout from "../../layouts/OperatorLayout.astro";
 				? `<section class="operator-panel"><h2>Today’s shift · ${escape(shiftLabel(data.shift))}</h2><p class="operator-muted">Staffed — short and batched jobs finish here (FR-10). Long jobs run in the unstaffed overnight window.</p></section>`
 				: "";
 
+			const pendingApprovals = data.pending_approvals ?? [];
+			const approvalLine = (data.pending_approval_count ?? pendingApprovals.length) > 0
+				? `<section class="operator-panel attention">
+					<div class="printer-header">
+						<h2>${data.pending_approval_count ?? pendingApprovals.length} print${(data.pending_approval_count ?? pendingApprovals.length) === 1 ? "" : "s"} awaiting approval</h2>
+						<a class="button primary" href="/operators/approvals">Open 3D screening queue →</a>
+					</div>
+					<ul class="pending-approval-mini-list">${pendingApprovals.slice(0, 5).map((item: any) => `<li><span><strong>${escape(item.title)}</strong> · ${escape(item.email)} (${item.part_count} part${item.part_count === 1 ? "" : "s"})</span><a class="button secondary" href="/operators/approvals?id=${encodeURIComponent(item.id)}">Screen &amp; approve →</a></li>`).join("")}</ul>
+				</section>`
+				: "";
+
 			if (data.tasks.length) {
-				root.innerHTML = shiftLine + data.tasks.map((task: any) => `<article class="operator-panel attention"><p class="operator-muted">PRINTER LOCKED · CLEAR PLATE · Finished ${formatTime(task.finished_at)}</p><h2>Remove ${task.part_count} finished part${task.part_count === 1 ? "" : "s"} from ${escape(task.printer_name)}</h2>${plateSummary(task.parts) ? `<p>${escape(plateSummary(task.parts))}</p>` : ""}<p class="operator-muted">${holdNote(task, data.upcoming ?? [])}</p><div class="task-actions"><a class="button primary" href="/operators/clearance?id=${encodeURIComponent(task.id)}">Start guided plate clear (2 steps) →</a><a class="button secondary" href="/operators/clearance?id=${encodeURIComponent(task.id)}&quick=1">Quick clear: bed is already empty</a>${(task.parts ?? []).length ? `<a class="button danger" href="/operators/failure?plate=${encodeURIComponent(task.id)}&part=${encodeURIComponent(task.parts[0].part_id)}">Report print failure</a>` : ""}</div></article>`).join("");
+				root.innerHTML = shiftLine + approvalLine + data.tasks.map((task: any) => `<article class="operator-panel attention"><p class="operator-muted">PRINTER LOCKED · CLEAR PLATE · Finished ${formatTime(task.finished_at)}</p><h2>Remove ${task.part_count} finished part${task.part_count === 1 ? "" : "s"} from ${escape(task.printer_name)}</h2>${plateSummary(task.parts) ? `<p>${escape(plateSummary(task.parts))}</p>` : ""}<p class="operator-muted">${holdNote(task, data.upcoming ?? [])}</p><div class="task-actions"><a class="button primary" href="/operators/clearance?id=${encodeURIComponent(task.id)}">Start guided plate clear (2 steps) →</a><a class="button secondary" href="/operators/clearance?id=${encodeURIComponent(task.id)}&quick=1">Quick clear: bed is already empty</a>${(task.parts ?? []).length ? `<a class="button danger" href="/operators/failure?plate=${encodeURIComponent(task.id)}&part=${encodeURIComponent(task.parts[0].part_id)}">Report print failure</a>` : ""}</div></article>`).join("");
 			} else {
 				const printing = (data.printers ?? []).find((p: any) => p.state === "printing" && p.current_job_title);
 				const nextTask = (data.upcoming ?? []).filter((u: any) => u.status === "printing").sort((a: any, b: any) => etaMs(a) - etaMs(b))[0];
@@ -38,7 +49,7 @@ import OperatorLayout from "../../layouts/OperatorLayout.astro";
 				const bullets = cleared
 					? `<ul>${printing ? `<li>${escape(printing.display_name)} is unlocked and printing “${escape(printing.current_job_title)}” (ready ${escape(estReadyLabel(printing.current_job_started_at, printing.current_job_duration_s))}).</li>` : ""}<li>Pickup emails sent to the students with their cubby locations.</li>${nextTask ? `<li>Next expected task: ${escape(estReadyLabel(nextTask.started_at, nextTask.duration_s))}, when ${escape(nextTask.printer_name ?? "a printer")} finishes ${escape(nextTask.title)}.</li>` : ""}</ul>`
 					: "";
-				root.innerHTML = shiftLine + `<section class="operator-panel success"><h2>✓ All build plates are clear — nothing needed from you right now</h2>${bullets}<p>Printer dispatch is running normally. The next finished plate will appear here automatically.</p><div class="inline-actions"><a class="button secondary" href="/operators/completed">View completed prints</a><a class="button secondary" href="/operators/printers">View printers</a></div></section>`;
+				root.innerHTML = shiftLine + approvalLine + `<section class="operator-panel success"><h2>✓ All build plates are clear — nothing needed from you right now</h2>${bullets}<p>Printer dispatch is running normally. The next finished plate will appear here automatically.</p><div class="inline-actions"><a class="button secondary" href="/operators/completed">View completed prints</a><a class="button secondary" href="/operators/printers">View printers</a></div></section>`;
 			}
 
 			const forecast = (data.upcoming ?? []).slice(0, 3);

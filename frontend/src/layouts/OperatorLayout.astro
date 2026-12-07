@@ -2,7 +2,7 @@
 import BaseLayout from "./BaseLayout.astro";
 import "../styles/operator.css";
 
-interface Props { title: string; description: string; active?: "inbox" | "printers" | "completed" | "materials" | "hive-members"; }
+interface Props { title: string; description: string; active?: "inbox" | "approvals" | "printers" | "completed" | "materials" | "hive-members"; }
 const { title, description, active } = Astro.props;
 const checkSession = Astro.url.pathname !== "/operators/sign-in";
 ---
@@ -10,18 +10,28 @@ const checkSession = Astro.url.pathname !== "/operators/sign-in";
 	<div class="operator-shell" data-require-session={checkSession ? "1" : undefined}>
 		{active && <nav class="operator-tabs" aria-label="Operator workspace">
 			<a class:list={[{ selected: active === "inbox" }]} href="/operators">Action inbox</a>
+			<a class:list={[{ selected: active === "approvals" }]} href="/operators/approvals">Approvals <span id="approvals-badge" class="nav-badge" hidden>0</span></a>
 			<a class:list={[{ selected: active === "printers" }]} href="/operators/printers">Printers</a>
 			<a class:list={[{ selected: active === "completed" }]} href="/operators/completed">Completed prints</a>
 			<a class:list={[{ selected: active === "materials" }]} href="/operators/materials">Materials &amp; colours</a>
 			<a class:list={[{ selected: active === "hive-members" }]} href="/operators/hive-members">HIVE whitelist</a>
+			<button type="button" id="enable-browser-alerts" class="button secondary nav-alert-btn">Enable alerts</button>
 		</nav>}
+		<div id="operator-alert-live" class="sr-only" aria-live="polite"></div>
 		<slot />
 	</div>
 	<script>
 		import { requireSession } from "../scripts/operator-api";
+		import { startApprovalNotifications, wireNotificationToggle } from "../scripts/operator-notifications";
 		const shell = document.querySelector<HTMLElement>(".operator-shell");
 		if (shell?.dataset.requireSession === "1") {
-			requireSession().catch(() => undefined);
+			const alertBtn = document.querySelector<HTMLButtonElement>("#enable-browser-alerts");
+			wireNotificationToggle(alertBtn);
+			requireSession()
+				.then(() => {
+					startApprovalNotifications();
+				})
+				.catch(() => undefined);
 		}
 	</script>
 </BaseLayout>

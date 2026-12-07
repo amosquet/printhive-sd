@@ -1,0 +1,242 @@
+---
+import OperatorLayout from "../../layouts/OperatorLayout.astro";
+---
+<OperatorLayout
+	title="Print Approvals · PrintHive"
+	description="Screen submitted 3D models, inspect supports and filament usage, adjust orientation or settings, and approve or reject prints."
+	active="approvals"
+>
+	<main class="approvals-page">
+		<div class="operator-heading">
+			<h1 class="operator-title">Print queue screening</h1>
+			<div class="approval-filter-tabs" role="tablist" aria-label="Approval status filter">
+				<button type="button" class="filter-tab active" data-filter="pending" role="tab" aria-selected="true">
+					Pending <span id="count-pending" class="nav-badge">0</span>
+				</button>
+				<button type="button" class="filter-tab" data-filter="approved" role="tab" aria-selected="false">
+					Approved <span id="count-approved" class="filter-count">0</span>
+				</button>
+				<button type="button" class="filter-tab" data-filter="rejected" role="tab" aria-selected="false">
+					Rejected <span id="count-rejected" class="filter-count">0</span>
+				</button>
+			</div>
+		</div>
+
+		<div class="approvals-layout">
+			<aside class="approvals-sidebar" aria-label="Submissions awaiting review">
+				<div id="approvals-list" class="approvals-list">
+					<p class="loading">Loading submissions…</p>
+				</div>
+			</aside>
+
+			<section class="screening-panel" aria-label="3D model screening workbench">
+				<div id="screening-empty" class="operator-panel">
+					<h2>No submission selected</h2>
+					<p class="operator-muted">Select a submission on the left to inspect its 3D geometry, supports, orientation, material, colour, and filament usage.</p>
+				</div>
+
+				<div id="screening-workbench" hidden>
+					<header class="operator-panel screening-header">
+						<div>
+							<div class="screening-title-row">
+								<h2 id="sub-title">Submission</h2>
+								<span id="sub-status-pill" class="status-pill">pending</span>
+							</div>
+							<p id="sub-meta" class="operator-muted"></p>
+							<p id="sub-notes" class="screening-notes" hidden></p>
+						</div>
+						<div id="part-selector" class="part-selector" hidden></div>
+					</header>
+
+					<div class="operator-panel preview-card">
+						<div id="preview-root" class="preview-root">
+							<div class="preview-header-bar">
+								<div class="preview-tabs">
+									<button type="button" id="tab-model" class="preview-tab active">3D Model</button>
+									<button type="button" id="tab-layers" class="preview-tab">Supports &amp; Layers</button>
+								</div>
+								<div id="preview-file" class="preview-file" hidden>
+									<span id="preview-file-name"></span>
+								</div>
+							</div>
+
+							<div class="preview-stats-bar">
+								<div id="print-time" class="print-time" hidden>
+									<span id="print-time-value" class="print-time-value"></span>
+									<span id="print-time-printer" class="operator-muted"></span>
+									<span id="print-time-note" class="operator-muted"></span>
+									<span id="print-time-copies" class="operator-muted"></span>
+								</div>
+								<div id="support-result" class="support-result" hidden></div>
+								<div id="preview-dimensions" class="preview-dimensions"></div>
+							</div>
+
+							<div id="orientation-toolbar" class="orientation-toolbar" hidden>
+								<button type="button" id="orient-auto" class="button secondary">Auto-orient</button>
+								<button type="button" id="orient-face" class="button secondary">Lay on face</button>
+								<button type="button" id="orient-reset" class="button secondary">Reset</button>
+								<button type="button" id="orient-cancel" class="button secondary" hidden>Cancel</button>
+								<span class="toolbar-divider" aria-hidden="true"></span>
+								<button type="button" id="rot-x-90" class="button secondary">Rotate X 90°</button>
+								<button type="button" id="rot-y-90" class="button secondary">Rotate Y 90°</button>
+								<button type="button" id="rot-z-90" class="button secondary">Rotate Z 90°</button>
+								<button type="button" id="toggle-mirror" class="button secondary" aria-pressed="false">Mirror X</button>
+							</div>
+
+							<div id="face-picker" class="face-picker" hidden>
+								<span class="operator-muted">Click a face on the model or choose:</span>
+								<div id="face-buttons" class="face-buttons"></div>
+							</div>
+
+							<div id="preview-canvas-frame" class="preview-canvas-frame">
+								<div id="preview-viewport" class="preview-viewport"></div>
+								<div id="preview-placeholder" class="preview-placeholder">
+									<span id="preview-placeholder-text">Loading 3D model…</span>
+								</div>
+								<div id="preview-loading" class="preview-loading" hidden>Loading mesh…</div>
+								<div id="layer-rail" class="layer-rail" hidden>
+									<input type="range" id="layer-slider" min="1" max="1" value="1" aria-label="Layer height preview" />
+									<span id="layer-count-max" class="layer-count-max">1</span>
+								</div>
+								<button type="button" id="preview-reset-view" class="preview-reset-view" title="Reset camera">Reset view</button>
+							</div>
+
+							<div id="layer-controls" class="layer-controls" hidden>
+								<span id="layer-heading-text" class="operator-muted"></span>
+							</div>
+
+							<div id="preview-calculating" class="preview-calculating" hidden>Preparing supports…</div>
+
+							<div id="unit-warning" class="unit-warning" hidden>
+								<span>Model looks very small (possibly exported in meters).</span>
+								<button type="button" id="use-meters" class="button secondary">Convert from meters</button>
+							</div>
+
+							<div id="preview-message" class="preview-message" hidden>
+								<span id="preview-message-text"></span>
+								<button type="button" id="preview-retry" class="button secondary" hidden>Retry</button>
+							</div>
+
+							<div class="preview-footer-bar">
+								<div id="printer-fit" class="printer-fit" hidden>
+									<div id="fit-badges" class="fit-badges"></div>
+								</div>
+								<div id="preview-bed" class="preview-bed" hidden>
+									<strong id="preview-bed-name"></strong>
+									<span id="preview-bed-size" class="operator-muted"></span>
+									<span id="preview-bed-warning" class="error-message" style="display:none"></span>
+								</div>
+							</div>
+						</div>
+					</div>
+
+					<div class="operator-panel filament-summary">
+						<div class="summary-stat">
+							<span class="summary-label">Filament consumption</span>
+							<strong id="filament-grams">— g</strong>
+							<span id="filament-meters" class="operator-muted">— m</span>
+							<span id="filament-support-note" class="operator-muted"></span>
+							<span id="filament-source" class="summary-source"></span>
+						</div>
+						<div class="summary-stat">
+							<span class="summary-label">Material</span>
+							<strong id="summary-material">—</strong>
+							<span id="summary-profile" class="operator-muted">—</span>
+						</div>
+						<div class="summary-stat">
+							<span class="summary-label">Colour</span>
+							<div class="color-readout">
+								<span id="summary-color-swatch" class="color-swatch"></span>
+								<strong id="summary-color-name">—</strong>
+							</div>
+							<span id="summary-copies" class="operator-muted">1 copy</span>
+						</div>
+					</div>
+
+					<div class="operator-panel modification-panel">
+						<div class="modification-header">
+							<h3>Print settings &amp; operator modifications</h3>
+							<span id="mod-badge" class="status-pill amber" hidden>Modified</span>
+						</div>
+						<div class="modification-grid">
+							<label>
+								<span>Material</span>
+								<select id="mod-material"></select>
+							</label>
+							<label>
+								<span>Colour</span>
+								<select id="mod-color"></select>
+							</label>
+							<label>
+								<span>Profile</span>
+								<select id="mod-profile">
+									<option value="draft">Draft (0.28 mm)</option>
+									<option value="standard">Standard (0.20 mm)</option>
+									<option value="high_strength">High Strength (0.16 mm)</option>
+								</select>
+							</label>
+							<label>
+								<span>Supports</span>
+								<select id="mod-supports">
+									<option value="operator">Operator decides</option>
+									<option value="none">None</option>
+									<option value="tree">Tree supports</option>
+									<option value="normal">Normal supports</option>
+								</select>
+							</label>
+							<label>
+								<span>Support angle (°)</span>
+								<input type="number" id="mod-support-angle" min="0" max="90" step="1" placeholder="Auto" />
+							</label>
+							<label>
+								<span>Scale (%)</span>
+								<input type="number" id="mod-scale" min="1" max="1000" step="1" value="100" />
+							</label>
+							<label>
+								<span>Copies</span>
+								<input type="number" id="mod-copies" min="1" max="100" step="1" value="1" />
+							</label>
+						</div>
+						<label class="mod-note-label">
+							<span>Operator note (optional, visible to student on approval)</span>
+							<textarea id="mod-note" rows="2" maxlength="2000" placeholder="e.g., Reoriented flat on build plate and enabled tree supports."></textarea>
+						</label>
+
+						<div class="screening-actions">
+							<button type="button" id="approve-btn" class="button primary">Add to queue</button>
+							<button type="button" id="reject-open-btn" class="button danger">Reject with message</button>
+							<span id="action-feedback" class="operator-muted" aria-live="polite"></span>
+						</div>
+					</div>
+				</div>
+			</section>
+		</div>
+
+		<dialog id="reject-dialog" class="reject-dialog" aria-labelledby="reject-dialog-title">
+			<form method="dialog" id="reject-form">
+				<h2 id="reject-dialog-title">Reject submission</h2>
+				<p class="operator-muted">Provide a clear message explaining why this print cannot be queued. The student will see this on My Prints.</p>
+				<div class="reject-presets">
+					<button type="button" class="button secondary reject-preset" data-reason="Unsupported overhangs require splitting or different orientation.">Unsupported overhangs</button>
+					<button type="button" class="button secondary reject-preset" data-reason="Walls or features are too thin (< 0.8 mm) to print reliably.">Walls too thin</button>
+					<button type="button" class="button secondary reject-preset" data-reason="Model exceeds maximum printer build volume.">Exceeds build volume</button>
+					<button type="button" class="button secondary reject-preset" data-reason="Mesh has non-manifold edges or geometry errors; please re-export.">Broken mesh</button>
+				</div>
+				<label class="mod-note-label">
+					<span>Rejection message</span>
+					<textarea id="reject-message" rows="4" maxlength="2000" required placeholder="Explain what the student should fix before resubmitting…"></textarea>
+				</label>
+				<p id="reject-error" class="error-message" hidden></p>
+				<div class="task-actions">
+					<button type="button" id="reject-cancel-btn" class="button secondary">Cancel</button>
+					<button type="submit" id="reject-confirm-btn" class="button danger">Confirm rejection</button>
+				</div>
+			</form>
+		</dialog>
+	</main>
+
+	<script>
+		import { initApprovalsPage } from "../../scripts/operator-approvals";
+		void initApprovalsPage();
+	</script>
+</OperatorLayout>
