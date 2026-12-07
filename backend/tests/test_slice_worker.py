@@ -169,10 +169,17 @@ def test_process_one_rejects_multipart_submission(turso_local_db, tmp_path):
         sub_id
     )
     with open_db(turso_local_db) as db:
-        row = db.execute(
-            "SELECT status, error FROM part_slices WHERE printer_model_key = 'prusa-mk4'"
-        ).fetchone()
-    assert row == ("failed", "only submissions with one part are supported")
+        rows = db.execute(
+            """SELECT ps.status, ps.error
+               FROM part_slices ps
+               JOIN print_submission_parts p ON p.id = ps.part_id
+               WHERE ps.printer_model_key = 'prusa-mk4'
+               ORDER BY p.position"""
+        ).fetchall()
+    assert rows == [
+        ("failed", "only submissions with one part are supported"),
+        ("pending", None),
+    ]
 
 
 def test_process_one_checks_build_volume_and_allows_xy_rotation(
