@@ -36,18 +36,6 @@ import OperatorLayout from "../../layouts/OperatorLayout.astro";
 				</div>
 
 				<div id="screening-workbench" hidden>
-					<header class="operator-panel screening-header">
-						<div>
-							<div class="screening-title-row">
-								<h2 id="sub-title">Submission</h2>
-								<span id="sub-status-pill" class="status-pill">pending</span>
-							</div>
-							<p id="sub-meta" class="operator-muted"></p>
-							<p id="sub-notes" class="screening-notes" hidden></p>
-						</div>
-						<div id="part-selector" class="part-selector" hidden></div>
-					</header>
-
 					<div class="operator-panel preview-card">
 						<div id="preview-root" class="preview-root">
 							<div class="preview-header-bar">
@@ -55,36 +43,35 @@ import OperatorLayout from "../../layouts/OperatorLayout.astro";
 									<button type="button" id="tab-model" class="preview-tab active">3D Model</button>
 									<button type="button" id="tab-layers" class="preview-tab">Supports &amp; Layers</button>
 								</div>
+								<div class="preview-stats-bar">
+									<div id="print-time" class="print-time" hidden>
+										<span id="print-time-value" class="print-time-value"></span>
+										<span id="print-time-printer" class="operator-muted"></span>
+										<span id="print-time-note" class="operator-muted"></span>
+										<span id="print-time-copies" class="operator-muted"></span>
+									</div>
+									<div id="support-result" class="support-result" hidden></div>
+									<div id="preview-dimensions" class="preview-dimensions"></div>
+								</div>
 								<div id="preview-file" class="preview-file" hidden>
 									<span id="preview-file-name"></span>
 								</div>
 							</div>
 
-							<div class="preview-stats-bar">
-								<div id="print-time" class="print-time" hidden>
-									<span id="print-time-value" class="print-time-value"></span>
-									<span id="print-time-printer" class="operator-muted"></span>
-									<span id="print-time-note" class="operator-muted"></span>
-									<span id="print-time-copies" class="operator-muted"></span>
-								</div>
-								<div id="support-result" class="support-result" hidden></div>
-								<div id="preview-dimensions" class="preview-dimensions"></div>
-							</div>
-
 							<div id="orientation-toolbar" class="orientation-toolbar" hidden>
-								<button type="button" id="orient-auto" class="button secondary">Auto-orient</button>
-								<button type="button" id="orient-face" class="button secondary">Lay on face</button>
+								<button type="button" id="orient-auto" class="button secondary">Auto</button>
+								<button type="button" id="orient-face" class="button secondary">Face</button>
 								<button type="button" id="orient-reset" class="button secondary">Reset</button>
 								<button type="button" id="orient-cancel" class="button secondary" hidden>Cancel</button>
 								<span class="toolbar-divider" aria-hidden="true"></span>
-								<button type="button" id="rot-x-90" class="button secondary">Rotate X 90°</button>
-								<button type="button" id="rot-y-90" class="button secondary">Rotate Y 90°</button>
-								<button type="button" id="rot-z-90" class="button secondary">Rotate Z 90°</button>
-								<button type="button" id="toggle-mirror" class="button secondary" aria-pressed="false">Mirror X</button>
+								<button type="button" id="rot-x-90" class="button secondary">X 90°</button>
+								<button type="button" id="rot-y-90" class="button secondary">Y 90°</button>
+								<button type="button" id="rot-z-90" class="button secondary">Z 90°</button>
+								<button type="button" id="toggle-mirror" class="button secondary" aria-pressed="false">Mirror</button>
 							</div>
 
 							<div id="face-picker" class="face-picker" hidden>
-								<span class="operator-muted">Click a face on the model or choose:</span>
+								<span class="operator-muted">Click a face or choose:</span>
 								<div id="face-buttons" class="face-buttons"></div>
 							</div>
 
@@ -130,84 +117,96 @@ import OperatorLayout from "../../layouts/OperatorLayout.astro";
 						</div>
 					</div>
 
-					<div class="operator-panel filament-summary">
-						<div class="summary-stat">
-							<span class="summary-label">Filament consumption</span>
-							<strong id="filament-grams">— g</strong>
-							<span id="filament-meters" class="operator-muted">— m</span>
-							<span id="filament-support-note" class="operator-muted"></span>
-							<span id="filament-source" class="summary-source"></span>
-						</div>
-						<div class="summary-stat">
-							<span class="summary-label">Material</span>
-							<strong id="summary-material">—</strong>
-							<span id="summary-profile" class="operator-muted">—</span>
-						</div>
-						<div class="summary-stat">
-							<span class="summary-label">Colour</span>
-							<div class="color-readout">
-								<span id="summary-color-swatch" class="color-swatch"></span>
-								<strong id="summary-color-name">—</strong>
+					<aside class="operator-panel screening-inspector">
+						<header class="screening-header">
+							<div class="screening-title-row">
+								<h2 id="sub-title">Submission</h2>
+								<span id="sub-status-pill" class="status-pill">pending</span>
 							</div>
-							<span id="summary-copies" class="operator-muted">1 copy</span>
-						</div>
-					</div>
+							<p id="sub-meta" class="operator-muted"></p>
+							<p id="sub-notes" class="screening-notes" hidden></p>
+							<div id="part-selector" class="part-selector" hidden></div>
+						</header>
 
-					<div class="operator-panel modification-panel">
-						<div class="modification-header">
-							<h3>Print settings &amp; operator modifications</h3>
-							<span id="mod-badge" class="status-pill amber" hidden>Modified</span>
+						<div class="filament-summary">
+							<div class="summary-stat">
+								<span class="summary-label">Filament</span>
+								<strong id="filament-grams">— g</strong>
+								<span id="filament-meters" class="operator-muted">— m</span>
+								<span id="filament-support-note" class="operator-muted"></span>
+								<span id="filament-source" class="summary-source"></span>
+							</div>
+							<div class="summary-stat">
+								<span class="summary-label">Material</span>
+								<strong id="summary-material">—</strong>
+								<span id="summary-profile" class="operator-muted">—</span>
+							</div>
+							<div class="summary-stat">
+								<span class="summary-label">Colour</span>
+								<div class="color-readout">
+									<span id="summary-color-swatch" class="color-swatch"></span>
+									<strong id="summary-color-name">—</strong>
+								</div>
+								<span id="summary-copies" class="operator-muted">1 copy</span>
+							</div>
 						</div>
-						<div class="modification-grid">
-							<label>
-								<span>Material</span>
-								<select id="mod-material"></select>
-							</label>
-							<label>
-								<span>Colour</span>
-								<select id="mod-color"></select>
-							</label>
-							<label>
-								<span>Profile</span>
-								<select id="mod-profile">
-									<option value="draft">Draft (0.28 mm)</option>
-									<option value="standard">Standard (0.20 mm)</option>
-									<option value="high_strength">High Strength (0.16 mm)</option>
-								</select>
-							</label>
-							<label>
-								<span>Supports</span>
-								<select id="mod-supports">
-									<option value="operator">Operator decides</option>
-									<option value="none">None</option>
-									<option value="tree">Tree supports</option>
-									<option value="normal">Normal supports</option>
-								</select>
-							</label>
-							<label>
-								<span>Support angle (°)</span>
-								<input type="number" id="mod-support-angle" min="0" max="90" step="1" placeholder="Auto" />
-							</label>
-							<label>
-								<span>Scale (%)</span>
-								<input type="number" id="mod-scale" min="1" max="1000" step="1" value="100" />
-							</label>
-							<label>
-								<span>Copies</span>
-								<input type="number" id="mod-copies" min="1" max="100" step="1" value="1" />
+
+						<div class="modification-section">
+							<div class="modification-header">
+								<h3>Settings &amp; overrides</h3>
+								<span id="mod-badge" class="status-pill amber" hidden>Modified</span>
+							</div>
+							<div class="modification-grid">
+								<label>
+									<span>Material</span>
+									<select id="mod-material"></select>
+								</label>
+								<label>
+									<span>Colour</span>
+									<select id="mod-color"></select>
+								</label>
+								<label>
+									<span>Profile</span>
+									<select id="mod-profile">
+										<option value="draft">Draft (0.28 mm)</option>
+										<option value="standard">Standard (0.20 mm)</option>
+										<option value="high_strength">High Strength (0.16 mm)</option>
+									</select>
+								</label>
+								<label>
+									<span>Supports</span>
+									<select id="mod-supports">
+										<option value="operator">Operator decides</option>
+										<option value="none">None</option>
+										<option value="tree">Tree supports</option>
+										<option value="normal">Normal supports</option>
+									</select>
+								</label>
+								<label>
+									<span>Support angle (°)</span>
+									<input type="number" id="mod-support-angle" min="0" max="90" step="1" placeholder="Auto" />
+								</label>
+								<label>
+									<span>Scale (%)</span>
+									<input type="number" id="mod-scale" min="1" max="1000" step="1" value="100" />
+								</label>
+								<label>
+									<span>Copies</span>
+									<input type="number" id="mod-copies" min="1" max="100" step="1" value="1" />
+								</label>
+							</div>
+							<label class="mod-note-label">
+								<span>Operator note (optional)</span>
+								<textarea id="mod-note" rows="2" maxlength="2000" placeholder="Note visible to student on approval…"></textarea>
 							</label>
 						</div>
-						<label class="mod-note-label">
-							<span>Operator note (optional, visible to student on approval)</span>
-							<textarea id="mod-note" rows="2" maxlength="2000" placeholder="e.g., Reoriented flat on build plate and enabled tree supports."></textarea>
-						</label>
 
 						<div class="screening-actions">
 							<button type="button" id="approve-btn" class="button primary">Add to queue</button>
 							<button type="button" id="reject-open-btn" class="button danger">Reject with message</button>
 							<span id="action-feedback" class="operator-muted" aria-live="polite"></span>
 						</div>
-					</div>
+					</aside>
 				</div>
 			</section>
 		</div>
