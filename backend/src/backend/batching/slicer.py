@@ -103,6 +103,7 @@ def slice_stl(
     profile: str = "standard",
     printer: str = "prusa-mk4",
     timeout_s: float = 600.0,
+    working_dir: Path | None = None,
 ) -> Path:
     """Slice one STL with the Orca Slicer CLI and return the produced G-code path.
 
@@ -110,7 +111,9 @@ def slice_stl(
     high_strength) and ``printer`` selects the target machine preset from
     ``backend/profiles/``; ``settings``/``datadir`` override the preset bundle
     (env: ``PRINTHIVE_ORCA_SETTINGS`` / ``PRINTHIVE_ORCA_DATADIR``) for custom
-    setups.
+    setups. ``working_dir`` isolates files Orca writes in its current directory;
+    when provided, relative binary, model, output, datadir, and settings paths
+    are resolved to absolute paths before invoking Orca.
     """
 
     binary = binary or find_orca_slicer()
@@ -120,12 +123,24 @@ def slice_stl(
         )
     stl_path = Path(stl_path)
     output_dir = Path(output_dir)
+    if working_dir is not None:
+        if Path(binary).is_file():
+            binary = str(Path(binary).resolve())
+        stl_path = stl_path.resolve()
+        output_dir = output_dir.resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
 
     if settings is None and datadir is None:
         datadir, settings = default_settings(profile, printer=printer)
     datadir = datadir or os.environ.get("PRINTHIVE_ORCA_DATADIR")
     settings = settings or os.environ.get("PRINTHIVE_ORCA_SETTINGS")
+    if working_dir is not None:
+        if datadir:
+            datadir = str(Path(datadir).resolve())
+        if settings:
+            settings = ";".join(
+                str(Path(part).resolve()) for part in str(settings).split(";") if part
+            )
 
     cmd = [binary, "--allow-rotations", "--slice", "0", "--outputdir", str(output_dir)]
     if datadir:
@@ -135,7 +150,7 @@ def slice_stl(
     cmd.append(str(stl_path))
 
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s, check=False)
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s, check=False, cwd=working_dir)
         if proc.returncode == 206:
             # Retry with an explicit 90-degree Z rotation for full-plate models whose
             # unrotated orientation exceeds the bed and cannot be auto-arranged with margin.
@@ -145,7 +160,7 @@ def slice_stl(
             if settings:
                 rot_cmd += ["--load-settings", str(settings)]
             rot_cmd.append(str(stl_path))
-            proc = subprocess.run(rot_cmd, capture_output=True, text=True, timeout=timeout_s, check=False)
+            proc = subprocess.run(rot_cmd, capture_output=True, text=True, timeout=timeout_s, check=False, cwd=working_dir)
     except subprocess.TimeoutExpired as exc:
         raise SliceError(f"Orca Slicer timed out after {timeout_s}s slicing {stl_path}") from exc
     if proc.returncode != 0:

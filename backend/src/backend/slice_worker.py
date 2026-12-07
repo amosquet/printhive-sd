@@ -1,0 +1,453 @@
+"""Private Turso/libSQL-backed worker for a single uploaded STL per submission.
+
+Jobs are queued into ``part_slices`` for the target printer model key. Claims
+use leases and fencing tokens to prevent stale workers from publishing results.
+This module does not dispatch prints or expose customer data over HTTP.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import math
+import time
+from datetime import UTC, datetime, timedelta
+from hashlib import sha256
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from uuid import UUID, uuid4
+
+from dotenv import load_dotenv
+
+from backend.batching.gcode import parse_gcode
+from backend.batching.pipeline import PRINTER_PLATES
+from backend.batching.slicer import (
+    MACHINE_PRESETS,
+    SliceError,
+    SlicerUnavailableError,
+    find_orca_slicer,
+    normalize_printer_name,
+    slice_stl,
+)
+from backend.batching.stl import load_stl
+from backend.db import get_database_config, open_db
+from backend.priority_scheduling import (
+    PriorityPolicy,
+    QueuedJob,
+    StaffShift,
+    eligible_jobs,
+)
+from backend.submissions import PartSettings
+
+LOG = logging.getLogger(__name__)
+MAX_GCODE_BYTES = 50 * 1024 * 1024
+IDENTITY = [1, 0, 0, 0, 1, 0, 0, 0, 1]
+
+
+class UnsupportedJob(ValueError):
+    """A request cannot be handled by this worker."""
+
+
+def _utc_iso(value: datetime | None = None) -> str:
+    dt = datetime.now(UTC) if value is None else value.astimezone(UTC)
+    return dt.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def _parse_aware_timestamp(raw: str) -> datetime:
+    ts = datetime.fromisoformat(raw)
+    if ts.tzinfo is None or ts.utcoffset() is None:
+        raise ValueError("Timestamps must include a timezone offset")
+    return ts
+
+
+def _printer(printer: str) -> str:
+    key = normalize_printer_name(printer)
+    if key not in MACHINE_PRESETS or key not in PRINTER_PLATES:
+        raise ValueError(f"Unsupported printer: {printer}")
+    return key
+
+
+def _validate_part(filename: str, settings: dict) -> PartSettings:
+    part = PartSettings.model_validate(settings)
+    unsupported = []
+    if Path(filename).suffix.lower() != ".stl":
+        unsupported.append("only STL is supported")
+    if part.copies != 1:
+        unsupported.append("only one copy is supported")
+    if part.material.strip().lower() != "pla":
+        unsupported.append("only PLA is supported by the pinned profiles")
+    if part.supports != "operator" or part.supportAngle is not None:
+        unsupported.append("support overrides are not supported")
+    if part.units != "mm" or part.scalePercent != 100:
+        unsupported.append("unit and scale transforms are not supported")
+    if part.mirror or part.rotation != IDENTITY:
+        unsupported.append("mirror and rotation transforms are not supported")
+    if unsupported:
+        raise UnsupportedJob("; ".join(unsupported))
+    # Color is a physical filament selection, not a slicer setting. It remains
+    # attached to the original request for the operator.
+    return part
+
+
+def _enqueue_pending_slices(db, printer: str, now_iso: str) -> None:
+    rows = db.execute(
+        """SELECT p.id
+           FROM print_submission_parts p
+           LEFT JOIN part_slices ps
+             ON ps.part_id = p.id AND ps.printer_model_key = ?
+           WHERE ps.id IS NULL""",
+        (printer,),
+    ).fetchall()
+    for (part_id,) in rows:
+        db.execute(
+            """INSERT INTO part_slices
+                   (id, part_id, printer_model_key, status, attempts, created_at, updated_at)
+               VALUES (?, ?, ?, 'pending', 0, ?, ?)
+               ON CONFLICT (part_id, printer_model_key) DO NOTHING""",
+            (str(uuid4()), part_id, printer, now_iso, now_iso),
+        )
+
+
+def process_one(
+    database_url: str,
+    printer: str = "prusa-core-one-plus",
+    *,
+    auth_token: str | None = None,
+    lease_seconds: int = 1500,
+    slicer=slice_stl,
+) -> UUID | None:
+    """Claim and process one job; return its submission ID or None when idle.
+
+    The lease must exceed both of the slicer's 600-second attempts. A crashed worker's
+    claim expires and another worker can retry it. Failed jobs are not retried
+    automatically; an operator can reset them to pending after correcting the
+    issue. A token fences updates from a worker whose lease was reclaimed.
+    """
+    printer = _printer(printer)
+    if lease_seconds <= 1200:
+        raise ValueError("lease_seconds must exceed both 600 second slicer attempts")
+    token = str(uuid4())
+    now_dt = datetime.now(UTC)
+    now_iso = _utc_iso(now_dt)
+    lease_iso = _utc_iso(now_dt + timedelta(seconds=lease_seconds))
+
+    with open_db(database_url, auth_token=auth_token) as db:
+        _enqueue_pending_slices(db, printer, now_iso)
+        claimed = db.execute(
+            """UPDATE part_slices
+               SET status = 'processing',
+                   claim_token = ?,
+                   lease_until = ?,
+                   attempts = attempts + 1,
+                   updated_at = ?,
+                   error = NULL,
+                   gcode = NULL,
+                   gcode_sha256 = NULL,
+                   duration_s = NULL,
+                   filament_mm = NULL,
+                   footprint_min_x = NULL,
+                   footprint_min_y = NULL,
+                   footprint_max_x = NULL,
+                   footprint_max_y = NULL,
+                   layer_count = NULL
+               WHERE id = (
+                   SELECT ps.id
+                   FROM part_slices ps
+                   JOIN print_submission_parts p ON p.id = ps.part_id
+                   JOIN print_submissions s ON s.id = p.submission_id
+                   WHERE ps.printer_model_key = ?
+                     AND (
+                         ps.status = 'pending'
+                         OR (ps.status = 'processing' AND ps.lease_until < ?)
+                     )
+                   ORDER BY s.created_at, s.id, p.position
+                   LIMIT 1
+               )
+               RETURNING id, part_id""",
+            (token, lease_iso, now_iso, printer, now_iso),
+        ).fetchone()
+        if claimed is None:
+            return None
+        slice_id, part_id = claimed
+        sub_row = db.execute(
+            "SELECT submission_id FROM print_submission_parts WHERE id = ?",
+            (part_id,),
+        ).fetchone()
+        if sub_row is None:
+            return None
+        submission_id = sub_row[0]
+
+    try:
+        with open_db(database_url, auth_token=auth_token) as db:
+            count = db.execute(
+                "SELECT count(*) FROM print_submission_parts WHERE submission_id = ?",
+                (submission_id,),
+            ).fetchone()[0]
+            if count != 1:
+                raise UnsupportedJob("only submissions with one part are supported")
+            row = db.execute(
+                """SELECT filename, profile, material, color, supports, support_angle,
+                          units, scale_percent, copies, mirror, rotation, model
+                   FROM print_submission_parts
+                   WHERE id = ?""",
+                (part_id,),
+            ).fetchone()
+        (
+            filename,
+            profile,
+            material,
+            color,
+            supports,
+            support_angle,
+            units,
+            scale_percent,
+            copies,
+            mirror,
+            rotation,
+            model,
+        ) = row
+        settings = {
+            "profile": profile,
+            "material": material,
+            "color": color,
+            "supports": supports,
+            "supportAngle": support_angle,
+            "units": units,
+            "scalePercent": scale_percent,
+            "copies": copies,
+            "mirror": bool(mirror),
+            "rotation": json.loads(rotation) if isinstance(rotation, str) else rotation,
+        }
+        part = _validate_part(filename, settings)
+        with TemporaryDirectory(prefix="printhive-slice-") as directory:
+            path = Path(directory) / "model.stl"
+            path.write_bytes(bytes(model))
+            mesh = load_stl(path)
+            if not all(
+                math.isfinite(v)
+                for triangle in mesh.triangles
+                for vertex in triangle
+                for v in vertex
+            ):
+                raise UnsupportedJob("STL contains non-finite coordinates")
+            dimensions = mesh.dimensions
+            if not all(math.isfinite(val) and val > 0 for val in dimensions):
+                raise UnsupportedJob("STL must have finite, positive dimensions")
+            plate = PRINTER_PLATES[printer]
+            x, y, z = dimensions
+            if z > plate.max_z or not (
+                (x <= plate.width and y <= plate.height)
+                or (y <= plate.width and x <= plate.height)
+            ):
+                raise UnsupportedJob("STL exceeds the printer build volume")
+            output = slicer(
+                path,
+                path.parent / "output",
+                profile=part.profile,
+                printer=printer,
+                working_dir=path.parent,
+            )
+            if Path(output).stat().st_size > MAX_GCODE_BYTES:
+                raise UnsupportedJob("G-code exceeds the 50 MB worker limit")
+            gcode = Path(output).read_bytes()
+            parsed = parse_gcode(gcode.decode("utf-8"))
+            if parsed.footprint is None:
+                raise UnsupportedJob("slicer output has no extrusion footprint")
+            duration = parsed.duration_s
+            if duration is None or not math.isfinite(duration) or duration <= 0:
+                raise UnsupportedJob(
+                    "slicer did not produce a positive estimated duration"
+                )
+            min_x, min_y, max_x, max_y = parsed.footprint
+            gcode_sha256 = sha256(gcode).hexdigest()
+        done_iso = _utc_iso()
+        with open_db(database_url, auth_token=auth_token) as db:
+            updated = db.execute(
+                """UPDATE part_slices
+                   SET status = 'completed',
+                       gcode = ?,
+                       gcode_sha256 = ?,
+                       duration_s = ?,
+                       filament_mm = ?,
+                       footprint_min_x = ?,
+                       footprint_min_y = ?,
+                       footprint_max_x = ?,
+                       footprint_max_y = ?,
+                       layer_count = ?,
+                       claim_token = NULL,
+                       lease_until = NULL,
+                       updated_at = ?
+                   WHERE id = ? AND status = 'processing' AND claim_token = ?
+                     AND lease_until > ?
+                   RETURNING id""",
+                (
+                    gcode,
+                    gcode_sha256,
+                    duration,
+                    parsed.filament_mm,
+                    min_x,
+                    min_y,
+                    max_x,
+                    max_y,
+                    len(parsed.layers),
+                    done_iso,
+                    slice_id,
+                    token,
+                    done_iso,
+                ),
+            ).fetchone()
+            if updated is None:
+                LOG.warning("Slice claim expired before completion")
+                return None
+            db.execute(
+                """UPDATE print_submission_parts
+                   SET bbox_x_mm = ?, bbox_y_mm = ?, bbox_z_mm = ?
+                   WHERE id = ?""",
+                (x, y, z, part_id),
+            )
+        LOG.info(
+            "Prepared submission %s for %s (%g seconds estimated)",
+            submission_id,
+            printer,
+            duration,
+        )
+    except (ValueError, OSError, SliceError, SlicerUnavailableError) as exc:
+        # Avoid storing paths, subprocess output, model contents or customer data.
+        if isinstance(exc, UnsupportedJob):
+            message = str(exc)[:500]
+        else:
+            message = (
+                f"Slicing failed ({type(exc).__name__}); "
+                "inspect worker configuration and model."
+            )
+        fail_iso = _utc_iso()
+        with open_db(database_url, auth_token=auth_token) as db:
+            updated = db.execute(
+                """UPDATE part_slices
+                   SET status = 'failed',
+                       error = ?,
+                       claim_token = NULL,
+                       lease_until = NULL,
+                       updated_at = ?
+                   WHERE id = ? AND status = 'processing' AND claim_token = ?
+                     AND lease_until > ?
+                   RETURNING id""",
+                (message, fail_iso, slice_id, token, fail_iso),
+            ).fetchone()
+            if updated is None:
+                LOG.warning("Slice claim expired before failure was recorded")
+                return None
+        LOG.warning("Submission %s failed: %s", submission_id, message)
+    return UUID(submission_id)
+
+
+def eligibility(
+    database_url: str,
+    printer: str,
+    shifts: list[StaffShift],
+    *,
+    now: datetime,
+    policy: PriorityPolicy,
+    auth_token: str | None = None,
+) -> tuple[QueuedJob, ...]:
+    """Read completed jobs for a printer and rank those fitting staffed time.
+
+    Initial priority is zero until an authoritative priority source is defined.
+    This read-only decision neither reserves nor dispatches jobs.
+    """
+    printer = _printer(printer)
+    with open_db(database_url, auth_token=auth_token) as db:
+        rows = db.execute(
+            """SELECT s.id, s.created_at, ps.duration_s
+               FROM part_slices ps
+               JOIN print_submission_parts p ON p.id = ps.part_id
+               JOIN print_submissions s ON s.id = p.submission_id
+               WHERE ps.status = 'completed'
+                 AND ps.printer_model_key = ?
+                 AND (
+                     SELECT count(*)
+                     FROM print_submission_parts p2
+                     WHERE p2.submission_id = s.id
+                 ) = 1""",
+            (printer,),
+        ).fetchall()
+    jobs = (
+        QueuedJob(str(job_id), datetime.fromisoformat(created), 0, duration)
+        for job_id, created, duration in rows
+    )
+    return eligible_jobs(jobs, shifts, now=now, policy=policy)
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description="Slice queued PrintHive submissions")
+    parser.add_argument("--printer", default="prusa-core-one-plus")
+    parser.add_argument(
+        "--eligible",
+        action="store_true",
+        help="evaluate completed jobs instead of slicing",
+    )
+    parser.add_argument("--shift-start", help="ISO 8601 shift start with timezone")
+    parser.add_argument("--shift-end", help="ISO 8601 shift end with timezone")
+    parser.add_argument(
+        "--now", help="ISO 8601 evaluation time with timezone (default: now)"
+    )
+    parser.add_argument(
+        "--aging-per-hour", type=float, help="priority points per waiting hour"
+    )
+    parser.add_argument(
+        "--once", action="store_true", help="process at most one job and exit"
+    )
+    parser.add_argument("--poll-seconds", type=float, default=5.0)
+    args = parser.parse_args(argv)
+    if not math.isfinite(args.poll_seconds) or args.poll_seconds <= 0:
+        parser.error("--poll-seconds must be positive and finite")
+    load_dotenv(Path(__file__).resolve().parents[2] / ".env")
+    try:
+        database_url, auth_token = get_database_config()
+    except RuntimeError as exc:
+        parser.error(str(exc))
+    try:
+        printer = _printer(args.printer)
+    except ValueError as exc:
+        parser.error(str(exc))
+    if args.eligible:
+        if not (args.shift_start and args.shift_end) or args.aging_per_hour is None:
+            parser.error(
+                "--eligible requires --shift-start, --shift-end and --aging-per-hour"
+            )
+        try:
+            shift_start = _parse_aware_timestamp(args.shift_start)
+            shift_end = _parse_aware_timestamp(args.shift_end)
+            now = (
+                _parse_aware_timestamp(args.now)
+                if args.now is not None
+                else datetime.now(UTC)
+            )
+            shift = StaffShift(shift_start, shift_end)
+            policy = PriorityPolicy(args.aging_per_hour)
+            for job in eligibility(
+                database_url,
+                printer,
+                [shift],
+                now=now,
+                policy=policy,
+                auth_token=auth_token,
+            ):
+                print(f"{job.job_id} {job.duration_s:g}")
+        except ValueError as exc:
+            parser.error(str(exc))
+        return
+    if not find_orca_slicer():
+        parser.error("Orca Slicer CLI not found; set PRINTHIVE_ORCA_SLICER")
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
+    while True:
+        job_id = process_one(database_url, printer, auth_token=auth_token)
+        if args.once:
+            return
+        if job_id is None:
+            time.sleep(args.poll_seconds)
+
+
+if __name__ == "__main__":
+    main()
