@@ -9,14 +9,17 @@ import {
   createDb,
   dispatchBatches,
   dispatchBatchItems,
-  emailVerificationCodes,
+  hiveWhitelist,
+  memberEmails,
+  memberIdentities,
+  memberLinks,
+  members,
+  memberSessions,
   partSlices,
   printers,
   printSubmissionParts,
   printSubmissions,
-  sessions,
   staffShifts,
-  users,
   type PrintHiveDb,
 } from '../src/db';
 
@@ -40,9 +43,10 @@ afterAll(() => {
 });
 
 describe('Drizzle + Turso schema', () => {
-  test('supports passwordless email + Purdue Hackers ID users, slices, batches, and cascade delete', async () => {
-    const emailUserId = crypto.randomUUID();
-    const staffUserId = crypto.randomUUID();
+  test('supports whitelist, HIVE email + Purdue Hackers ID auth, legacy print linking, slices, batches, and cascade delete', async () => {
+    const hiveMemberId = crypto.randomUUID();
+    const phIdMemberId = crypto.randomUUID();
+    const phIdSubject = 'ph-id-uuid-1234';
     const submissionId = crypto.randomUUID();
     const partId = crypto.randomUUID();
     const sliceCoreOneId = crypto.randomUUID();
@@ -50,44 +54,94 @@ describe('Drizzle + Turso schema', () => {
     const printerId = 'prusa-core-one-plus-1';
     const batchId = crypto.randomUUID();
 
-    await db.insert(users).values([
+    await db.insert(hiveWhitelist).values({ email: 'student@purdue.edu' });
+
+    await db.insert(members).values([
+      { id: hiveMemberId, contactEmail: 'student@purdue.edu' },
+      { id: phIdMemberId },
+    ]);
+
+    await db.insert(memberIdentities).values([
       {
-        id: emailUserId,
-        email: 'student@purdue.edu',
-        role: 'student',
-        emailVerifiedAt: '2026-12-07T12:00:00.000Z',
+        provider: 'hive',
+        subject: 'student@purdue.edu',
+        memberId: hiveMemberId,
+        verifiedEmail: 'student@purdue.edu',
       },
       {
-        id: staffUserId,
-        phIdUuid: 'ph-id-uuid-1234',
+        provider: 'purduehackers',
+        subject: phIdSubject,
+        memberId: phIdMemberId,
         displayName: 'Hive Attendant',
-        role: 'staff',
       },
     ]);
 
-    await db.insert(emailVerificationCodes).values({
-      id: crypto.randomUUID(),
+    await db.insert(memberEmails).values({
       email: 'student@purdue.edu',
-      codeHash: 'a'.repeat(64),
-      expiresAt: '2026-12-07T12:15:00.000Z',
+      memberId: hiveMemberId,
     });
 
-    await db.insert(sessions).values({
-      id: crypto.randomUUID(),
-      userId: staffUserId,
-      authMethod: 'purdue_hackers_id',
-      tokenHash: 'b'.repeat(64),
-      expiresAt: '2026-12-14T12:00:00.000Z',
-    });
+    await db.insert(memberLinks).values([
+      {
+        tokenHash: 'a'.repeat(64),
+        email: 'student@purdue.edu',
+        memberId: null,
+        expiresAt: '2026-12-07T12:15:00.000Z',
+      },
+      {
+        tokenHash: 'b'.repeat(64),
+        email: 'student@purdue.edu',
+        memberId: phIdMemberId,
+        expiresAt: '2026-12-07T12:15:00.000Z',
+      },
+    ]);
+
+    await db.insert(memberSessions).values([
+      {
+        tokenHash: 'c'.repeat(64),
+        provider: 'hive',
+        subject: 'student@purdue.edu',
+        organizer: false,
+        expiresAt: '2026-12-14T12:00:00.000Z',
+      },
+      {
+        tokenHash: 'd'.repeat(64),
+        provider: 'purduehackers',
+        subject: phIdSubject,
+        organizer: true,
+        expiresAt: '2026-12-14T12:00:00.000Z',
+      },
+    ]);
 
     await db.insert(printSubmissions).values({
       id: submissionId,
-      userId: emailUserId,
+      memberId: hiveMemberId,
       title: 'Drone mount',
       email: 'student@purdue.edu',
       notes: 'Use supports on overhang',
-      requestHash: 'c'.repeat(64),
+      requestHash: 'e'.repeat(64),
     });
+
+    // Simulate linking the legacy HIVE email account into the Purdue Hackers ID member
+    await db
+      .update(memberIdentities)
+      .set({ memberId: phIdMemberId })
+      .where(eq(memberIdentities.memberId, hiveMemberId));
+    await db
+      .update(memberEmails)
+      .set({ memberId: phIdMemberId })
+      .where(eq(memberEmails.memberId, hiveMemberId));
+    await db
+      .update(printSubmissions)
+      .set({ memberId: phIdMemberId })
+      .where(eq(printSubmissions.memberId, hiveMemberId));
+    await db.delete(members).where(eq(members.id, hiveMemberId));
+
+    const [linkedSub] = await db
+      .select()
+      .from(printSubmissions)
+      .where(eq(printSubmissions.id, submissionId));
+    expect(linkedSub?.memberId).toBe(phIdMemberId);
 
     await db.insert(printSubmissionParts).values({
       id: partId,
@@ -95,7 +149,7 @@ describe('Drizzle + Turso schema', () => {
       position: 0,
       filename: 'mount.stl',
       fileSizeBytes: 11,
-      fileSha256: 'd'.repeat(64),
+      fileSha256: 'f'.repeat(64),
       model: Buffer.from('solid mount'),
       profile: 'standard',
       material: 'PLA',
@@ -116,7 +170,7 @@ describe('Drizzle + Turso schema', () => {
         printerModelKey: 'prusa-core-one-plus',
         status: 'completed',
         gcode: Buffer.from(';CORE_ONE_GCODE'),
-        gcodeSha256: 'e'.repeat(64),
+        gcodeSha256: '1'.repeat(64),
         durationS: 1800,
         filamentMm: 4200,
         footprintMinX: 0,
@@ -131,7 +185,7 @@ describe('Drizzle + Turso schema', () => {
         printerModelKey: 'bambu-h2d-pro',
         status: 'completed',
         gcode: Buffer.from(';H2D_GCODE'),
-        gcodeSha256: 'f'.repeat(64),
+        gcodeSha256: '2'.repeat(64),
         durationS: 1500,
         filamentMm: 4100,
       },
@@ -161,7 +215,7 @@ describe('Drizzle + Turso schema', () => {
       loadedMaterial: 'PLA',
       loadedColor: 'black',
       bedClear: true,
-      bedClearedBy: staffUserId,
+      bedClearedBy: phIdMemberId,
       bedClearedAt: '2026-12-07T12:05:00.000Z',
     });
 
@@ -175,7 +229,7 @@ describe('Drizzle + Turso schema', () => {
       state: 'ready',
       durationS: 1800,
       mergedGcode: Buffer.from(';MERGED'),
-      mergedGcodeSha256: '1'.repeat(64),
+      mergedGcodeSha256: '3'.repeat(64),
       submittedAt: '2026-12-07T12:00:00.000Z',
     });
 
@@ -191,7 +245,7 @@ describe('Drizzle + Turso schema', () => {
 
     await db.insert(staffShifts).values({
       id: crypto.randomUUID(),
-      staffUserId,
+      staffMemberId: phIdMemberId,
       staffName: 'Hive Attendant',
       startsAt: '2026-12-07T13:00:00.000Z',
       endsAt: '2026-12-07T17:00:00.000Z',

@@ -1,6 +1,7 @@
 import { sql } from 'drizzle-orm';
 import {
   blob,
+  foreignKey,
   index,
   integer,
   primaryKey,
@@ -12,54 +13,84 @@ import {
 
 const utcNow = sql`(strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))`;
 
-export const users = sqliteTable('users', {
+export const members = sqliteTable('members', {
   id: text('id').primaryKey(),
-  email: text('email').unique(),
-  phIdUuid: text('ph_id_uuid').unique(),
-  displayName: text('display_name'),
-  role: text('role', { enum: ['student', 'staff', 'admin'] })
-    .notNull()
-    .default('student'),
-  emailVerifiedAt: text('email_verified_at'),
+  contactEmail: text('contact_email'),
   createdAt: text('created_at').notNull().default(utcNow),
   updatedAt: text('updated_at').notNull().default(utcNow),
 });
 
-export const emailVerificationCodes = sqliteTable(
-  'email_verification_codes',
+export const memberIdentities = sqliteTable(
+  'member_identities',
   {
-    id: text('id').primaryKey(),
-    email: text('email').notNull(),
-    codeHash: text('code_hash').notNull(),
-    expiresAt: text('expires_at').notNull(),
-    consumedAt: text('consumed_at'),
-    createdAt: text('created_at').notNull().default(utcNow),
+    provider: text('provider', { enum: ['hive', 'purduehackers'] }).notNull(),
+    subject: text('subject').notNull(),
+    memberId: text('member_id')
+      .notNull()
+      .references(() => members.id, { onDelete: 'cascade' }),
+    displayName: text('display_name'),
+    verifiedEmail: text('verified_email'),
   },
   (table) => [
-    index('email_verification_codes_email_expires_idx').on(table.email, table.expiresAt),
+    primaryKey({ columns: [table.provider, table.subject] }),
+    index('member_identities_member_idx').on(table.memberId),
   ],
 );
 
-export const sessions = sqliteTable(
-  'sessions',
+export const memberEmails = sqliteTable(
+  'member_emails',
   {
-    id: text('id').primaryKey(),
-    userId: text('user_id')
+    email: text('email').primaryKey(),
+    memberId: text('member_id')
       .notNull()
-      .references(() => users.id, { onDelete: 'cascade' }),
-    authMethod: text('auth_method', { enum: ['email', 'purdue_hackers_id'] }).notNull(),
-    tokenHash: text('token_hash').notNull().unique(),
+      .references(() => members.id, { onDelete: 'cascade' }),
+  },
+  (table) => [index('member_emails_member_idx').on(table.memberId)],
+);
+
+export const hiveWhitelist = sqliteTable('hive_whitelist', {
+  email: text('email').primaryKey(),
+  addedAt: text('added_at').notNull().default(utcNow),
+});
+
+export const memberLinks = sqliteTable(
+  'member_links',
+  {
+    tokenHash: text('token_hash').primaryKey(),
+    email: text('email').notNull(),
+    memberId: text('member_id').references(() => members.id, { onDelete: 'cascade' }),
     expiresAt: text('expires_at').notNull(),
     createdAt: text('created_at').notNull().default(utcNow),
   },
-  (table) => [index('sessions_user_id_idx').on(table.userId)],
+  (table) => [index('member_links_expiry_idx').on(table.expiresAt)],
+);
+
+export const memberSessions = sqliteTable(
+  'member_sessions',
+  {
+    tokenHash: text('token_hash').primaryKey(),
+    provider: text('provider', { enum: ['hive', 'purduehackers'] }).notNull(),
+    subject: text('subject').notNull(),
+    organizer: integer('organizer', { mode: 'boolean' }).notNull().default(false),
+    expiresAt: text('expires_at').notNull(),
+    createdAt: text('created_at').notNull().default(utcNow),
+  },
+  (table) => [
+    foreignKey({
+      columns: [table.provider, table.subject],
+      foreignColumns: [memberIdentities.provider, memberIdentities.subject],
+      name: 'member_sessions_identity_fk',
+    }).onDelete('cascade'),
+    index('member_sessions_expiry_idx').on(table.expiresAt),
+    index('member_sessions_identity_idx').on(table.provider, table.subject),
+  ],
 );
 
 export const printSubmissions = sqliteTable(
   'print_submissions',
   {
     id: text('id').primaryKey(),
-    userId: text('user_id').references(() => users.id, { onDelete: 'set null' }),
+    memberId: text('member_id').references(() => members.id, { onDelete: 'set null' }),
     title: text('title').notNull(),
     email: text('email').notNull(),
     notes: text('notes').notNull().default(''),
@@ -75,7 +106,7 @@ export const printSubmissions = sqliteTable(
     updatedAt: text('updated_at').notNull().default(utcNow),
   },
   (table) => [
-    index('print_submissions_user_id_idx').on(table.userId),
+    index('print_submissions_member_id_idx').on(table.memberId, table.createdAt),
     index('print_submissions_email_idx').on(table.email),
     index('print_submissions_status_idx').on(table.status),
     index('print_submissions_created_at_idx').on(table.createdAt),
@@ -173,7 +204,7 @@ export const printers = sqliteTable(
       .notNull()
       .default('available'),
     bedClear: integer('bed_clear', { mode: 'boolean' }).notNull().default(false),
-    bedClearedBy: text('bed_cleared_by').references(() => users.id, { onDelete: 'set null' }),
+    bedClearedBy: text('bed_cleared_by').references(() => members.id, { onDelete: 'set null' }),
     bedClearedAt: text('bed_cleared_at'),
     activeBatchId: text('active_batch_id'),
     nozzleTempC: real('nozzle_temp_c'),
@@ -244,7 +275,7 @@ export const staffShifts = sqliteTable(
   'staff_shifts',
   {
     id: text('id').primaryKey(),
-    staffUserId: text('staff_user_id').references(() => users.id, { onDelete: 'set null' }),
+    staffMemberId: text('staff_member_id').references(() => members.id, { onDelete: 'set null' }),
     staffName: text('staff_name'),
     startsAt: text('starts_at').notNull(),
     endsAt: text('ends_at').notNull(),
@@ -254,12 +285,18 @@ export const staffShifts = sqliteTable(
   (table) => [index('staff_shifts_window_idx').on(table.startsAt, table.endsAt)],
 );
 
-export type User = typeof users.$inferSelect;
-export type NewUser = typeof users.$inferInsert;
-export type EmailVerificationCode = typeof emailVerificationCodes.$inferSelect;
-export type NewEmailVerificationCode = typeof emailVerificationCodes.$inferInsert;
-export type Session = typeof sessions.$inferSelect;
-export type NewSession = typeof sessions.$inferInsert;
+export type Member = typeof members.$inferSelect;
+export type NewMember = typeof members.$inferInsert;
+export type MemberIdentity = typeof memberIdentities.$inferSelect;
+export type NewMemberIdentity = typeof memberIdentities.$inferInsert;
+export type MemberEmail = typeof memberEmails.$inferSelect;
+export type NewMemberEmail = typeof memberEmails.$inferInsert;
+export type HiveWhitelistEntry = typeof hiveWhitelist.$inferSelect;
+export type NewHiveWhitelistEntry = typeof hiveWhitelist.$inferInsert;
+export type MemberLink = typeof memberLinks.$inferSelect;
+export type NewMemberLink = typeof memberLinks.$inferInsert;
+export type MemberSession = typeof memberSessions.$inferSelect;
+export type NewMemberSession = typeof memberSessions.$inferInsert;
 export type PrintSubmission = typeof printSubmissions.$inferSelect;
 export type NewPrintSubmission = typeof printSubmissions.$inferInsert;
 export type PrintSubmissionPart = typeof printSubmissionParts.$inferSelect;
