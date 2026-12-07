@@ -282,6 +282,7 @@ def slice_part_for_printer(
         if filament_mm is None or not math.isfinite(filament_mm) or filament_mm < 0:
             raise UnsupportedJob("Slicer did not produce a valid filament estimate")
 
+        min_x, min_y, max_x, max_y = parsed.footprint
         now_iso = _utc_iso()
         gcode_sha = sha256(gcode).hexdigest()
         existing = db.execute(
@@ -309,10 +310,10 @@ def slice_part_for_printer(
                     gcode_sha,
                     float(duration),
                     float(filament_mm),
-                    parsed.footprint.min_x,
-                    parsed.footprint.min_y,
-                    parsed.footprint.max_x,
-                    parsed.footprint.max_y,
+                    min_x,
+                    min_y,
+                    max_x,
+                    max_y,
                     parsed.layer_count,
                     now_iso,
                     existing[0],
@@ -333,10 +334,10 @@ def slice_part_for_printer(
                     gcode_sha,
                     float(duration),
                     float(filament_mm),
-                    parsed.footprint.min_x,
-                    parsed.footprint.min_y,
-                    parsed.footprint.max_x,
-                    parsed.footprint.max_y,
+                    min_x,
+                    min_y,
+                    max_x,
+                    max_y,
                     parsed.layer_count,
                     now_iso,
                     now_iso,
