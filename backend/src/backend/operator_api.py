@@ -220,6 +220,21 @@ class PrinterCameraRequest(BaseModel):
     camera_stream_url: str | None = Field(default=None, max_length=500)
 
 
+class BambuCloudLoginRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    email: Annotated[str, StringConstraints(min_length=3, max_length=254)]
+    password: str | None = Field(default=None, max_length=500)
+    code: str | None = Field(default=None, max_length=32)
+    region: Literal["us", "global", "cn"] = "us"
+    request_code: bool = False
+
+
+class BambuCloudDevicesRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    access_token: Annotated[str, StringConstraints(min_length=1, max_length=4000)]
+    region: Literal["us", "global", "cn"] = "us"
+
+
 _PRINTER_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._+-]{0,63}$")
 
 
@@ -1537,6 +1552,65 @@ def printer_camera_snapshot(
         media_type=frame.content_type,
         headers={"Cache-Control": "no-store"},
     )
+
+
+@router.post("/operator/bambu-cloud/login")
+def bambu_cloud_login(
+    payload: BambuCloudLoginRequest,
+    _: Annotated[dict[str, Any], Depends(mutation_operator)],
+) -> dict[str, Any]:
+    from .printers import (
+        BambuCloudClient,
+        PrinterAuthError,
+        PrinterConfigError,
+        PrinterUnavailableError,
+    )
+
+    try:
+        with BambuCloudClient(region=payload.region) as client:
+            if payload.request_code:
+                client.request_email_code(payload.email)
+                return {"status": "code_sent"}
+            res = client.login(
+                payload.email,
+                payload.password or "",
+                code=payload.code,
+            )
+            if res.get("status") == "authenticated":
+                devices = client.list_bind_devices(res["access_token"])
+                return {**res, "devices": devices}
+            return res
+    except PrinterConfigError as error:
+        raise HTTPException(422, str(error)) from error
+    except PrinterAuthError as error:
+        raise HTTPException(401, str(error)) from error
+    except PrinterUnavailableError as error:
+        raise HTTPException(502, str(error)) from error
+
+
+@router.post("/operator/bambu-cloud/devices")
+def bambu_cloud_devices(
+    payload: BambuCloudDevicesRequest,
+    _: Annotated[dict[str, Any], Depends(mutation_operator)],
+) -> dict[str, Any]:
+    from .printers import (
+        BambuCloudClient,
+        PrinterAuthError,
+        PrinterConfigError,
+        PrinterUnavailableError,
+    )
+
+    try:
+        with BambuCloudClient(region=payload.region) as client:
+            uid = client.get_uid(payload.access_token)
+            devices = client.list_bind_devices(payload.access_token)
+            return {"uid": uid, "devices": devices}
+    except PrinterConfigError as error:
+        raise HTTPException(422, str(error)) from error
+    except PrinterAuthError as error:
+        raise HTTPException(401, str(error)) from error
+    except PrinterUnavailableError as error:
+        raise HTTPException(502, str(error)) from error
 
 
 @router.post("/edge/printers/{printer_id}/telemetry")

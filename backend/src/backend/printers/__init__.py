@@ -7,6 +7,7 @@ import httpx
 from .bambu import (
     BambuAdapter,
     BambuCameraTransport,
+    BambuCloudClient,
     BambuFtpsTransport,
     BambuMqttTransport,
 )
@@ -77,6 +78,7 @@ __all__ = [
     "VALID_TRANSPORTS",
     "BambuAdapter",
     "BambuCameraTransport",
+    "BambuCloudClient",
     "BambuFtpsTransport",
     "BambuMqttTransport",
     "BasePrinterAdapter",

@@ -470,3 +470,83 @@ def test_operator_camera_config_redaction_and_snapshot_proxy(operator_db, monkey
         monkeypatch.setattr(printer_gateway, "fetch_printer_camera_snapshot", raise_unavail)
         snap_err = client.get("/api/operator/printers/prusa-core-one+/camera/snapshot")
         assert snap_err.status_code == 502
+
+
+def test_operator_bambu_cloud_connection_and_login_endpoints(operator_db, monkeypatch):
+    import backend.printers as printers_pkg
+
+    class StubCloudClient:
+        def __init__(self, *, region: str = "us") -> None:
+            self.region = region
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc) -> None:
+            pass
+
+        def request_email_code(self, email: str) -> None:
+            pass
+
+        def login(self, email: str, password: str = "", *, code: str | None = None):
+            if password == "2fa":
+                return {"status": "verification_required", "login_type": "verifyCode"}
+            return {"status": "authenticated", "access_token": "bambu-tok", "uid": "4242"}
+
+        def get_uid(self, access_token: str) -> str:
+            return "4242"
+
+        def list_bind_devices(self, access_token: str):
+            return [
+                {
+                    "serial": "01P00A0009",
+                    "name": "Lab H2D",
+                    "model": "H2D Pro",
+                    "online": True,
+                    "print_status": "IDLE",
+                }
+            ]
+
+    monkeypatch.setattr(printers_pkg, "BambuCloudClient", StubCloudClient)
+
+    with TestClient(create_app(), base_url="http://testserver") as client:
+        headers = _login(client)
+
+        tfa_resp = client.post(
+            "/api/operator/bambu-cloud/login",
+            headers=headers,
+            json={"email": "hive@purdue.edu", "password": "2fa", "region": "us"},
+        )
+        assert tfa_resp.status_code == 200
+        assert tfa_resp.json()["status"] == "verification_required"
+
+        login_resp = client.post(
+            "/api/operator/bambu-cloud/login",
+            headers=headers,
+            json={"email": "hive@purdue.edu", "code": "654321", "region": "us"},
+        )
+        assert login_resp.status_code == 200
+        assert login_resp.json()["uid"] == "4242"
+        assert login_resp.json()["devices"][0]["serial"] == "01P00A0009"
+
+        devices_resp = client.post(
+            "/api/operator/bambu-cloud/devices",
+            headers=headers,
+            json={"access_token": "bambu-tok", "region": "us"},
+        )
+        assert devices_resp.status_code == 200
+        assert devices_resp.json()["uid"] == "4242"
+
+        saved = client.put(
+            "/api/operator/printers/bambu-h2d-pro/connection",
+            headers=headers,
+            json={
+                "provider": "bambu",
+                "transport": "direct",
+                "config": {"mode": "cloud", "region": "us", "serial": "01P00A0009"},
+                "credentials": {"uid": "4242", "access_token": "bambu-tok"},
+            },
+        )
+        assert saved.status_code == 200
+        assert saved.json()["credential_keys"] == ["access_token", "uid"]
+        assert "bambu-tok" not in json.dumps(saved.json())

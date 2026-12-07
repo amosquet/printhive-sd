@@ -13,9 +13,10 @@ import threading
 from collections.abc import Iterator
 from contextlib import contextmanager, suppress
 from pathlib import PurePosixPath
-from typing import Any, Protocol
-from urllib.parse import quote
+from typing import Any, Literal, Protocol, Self
+from urllib.parse import quote, urlparse
 
+import httpx
 import paho.mqtt.client as mqtt
 
 from .base import (
@@ -53,6 +54,171 @@ _BAMBU_STATE_MAP: dict[str, PrinterState] = {
 
 # MQTT v3.1.1 (4, 5) and v5 (134, 135) auth-failure reason codes.
 _MQTT_AUTH_FAILURE_CODES = frozenset({4, 5, 134, 135})
+
+BAMBU_CLOUD_MQTT_HOSTS: dict[str, str] = {
+    "us": "us.mqtt.bambulab.com",
+    "global": "us.mqtt.bambulab.com",
+    "cn": "cn.mqtt.bambulab.com",
+}
+BAMBU_CLOUD_API_URLS: dict[str, str] = {
+    "us": "https://api.bambulab.com",
+    "global": "https://api.bambulab.com",
+    "cn": "https://api.bambulab.cn",
+}
+_CLOUD_USER_AGENT = "bambu_network_agent/01.09.05.01"
+
+
+def _normalize_cloud_username(raw_uid: str) -> str:
+    cleaned = raw_uid.strip()
+    if not cleaned:
+        raise PrinterConfigError("Bambu Cloud uid is required.")
+    return cleaned if cleaned.startswith("u_") else f"u_{cleaned}"
+
+
+class BambuCloudClient:
+    """REST client for Bambu Lab Cloud authentication and bound device discovery."""
+
+    def __init__(
+        self,
+        *,
+        region: str = "us",
+        base_url: str | None = None,
+        timeout_s: float = 15.0,
+        transport: httpx.BaseTransport | None = None,
+    ) -> None:
+        norm_region = (region or "us").strip().lower()
+        if norm_region not in BAMBU_CLOUD_API_URLS:
+            raise PrinterConfigError(f"Unsupported Bambu Cloud region: {region!r}")
+        resolved_base = (base_url or BAMBU_CLOUD_API_URLS[norm_region]).strip().rstrip("/")
+        self._client = httpx.Client(
+            base_url=resolved_base,
+            headers={"User-Agent": _CLOUD_USER_AGENT},
+            timeout=timeout_s,
+            transport=transport,
+        )
+
+    def close(self) -> None:
+        self._client.close()
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
+    def _request(self, method: str, path: str, **kwargs: Any) -> dict[str, Any]:
+        try:
+            resp = self._client.request(method, path, **kwargs)
+        except httpx.TransportError as exc:
+            raise PrinterUnavailableError(f"Bambu Cloud unreachable: {exc}") from exc
+        if resp.status_code in (401, 403):
+            raise PrinterAuthError(f"Bambu Cloud rejected credentials ({resp.status_code}).")
+        if resp.status_code >= 500:
+            raise PrinterUnavailableError(f"Bambu Cloud server error ({resp.status_code}).")
+        if resp.status_code >= 400:
+            raise PrinterAuthError(f"Bambu Cloud request failed ({resp.status_code}).")
+        try:
+            data = resp.json()
+        except ValueError as exc:
+            raise PrinterUnavailableError("Bambu Cloud returned invalid JSON.") from exc
+        if not isinstance(data, dict):
+            raise PrinterUnavailableError("Bambu Cloud returned unexpected payload.")
+        return data
+
+    def request_email_code(self, email: str) -> None:
+        """Trigger a verification code email for 2FA/codeLogin."""
+        cleaned = _non_empty_str(email)
+        if not cleaned:
+            raise PrinterConfigError("Bambu Cloud email is required.")
+        self._request(
+            "POST",
+            "/v1/user-service/user/sendemail/code",
+            json={"email": cleaned, "type": "codeLogin"},
+        )
+
+    def get_uid(self, access_token: str) -> str:
+        """Fetch the numeric Bambu Cloud user ID (``uid``) for ``access_token``."""
+        token = _non_empty_str(access_token)
+        if not token:
+            raise PrinterConfigError("Bambu Cloud access_token is required.")
+        data = self._request(
+            "GET",
+            "/v1/design-user-service/my/preference",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        uid = data.get("uid")
+        if uid is None or str(uid).strip() == "":
+            raise PrinterAuthError("Bambu Cloud preference response did not include uid.")
+        return str(uid).strip()
+
+    def login(
+        self,
+        email: str,
+        password: str = "",
+        *,
+        code: str | None = None,
+    ) -> dict[str, Any]:
+        """Authenticate with Bambu Cloud via password or emailed verification code."""
+        cleaned_email = _non_empty_str(email)
+        if not cleaned_email:
+            raise PrinterConfigError("Bambu Cloud email is required.")
+        cleaned_code = _non_empty_str(code)
+        if cleaned_code:
+            payload: dict[str, Any] = {"account": cleaned_email, "code": cleaned_code}
+        else:
+            cleaned_pw = _non_empty_str(password)
+            if not cleaned_pw:
+                raise PrinterConfigError("Bambu Cloud password or verification code is required.")
+            payload = {"account": cleaned_email, "password": cleaned_pw}
+
+        data = self._request("POST", "/v1/user-service/user/login", json=payload)
+        token = _non_empty_str(data.get("accessToken"))
+        if not token:
+            login_type = _non_empty_str(data.get("loginType")) or "verifyCode"
+            if login_type in ("verifyCode", "tfa") or data.get("tfaKey"):
+                return {"status": "verification_required", "login_type": login_type}
+            raise PrinterAuthError("Bambu Cloud login did not return an accessToken.")
+
+        uid = data.get("uid")
+        resolved_uid = str(uid).strip() if uid is not None and str(uid).strip() else self.get_uid(token)
+        return {
+            "status": "authenticated",
+            "access_token": token,
+            "uid": resolved_uid,
+        }
+
+    def list_bind_devices(self, access_token: str) -> list[dict[str, Any]]:
+        """List printers bound to the authenticated Bambu Cloud account."""
+        token = _non_empty_str(access_token)
+        if not token:
+            raise PrinterConfigError("Bambu Cloud access_token is required.")
+        data = self._request(
+            "GET",
+            "/v1/iot-service/api/user/bind",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        raw_devices = data.get("devices")
+        if not isinstance(raw_devices, list):
+            return []
+        devices: list[dict[str, Any]] = []
+        for item in raw_devices:
+            if not isinstance(item, dict):
+                continue
+            serial = _non_empty_str(item.get("dev_id"))
+            if not serial:
+                continue
+            devices.append(
+                {
+                    "serial": serial,
+                    "name": _non_empty_str(item.get("name")) or serial,
+                    "model": _non_empty_str(item.get("dev_model_name"))
+                    or _non_empty_str(item.get("dev_product_name"))
+                    or "Bambu Lab",
+                    "online": bool(item.get("online", False)),
+                    "print_status": _non_empty_str(item.get("print_status")),
+                }
+            )
+        return devices
 
 
 class BambuMqttTransport(Protocol):
@@ -517,6 +683,8 @@ class BambuAdapter(BasePrinterAdapter):
         serial: str,
         username: str,
         access_code: str,
+        mode: Literal["lan", "cloud"] = "lan",
+        ftps_host: str | None = None,
         mqtt_port: int = 8883,
         ftps_port: int = 990,
         tls_verify: bool = False,
@@ -535,6 +703,8 @@ class BambuAdapter(BasePrinterAdapter):
         self._serial = serial
         self._username = username
         self._access_code = access_code
+        self._mode: Literal["lan", "cloud"] = mode
+        self._ftps_host = ftps_host if mode == "cloud" else host
         self._mqtt_port = mqtt_port
         self._ftps_port = ftps_port
         self._tls_verify = tls_verify
@@ -559,11 +729,19 @@ class BambuAdapter(BasePrinterAdapter):
         camera_transport: BambuCameraTransport | None = None,
     ) -> BambuAdapter:
         """Construct a ``BambuAdapter`` from a ``PrinterConnectionSpec``."""
-        host = require_str(spec.config, "host", "Bambu printer host")
+        raw_mode = spec.config.get("mode", "lan")
+        mode_str = (
+            raw_mode.strip().lower()
+            if isinstance(raw_mode, str) and raw_mode.strip()
+            else "lan"
+        )
+        if mode_str not in ("lan", "cloud"):
+            raise PrinterConfigError(f"Unsupported Bambu mode: {raw_mode!r}")
+        mode: Literal["lan", "cloud"] = "cloud" if mode_str == "cloud" else "lan"
+
         serial = require_str(spec.config, "serial", "Bambu printer serial")
         mqtt_port = _parse_port(spec.config.get("mqtt_port"), 8883, "Bambu mqtt_port")
         ftps_port = _parse_port(spec.config.get("ftps_port"), 990, "Bambu ftps_port")
-        tls_verify = bool(spec.config.get("tls_verify", False))
         upload_dir = _non_empty_str(spec.config.get("upload_dir")) or "/cache"
         use_ams = bool(spec.config.get("use_ams", False))
         bed_leveling = bool(spec.config.get("bed_leveling", True))
@@ -576,11 +754,12 @@ class BambuAdapter(BasePrinterAdapter):
         elif raw_camera_url is not None and not isinstance(raw_camera_url, str):
             raise PrinterConfigError("Bambu camera_url must be a string.")
 
-        raw_cam_proto = spec.config.get("camera_protocol", "lan_jpeg")
+        default_cam_proto = "none" if mode == "cloud" else "lan_jpeg"
+        raw_cam_proto = spec.config.get("camera_protocol", default_cam_proto)
         camera_protocol = (
             raw_cam_proto.strip().lower()
             if isinstance(raw_cam_proto, str) and raw_cam_proto.strip()
-            else "lan_jpeg"
+            else default_cam_proto
         )
         if camera_protocol not in ("lan_jpeg", "rtsps", "none"):
             raise PrinterConfigError(f"Unsupported Bambu camera_protocol: {camera_protocol!r}")
@@ -589,18 +768,50 @@ class BambuAdapter(BasePrinterAdapter):
             spec.config.get("camera_port"), default_cam_port, "Bambu camera_port"
         )
 
-        username = _non_empty_str(spec.credentials.get("username")) or "bblp"
-        access_code = _non_empty_str(spec.credentials.get("access_code")) or _non_empty_str(
-            spec.credentials.get("password")
-        )
-        if not access_code:
-            raise PrinterConfigError("Bambu access_code is required.")
+        ftps_host: str | None = None
+        if mode == "cloud":
+            region = (_non_empty_str(spec.config.get("region")) or "us").lower()
+            if region not in BAMBU_CLOUD_MQTT_HOSTS:
+                raise PrinterConfigError(f"Unsupported Bambu Cloud region: {region!r}")
+            host = (
+                _non_empty_str(spec.config.get("mqtt_host"))
+                or _non_empty_str(spec.config.get("host"))
+                or BAMBU_CLOUD_MQTT_HOSTS[region]
+            )
+            tls_verify = bool(spec.config.get("tls_verify", True))
+            ftps_host = _non_empty_str(spec.config.get("ftps_host"))
+            raw_uid = (
+                _non_empty_str(spec.credentials.get("uid"))
+                or _non_empty_str(spec.config.get("uid"))
+                or _non_empty_str(spec.credentials.get("username"))
+            )
+            if not raw_uid:
+                raise PrinterConfigError("Bambu Cloud uid is required.")
+            username = _normalize_cloud_username(raw_uid)
+            access_code = (
+                _non_empty_str(spec.credentials.get("access_token"))
+                or _non_empty_str(spec.credentials.get("token"))
+                or _non_empty_str(spec.credentials.get("access_code"))
+            )
+            if not access_code:
+                raise PrinterConfigError("Bambu Cloud access_token is required.")
+        else:
+            host = require_str(spec.config, "host", "Bambu printer host")
+            tls_verify = bool(spec.config.get("tls_verify", False))
+            username = _non_empty_str(spec.credentials.get("username")) or "bblp"
+            access_code = _non_empty_str(spec.credentials.get("access_code")) or _non_empty_str(
+                spec.credentials.get("password")
+            )
+            if not access_code:
+                raise PrinterConfigError("Bambu access_code is required.")
 
         return cls(
             host=host,
             serial=serial,
             username=username,
             access_code=access_code,
+            mode=mode,
+            ftps_host=ftps_host,
             mqtt_port=mqtt_port,
             ftps_port=ftps_port,
             tls_verify=tls_verify,
@@ -695,9 +906,14 @@ class BambuAdapter(BasePrinterAdapter):
         start_print: bool = False,
     ) -> UploadResult:
         """Upload a ``.gcode`` or ``.3mf`` file via FTPS and optionally start printing."""
+        if not self._ftps_host:
+            raise PrinterCommandError(
+                "Direct FTPS upload is not supported in Bambu Cloud mode; pass a hosted "
+                "file_url via send_command('start', {'file_url': ...}) or use LAN mode."
+            )
         remote_path = _normalize_remote_path(self._upload_dir, filename)
         self._ftps.upload_file(
-            host=self._host,
+            host=self._ftps_host,
             port=self._ftps_port,
             username=self._username,
             password=self._access_code,
@@ -729,6 +945,32 @@ class BambuAdapter(BasePrinterAdapter):
         data = payload or {}
 
         if cmd == "start":
+            file_url = _non_empty_str(data.get("file_url")) or _non_empty_str(data.get("url"))
+            if file_url and urlparse(file_url).scheme.lower() in ("http", "https"):
+                subtask_name = (
+                    _non_empty_str(data.get("filename"))
+                    or PurePosixPath(urlparse(file_url).path).name
+                    or "print.gcode.3mf"
+                )
+                param = _non_empty_str(data.get("param")) or "Metadata/plate_1.gcode"
+                self._publish(
+                    {
+                        "print": {
+                            "command": "project_file",
+                            "param": param,
+                            "url": file_url,
+                            "subtask_name": subtask_name,
+                            "bed_leveling": self._bed_leveling,
+                            "flow_cali": False,
+                            "vibration_cali": False,
+                            "layer_inspect": False,
+                            "use_ams": self._use_ams,
+                            "sequence_id": "0",
+                        }
+                    }
+                )
+                return
+
             if "gcode" in data and "filename" in data:
                 gcode_bytes = _decode_gcode_payload(data["gcode"])
                 filename = _non_empty_str(data.get("filename"))

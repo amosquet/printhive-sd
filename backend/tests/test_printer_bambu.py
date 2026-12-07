@@ -476,3 +476,157 @@ def test_bambu_camera_snapshot_lan_jpeg_and_protocol_modes() -> None:
     )
     with pytest.raises(PrinterConfigError):
         BambuAdapter.from_spec(bad_proto)
+
+
+def test_bambu_cloud_adapter_config_telemetry_commands_and_errors() -> None:
+    from backend.printers.bambu import BambuCloudClient
+
+    # Cloud mode defaults to region MQTT broker, tls_verify=True, u_ prefix, camera_protocol=none
+    spec_us = PrinterConnectionSpec(
+        printer_id="bambu-cloud-1",
+        provider="bambu",
+        config={"mode": "cloud", "region": "us", "serial": "01P00A0001"},
+        credentials={"uid": "1234567", "access_token": "cloud-jwt-token"},
+    )
+    mqtt_fake = FakeMqttTransport(
+        status_report={
+            "print": {
+                "gcode_state": "RUNNING",
+                "mc_percent": 75,
+                "nozzle_temper": 220.5,
+                "bed_temper": 60.0,
+                "mc_remaining_time": 10,
+                "subtask_name": "benchy.3mf",
+            }
+        }
+    )
+    with BambuAdapter.from_spec(spec_us, mqtt_transport=mqtt_fake) as adapter:
+        tel = adapter.fetch_telemetry()
+        assert tel.state == "printing"
+        assert tel.progress_pct == 75.0
+        assert tel.time_remaining_s == 600.0
+        assert tel.current_file == "benchy.3mf"
+        assert mqtt_fake.status_calls[0]["host"] == "us.mqtt.bambulab.com"
+        assert mqtt_fake.status_calls[0]["username"] == "u_1234567"
+        assert mqtt_fake.status_calls[0]["password"] == "cloud-jwt-token"
+        assert mqtt_fake.status_calls[0]["tls_verify"] is True
+
+        # Start with hosted HTTPS file_url
+        adapter.send_command(
+            "start",
+            {"file_url": "https://cdn.example/models/benchy.gcode.3mf"},
+        )
+        assert mqtt_fake.published_commands[-1]["payload"]["print"]["command"] == "project_file"
+        assert (
+            mqtt_fake.published_commands[-1]["payload"]["print"]["url"]
+            == "https://cdn.example/models/benchy.gcode.3mf"
+        )
+
+        adapter.send_command("pause")
+        assert mqtt_fake.published_commands[-1]["payload"]["print"]["command"] == "pause"
+
+        # Direct FTPS upload rejected in cloud mode without ftps_host
+        with pytest.raises(PrinterCommandError):
+            adapter.upload_gcode("benchy.gcode", b"G28\n")
+
+        # Default camera in cloud mode returns None
+        assert adapter.fetch_camera_snapshot() is None
+
+    # CN region + existing u_ prefix not doubled
+    spec_cn = PrinterConnectionSpec(
+        printer_id="bambu-cloud-cn",
+        provider="bambu",
+        config={"mode": "cloud", "region": "cn", "serial": "01P00A0002"},
+        credentials={"uid": "u_999", "access_token": "tok"},
+    )
+    mqtt_cn = FakeMqttTransport()
+    with BambuAdapter.from_spec(spec_cn, mqtt_transport=mqtt_cn) as adapter:
+        adapter.fetch_telemetry()
+        assert mqtt_cn.status_calls[0]["host"] == "cn.mqtt.bambulab.com"
+        assert mqtt_cn.status_calls[0]["username"] == "u_999"
+
+    # Missing uid / access_token / bad region
+    with pytest.raises(PrinterConfigError):
+        BambuAdapter.from_spec(
+            PrinterConnectionSpec(
+                printer_id="bad-1",
+                provider="bambu",
+                config={"mode": "cloud", "serial": "01P00A0001"},
+                credentials={"access_token": "tok"},
+            )
+        )
+    with pytest.raises(PrinterConfigError):
+        BambuAdapter.from_spec(
+            PrinterConnectionSpec(
+                printer_id="bad-2",
+                provider="bambu",
+                config={"mode": "cloud", "serial": "01P00A0001"},
+                credentials={"uid": "123"},
+            )
+        )
+    with pytest.raises(PrinterConfigError):
+        BambuAdapter.from_spec(
+            PrinterConnectionSpec(
+                printer_id="bad-3",
+                provider="bambu",
+                config={"mode": "cloud", "region": "eu", "serial": "01P00A0001"},
+                credentials={"uid": "123", "access_token": "tok"},
+            )
+        )
+
+    # BambuCloudClient REST login, 2FA verifyCode, get_uid, list_bind_devices
+    import httpx
+
+    def cloud_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/user-service/user/login":
+            import json as _json
+
+            body = _json.loads(request.content)
+            if body.get("password") == "needs-2fa":
+                return httpx.Response(200, json={"loginType": "verifyCode", "accessToken": ""})
+            if body.get("code") == "123456" or body.get("password") == "ok":
+                return httpx.Response(200, json={"accessToken": "cloud-tok-1"})
+            return httpx.Response(401, json={"error": "bad creds"})
+        if request.url.path == "/v1/user-service/user/sendemail/code":
+            return httpx.Response(200, json={"success": True})
+        if request.url.path == "/v1/design-user-service/my/preference":
+            return httpx.Response(200, json={"uid": 888888})
+        if request.url.path == "/v1/iot-service/api/user/bind":
+            return httpx.Response(
+                200,
+                json={
+                    "devices": [
+                        {
+                            "dev_id": "01P00A0001",
+                            "name": "HIVE X1C",
+                            "dev_model_name": "X1 Carbon",
+                            "online": True,
+                            "print_status": "IDLE",
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(404)
+
+    with BambuCloudClient(transport=httpx.MockTransport(cloud_handler)) as cloud:
+        tfa = cloud.login("user@example.com", "needs-2fa")
+        assert tfa["status"] == "verification_required"
+        cloud.request_email_code("user@example.com")
+        authed = cloud.login("user@example.com", code="123456")
+        assert authed == {
+            "status": "authenticated",
+            "access_token": "cloud-tok-1",
+            "uid": "888888",
+        }
+        devices = cloud.list_bind_devices("cloud-tok-1")
+        assert devices == [
+            {
+                "serial": "01P00A0001",
+                "name": "HIVE X1C",
+                "model": "X1 Carbon",
+                "online": True,
+                "print_status": "IDLE",
+            }
+        ]
+        with pytest.raises(PrinterAuthError):
+            cloud.login("user@example.com", "wrong")
