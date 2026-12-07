@@ -38,6 +38,8 @@ export interface MyPrint {
 	finishedAt: string;
 	cubby: string;
 	submittedAt: number;
+	/** True only until the first view of /my-prints after submitting; drives the one-time "Confirmed" banner. */
+	justSubmitted?: boolean;
 	sliceStatus?: string | null;
 	sliceError?: string | null;
 	partCount?: number;
@@ -468,6 +470,7 @@ function mergeServerPrints(local: MyPrint[], server: ServerPrintRecord[]): MyPri
 			finishedAt: formatTimeLabel(srv.finished_at) || existing?.finishedAt || '',
 			cubby: srv.cubby || existing?.cubby || '',
 			submittedAt: Number.isFinite(createdMs) ? createdMs : existing?.submittedAt ?? Date.now(),
+			justSubmitted: existing?.justSubmitted ?? false,
 			sliceStatus: srv.slice_status,
 			sliceError: srv.slice_error,
 			partCount: srv.part_count,
@@ -517,8 +520,18 @@ function render(prints: MyPrint[]): void {
 
 	const banner = $('queue-banner');
 	if (selected) {
-		banner.innerHTML = renderBanner(selected);
-		banner.hidden = false;
+		// The "Confirmed" banner is a one-time receipt: it shows only on the
+		// first view after submitting, then the flag is cleared for good.
+		if (selected.status === 'submitted' && !selected.justSubmitted) {
+			banner.hidden = true;
+		} else {
+			banner.innerHTML = renderBanner(selected);
+			banner.hidden = false;
+		}
+		if (selected.justSubmitted) {
+			selected.justSubmitted = false;
+			saveMyPrints(prints);
+		}
 	} else {
 		banner.hidden = true;
 	}
