@@ -18,7 +18,7 @@ from backend.submissions import create_app
 
 
 @pytest.fixture
-def approval_env(tmp_path, monkeypatch):
+def approval_env(tmp_path, monkeypatch, seed_test_printers):
     db_path = tmp_path / "approval_test.db"
     url = f"file:{db_path}"
     apply_drizzle_migrations(url)
@@ -31,6 +31,7 @@ def approval_env(tmp_path, monkeypatch):
     now_iso = _utc_iso()
     with open_db(url) as db:
         seed_operator_defaults(db)
+        seed_test_printers(db)
         db.execute(
             "INSERT INTO members (id, created_at, updated_at) VALUES (?, ?, ?)",
             (op_member_id, now_iso, now_iso),
@@ -310,3 +311,54 @@ def test_dispatch_approved_submission_uploads_gcode_and_creates_batch(approval_e
             "SELECT lifecycle_status FROM print_submission_parts WHERE id = ?", (part_id,)
         ).fetchone()[0]
         assert part_status == "printing"
+
+
+def test_dispatch_rejects_pending_and_does_not_open_adapter_on_slice_failure(
+    approval_env, monkeypatch
+):
+    from backend import printer_gateway, slice_worker
+
+    sub_id, _ = _seed_submission(approval_env)
+
+    def unexpected_adapter(*args, **kwargs):
+        pytest.fail("Opened a printer adapter before dispatch prerequisites passed")
+
+    def fail_slice(*args, **kwargs):
+        raise slice_worker.UnsupportedJob("unsupported test model")
+
+    monkeypatch.setattr(printer_gateway, "get_adapter_for_printer", unexpected_adapter)
+    monkeypatch.setattr(slice_worker, "slice_part_for_printer", fail_slice)
+    with TestClient(create_app()) as client:
+        headers = {"X-CSRF-Token": _login_operator(client), "Origin": "http://testserver"}
+        url = f"/api/operator/approvals/{sub_id}/dispatch"
+        body = {"printer_id": "prusa-core-one+", "start_print": True}
+        assert client.post(url, json=body, headers=headers).status_code == 409
+        with open_db(approval_env) as db:
+            db.execute("UPDATE print_submissions SET approval_status = 'approved' WHERE id = ?", (sub_id,))
+        response = client.post(url, json=body, headers=headers)
+        assert response.status_code == 400
+        assert response.json()["detail"] == "unsupported test model"
+        with open_db(approval_env) as db:
+            db.execute("UPDATE printers SET status = 'maintenance', held = 1 WHERE id = 'prusa-core-one+'")
+        assert client.post(url, json=body, headers=headers).status_code == 409
+
+
+def test_transformed_slice_failure_releases_claim_without_retry(approval_env, monkeypatch):
+    from backend import slice_worker
+
+    sub_id, part_id = _seed_submission(approval_env)
+    calls = []
+
+    def fail_slice(db, received_part_id, printer, **kwargs):
+        calls.append(received_part_id)
+        raise slice_worker.UnsupportedJob("unsupported transform")
+
+    monkeypatch.setattr(slice_worker, "slice_part_for_printer", fail_slice)
+    result = slice_worker.process_one(approval_env, "prusa-core-one+", apply_transforms=True)
+    assert str(result) == sub_id
+    assert calls == [part_id]
+    with open_db(approval_env) as db:
+        assert db.execute(
+            "SELECT status, claim_token, lease_until FROM part_slices WHERE part_id = ?",
+            (part_id,),
+        ).fetchone() == ("failed", None, None)

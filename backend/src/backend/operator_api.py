@@ -17,7 +17,7 @@ from uuid import UUID, uuid4
 from fastapi import APIRouter, Cookie, Depends, Header, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
-from .db import open_db
+from .db import APPROVED_BATCHES_CTE, open_db
 
 SESSION_COOKIE = "printhive_operator"
 CSRF_COOKIE = "printhive_csrf"
@@ -498,23 +498,12 @@ def _printer_rows(db) -> list[dict[str, Any]]:
     return rows
 
 
-def _refresh_configured_printers(db_url: str, auth_token: str | None) -> None:
-    """Best-effort telemetry pull for printers with enabled printer_connections."""
-    from .printer_gateway import refresh_all_printers
-
-    try:
-        refresh_all_printers(db_url, auth_token=auth_token)
-    except Exception:
-        LOG.debug("configured printer refresh failed", exc_info=True)
-
-
 @router.get("/operator/dashboard")
 def dashboard(
     request: Request,
     operator: Annotated[dict[str, Any], Depends(current_operator)],
 ) -> dict[str, Any]:
     db_url, auth_token = _database_config(request)
-    _refresh_configured_printers(db_url, auth_token)
     now_iso = _utc_iso()
     with open_db(db_url, auth_token=auth_token) as db:
         shift = _dict_one(
@@ -617,7 +606,6 @@ def printers(
     _: Annotated[dict[str, Any], Depends(current_operator)],
 ) -> dict[str, Any]:
     db_url, auth_token = _database_config(request)
-    _refresh_configured_printers(db_url, auth_token)
     with open_db(db_url, auth_token=auth_token) as db:
         return {"printers": _printer_rows(db), "server_time": _utc_iso()}
 
@@ -805,10 +793,11 @@ def clearance_task(
             }
         next_plate = _dict_one(
             db.execute(
-                """SELECT id, title, duration_s, material, color
+                APPROVED_BATCHES_CTE + """SELECT id, title, duration_s, material, color
                    FROM dispatch_batches
                    WHERE (printer_id = ? OR (printer_id IS NULL AND printer_model_key = ?))
                      AND state = 'ready'
+                     AND id IN (SELECT batch_id FROM approved_batch_items)
                    ORDER BY created_at, id
                    LIMIT 1""",
                 (plate["printer_id"], plate["printer_model_key"]),
@@ -1054,10 +1043,11 @@ def complete_clearance(
                 ).total_seconds()
                 next_plate = _dict_one(
                     db.execute(
-                        """SELECT id, title, duration_s, material, color
+                        APPROVED_BATCHES_CTE + """SELECT id, title, duration_s, material, color
                            FROM dispatch_batches
                            WHERE (printer_id = ? OR (printer_id IS NULL AND printer_model_key = ?))
                              AND state = 'ready'
+                             AND id IN (SELECT batch_id FROM approved_batch_items)
                              AND duration_s IS NOT NULL
                              AND duration_s < ?
                            ORDER BY initial_priority DESC, submitted_at, id
@@ -1662,7 +1652,8 @@ def update_telemetry(
         printer = _dict_one(
             db.execute(
                 """UPDATE printers
-                   SET status = ?,
+                   SET status = CASE WHEN status = 'maintenance' OR (status = 'held' AND held = 1)
+                                     THEN status ELSE ? END,
                        active_batch_id = ?,
                        relay_connected = 1,
                        telemetry = ?,
@@ -1729,9 +1720,11 @@ def pending_commands(
     with open_db(db_url, auth_token=auth_token) as db:
         commands = _dicts(
             db.execute(
-                """SELECT id, batch_id AS plate_id, command_type, payload, created_at
+                APPROVED_BATCHES_CTE + """SELECT id, batch_id AS plate_id, command_type, payload, created_at
                    FROM printer_commands
                    WHERE printer_id = ? AND status = 'pending'
+                     AND (lower(trim(command_type)) NOT IN ('dispatch', 'start', 'start_next')
+                          OR batch_id IN (SELECT batch_id FROM approved_batch_items))
                    ORDER BY created_at
                    LIMIT 20""",
                 (printer_id,),

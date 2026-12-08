@@ -16,7 +16,7 @@ from backend.submissions import create_app
 
 
 @pytest.fixture
-def my_prints_db(tmp_path, monkeypatch):
+def my_prints_db(tmp_path, monkeypatch, seed_test_printers):
     db_path = tmp_path / "my_prints_test.db"
     url = f"file:{db_path}"
     apply_drizzle_migrations(url)
@@ -25,6 +25,7 @@ def my_prints_db(tmp_path, monkeypatch):
     monkeypatch.delenv("DATABASE_URL", raising=False)
     with open_db(url) as db:
         seed_operator_defaults(db)
+        seed_test_printers(db)
     return url
 
 

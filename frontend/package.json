@@ -10,7 +10,7 @@
     "build": "bun run preview:runtime && astro build",
     "preview": "astro preview",
     "astro": "astro",
-    "test": "bun run build && node --test tests/smoke.test.mjs",
+    "test": "bun run build && bun test tests/smoke.test.mjs",
     "preview:runtime": "bun node_modules/@time-estimator/browser-preview/scripts/fetch-runtime.mjs public/preview-engine --replace",
     "db:generate": "drizzle-kit generate",
     "db:migrate": "drizzle-kit migrate",

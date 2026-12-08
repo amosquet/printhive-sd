@@ -30,7 +30,7 @@ def test_password_hash_is_salted_and_verifiable():
 
 
 @pytest.fixture
-def operator_database(tmp_path, monkeypatch):
+def operator_database(tmp_path, monkeypatch, seed_test_printers):
     db_path = tmp_path / "operator_test.db"
     url = f"file:{db_path}"
     apply_drizzle_migrations(url)
@@ -45,6 +45,7 @@ def operator_database(tmp_path, monkeypatch):
     now_iso = _utc_iso()
     with open_db(url) as db:
         seed_operator_defaults(db)
+        seed_test_printers(db)
         db.execute(
             "INSERT INTO members (id, created_at, updated_at) VALUES (?, ?, ?)",
             (member_id, now_iso, now_iso),
@@ -214,7 +215,7 @@ def test_login_session_logout_csrf_and_edge_relay(operator_database):
             headers={"Authorization": "Bearer test-edge-token"},
         )
         assert edge.status_code == 200
-        assert edge.json()["state"] == "printing"
+        assert edge.json()["state"] == "maintenance"
         printers_after = client.get("/api/operator/printers").json()["printers"]
         bambu = next(p for p in printers_after if p["id"] == "bambu-h2d-pro")
         assert bambu["progress_pct"] == 64.0
@@ -248,6 +249,10 @@ def test_clearance_flow_updates_parts_cubbies_and_dispatches_next(operator_datab
             email="student@purdue.edu",
             filenames=["a.stl", "b.stl"],
         )
+        next_submission, (next_part,) = _insert_submission_with_parts(
+            db, title="Next bracket", email="student@purdue.edu", filenames=["next.stl"],
+        )
+        db.execute("UPDATE print_submissions SET approval_status = 'approved' WHERE id = ?", (next_submission,))
         db.execute(
             """INSERT INTO staff_shifts (id, staff_name, starts_at, ends_at)
                VALUES (?, 'Artus M.', ?, ?)""",
@@ -275,8 +280,8 @@ def test_clearance_flow_updates_parts_cubbies_and_dispatches_next(operator_datab
         )
         db.execute(
             """INSERT INTO dispatch_batch_items (batch_id, part_id, copy_index)
-               VALUES (?, ?, 0), (?, ?, 0)""",
-            (plate_id, success_part, plate_id, failed_part),
+               VALUES (?, ?, 0), (?, ?, 0), (?, ?, 0)""",
+            (plate_id, success_part, plate_id, failed_part, next_plate_id, next_part),
         )
         db.execute(
             """UPDATE printers
@@ -511,6 +516,14 @@ def test_dashboard_printers_and_clearance_payload_fields(operator_database):
                VALUES (?, NULL, 'bambu-h2d-pro', 'PLA', 'black', 'standard',
                        'ready', 0, 3900, ?, NULL, NULL, 0, ?, ?, 'Drone arm ×3', 1)""",
             (ready_id, now_iso, now_iso, now_iso),
+        )
+        ready_submission, (ready_part,) = _insert_submission_with_parts(
+            db, title="Ready plate", email="pete@purdue.edu", filenames=["ready.stl"]
+        )
+        db.execute("UPDATE print_submissions SET approval_status = 'approved' WHERE id = ?", (ready_submission,))
+        db.execute(
+            "INSERT INTO dispatch_batch_items (batch_id, part_id, copy_index) VALUES (?, ?, 0)",
+            (ready_id, ready_part),
         )
         db.execute(
             """UPDATE printers SET active_batch_id = ?, status = 'finished_needs_clearing'

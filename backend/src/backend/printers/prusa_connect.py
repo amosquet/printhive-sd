@@ -32,6 +32,7 @@ from backend.printers.base import (
     require_str,
     sanitize_filename,
     validate_camera_url,
+    validate_http_url,
 )
 
 _DEFAULT_BASE_URL = "https://connect.prusa3d.com"
@@ -208,6 +209,7 @@ class PrusaConnectAdapter(BasePrinterAdapter):
         else:
             raise PrinterConfigError("token_url must be a non-empty string.")
 
+        base_url = validate_http_url(base_url, "base_url")
         api_prefix = _normalize_api_prefix(config.get("api_prefix"))
 
         raw_timeout = config.get("timeout_s")
