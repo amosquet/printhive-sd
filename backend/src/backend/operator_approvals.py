@@ -775,10 +775,12 @@ def dispatch_approved_submission(
                WHERE id = ? AND lifecycle_status = 'submitted'""",
             (now_iso, part_id),
         )
-        if claimed_part.rowcount != 1:
-            _restore_submission_claim()
-            raise HTTPException(409, "Part was claimed by a concurrent dispatch.")
-        db.commit()
+        part_claimed = claimed_part.rowcount == 1
+        if part_claimed:
+            db.commit()
+    if not part_claimed:
+        _restore_submission_claim()
+        raise HTTPException(409, "Part was claimed by a concurrent dispatch.")
 
     if slice_row is not None and slice_row["gcode"] is not None:
         slice_id: str | None = str(slice_row["id"])
@@ -818,6 +820,7 @@ def dispatch_approved_submission(
     gcode_filename = f"{stem}_{submission_id[:8]}.gcode"
 
     batch_id = str(uuid4())
+    printer_claimed = True
     if body.start_print:
         with open_db(db_url, auth_token=auth_token) as db:
             claimed = db.execute(
@@ -826,11 +829,13 @@ def dispatch_approved_submission(
                    WHERE id = ? AND status = 'available' AND held = 0 AND active_batch_id IS NULL""",
                 (batch_id, now_iso, body.printer_id),
             )
-            if claimed.rowcount != 1:
-                _restore_part_claim()
-                _restore_submission_claim()
-                raise HTTPException(409, "Target printer is unavailable for dispatch.")
-            db.commit()
+            printer_claimed = claimed.rowcount == 1
+            if printer_claimed:
+                db.commit()
+    if not printer_claimed:
+        _restore_part_claim()
+        _restore_submission_claim()
+        raise HTTPException(409, "Target printer is unavailable for dispatch.")
 
     def _release_printer_claim() -> None:
         if not body.start_print:

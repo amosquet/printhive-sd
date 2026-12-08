@@ -131,10 +131,12 @@ def dispatch_next_for_printer(
                WHERE id = ? AND lifecycle_status = 'submitted'""",
             (now_iso, str(candidate["part_id"])),
         )
-        if claimed_part.rowcount != 1:
-            _release_printer_claim()
-            return None
-        db.commit()
+        part_claimed = claimed_part.rowcount == 1
+        if part_claimed:
+            db.commit()
+    if not part_claimed:
+        _release_printer_claim()
+        return None
 
     try:
         adapter = printer_gateway.get_adapter_for_printer(
