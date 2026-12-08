@@ -431,13 +431,14 @@ def refresh_printer(
     if spec is None:
         return None
 
-    adapter = _adapter_from_spec(
-        spec,
-        http_transport=http_transport,
-        mqtt_transport=mqtt_transport,
-        ftps_transport=ftps_transport,
-    )
+    adapter: PrinterAdapter | None = None
     try:
+        adapter = _adapter_from_spec(
+            spec,
+            http_transport=http_transport,
+            mqtt_transport=mqtt_transport,
+            ftps_transport=ftps_transport,
+        )
         telemetry = adapter.fetch_telemetry()
     except PrinterError as exc:
         logger.warning("Printer %s telemetry refresh failed: %s", printer_id, exc)
@@ -449,7 +450,8 @@ def refresh_printer(
             )
         return None
     finally:
-        adapter.close()
+        if adapter is not None:
+            adapter.close()
 
     now = _utc_iso()
     with open_db(db_url, auth_token=auth_token) as db:

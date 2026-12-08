@@ -390,3 +390,40 @@ def test_klipper_camera_snapshot_from_webcams_list_and_mjpeg() -> None:
 
     with KlipperAdapter.from_spec(_make_spec(), transport=httpx.MockTransport(empty_handler)) as a:
         assert a.fetch_camera_snapshot() is None
+
+
+def test_klipper_rtsp_webcam_stream_url_uses_rtsp_capture(monkeypatch) -> None:
+    """An rtsp:// webcam stream_url must go through fetch_camera_url (ffmpeg), not HTTP."""
+    from backend.printers.base import CameraFrame
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/server/webcams/list":
+            return httpx.Response(
+                200,
+                json={
+                    "result": {
+                        "webcams": [
+                            {"name": "cam", "enabled": True, "stream_url": "rtsp://cam.local:8554/live"}
+                        ]
+                    }
+                },
+            )
+        return httpx.Response(404)
+
+    captured: list[str] = []
+
+    def fake_fetch_camera_url(url, **kwargs):
+        captured.append(url)
+        return CameraFrame(content=b"\xff\xd8\xff\xd9", content_type="image/jpeg")
+
+    monkeypatch.setattr("backend.printers.klipper.fetch_camera_url", fake_fetch_camera_url)
+    spec = PrinterConnectionSpec(
+        printer_id="klipper-rtsp",
+        provider="klipper",
+        config={"base_url": "http://voron.local:7125"},
+        credentials={},
+    )
+    with KlipperAdapter.from_spec(spec, transport=httpx.MockTransport(handler)) as a:
+        frame = a.fetch_camera_snapshot()
+    assert frame is not None
+    assert captured == ["rtsp://cam.local:8554/live"]

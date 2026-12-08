@@ -197,3 +197,80 @@ def test_refresh_printer_preserves_maintenance_and_redacts_camera_url(tmp_path, 
     with open_db(db_url) as db:
         status = db.execute("SELECT status FROM printers WHERE id = 'p1'").fetchone()[0]
         assert status == "maintenance"
+
+
+def test_fetch_http_snapshot_strips_custom_headers_on_cross_origin_redirect():
+    seen_headers: list[dict[str, str]] = []
+
+    def redirect_transport(request: httpx.Request) -> httpx.Response:
+        seen_headers.append(dict(request.headers))
+        if request.url.host == "cam.local":
+            return httpx.Response(302, headers={"location": "http://evil.local/frame.jpg"})
+        if request.url.host == "evil.local":
+            return httpx.Response(200, content=b"\xff\xd8\xff\xd9", headers={"content-type": "image/jpeg"})
+        return httpx.Response(404)
+
+    frame = fetch_http_snapshot(
+        "http://cam.local/snap.jpg",
+        headers={"X-Api-Key": "moon-secret"},
+        transport=httpx.MockTransport(redirect_transport),
+    )
+    assert frame is not None and frame.content == b"\xff\xd8\xff\xd9"
+    assert seen_headers[0].get("x-api-key") == "moon-secret"
+    assert "x-api-key" not in seen_headers[1]
+
+
+def test_fetch_http_snapshot_keeps_headers_on_same_origin_redirect():
+    seen_headers: list[dict[str, str]] = []
+
+    def same_origin_transport(request: httpx.Request) -> httpx.Response:
+        seen_headers.append(dict(request.headers))
+        if request.url.path == "/snap.jpg":
+            return httpx.Response(302, headers={"location": "/frame.jpg"})
+        return httpx.Response(200, content=b"\xff\xd8\xff\xd9", headers={"content-type": "image/jpeg"})
+
+    frame = fetch_http_snapshot(
+        "http://cam.local/snap.jpg",
+        headers={"X-Api-Key": "moon-secret"},
+        transport=httpx.MockTransport(same_origin_transport),
+    )
+    assert frame is not None
+    assert seen_headers[-1].get("x-api-key") == "moon-secret"
+
+
+def test_refresh_printer_handles_adapter_construction_config_error(tmp_path, monkeypatch):
+    db_url = f"file:{tmp_path / 'cfg_err.db'}"
+    apply_drizzle_migrations(db_url)
+    now = _utc_iso()
+    with open_db(db_url) as db:
+        seed_operator_defaults(db)
+        db.execute(
+            """INSERT INTO printers
+                   (id, name, model_key, manufacturer, bed_x_mm, bed_y_mm, bed_z_mm,
+                    status, relay_connected, updated_at)
+               VALUES ('p-bad', 'Bad Printer', 'prusa-core-one+', 'Prusa', 250, 220, 270,
+                       'available', 1, ?)""",
+            (now,),
+        )
+        db.commit()
+    spec = PrinterConnectionSpec(
+        printer_id="p-bad",
+        provider="klipper",
+        transport="direct",
+        config={"base_url": "http://192.168.1.99:7125"},
+        credentials={},
+        enabled=True,
+    )
+    printer_gateway.upsert_connection_spec(spec, db_url)
+
+    def fail_build(_spec, **_kwargs):
+        raise PrinterConfigError("bad persisted config")
+
+    monkeypatch.setattr(printer_gateway, "_adapter_from_spec", fail_build)
+    assert printer_gateway.refresh_printer("p-bad", db_url) is None
+    with open_db(db_url) as db:
+        row = db.execute(
+            "SELECT relay_connected, status FROM printers WHERE id = 'p-bad'"
+        ).fetchone()
+        assert row[0] == 0
+        assert row[1] == "available"

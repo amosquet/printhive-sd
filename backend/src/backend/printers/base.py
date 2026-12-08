@@ -10,7 +10,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import PurePosixPath
 from typing import Any, Literal, Protocol, Self
-from urllib.parse import urlparse, urlunparse
+from urllib.parse import urljoin, urlparse, urlunparse
 
 import httpx
 
@@ -363,6 +363,44 @@ def extract_mjpeg_frame(
     return None
 
 
+_MAX_CAMERA_REDIRECTS = 5
+
+
+def _read_snapshot_frame(resp: httpx.Response) -> CameraFrame | None:
+    """Read and validate a single snapshot frame from an open HTTP response stream."""
+    if resp.status_code in (204, 404):
+        return None
+    if resp.status_code in (401, 403):
+        raise PrinterAuthError(
+            f"Camera endpoint rejected credentials ({resp.status_code})."
+        )
+    if resp.status_code >= 500:
+        raise PrinterUnavailableError(
+            f"Camera endpoint returned server error ({resp.status_code})."
+        )
+    if resp.status_code >= 400:
+        raise PrinterUnavailableError(
+            f"Camera endpoint returned HTTP {resp.status_code}."
+        )
+    content_type = (
+        resp.headers.get("content-type") or "image/jpeg"
+    ).split(";", 1)[0].strip().lower()
+    if content_type.startswith("multipart/x-mixed-replace"):
+        frame = extract_mjpeg_frame(resp.iter_bytes())
+        if not frame:
+            return None
+        return CameraFrame(content=frame, content_type="image/jpeg")
+    content_type = normalize_camera_content_type(content_type)
+    buf = bytearray()
+    for chunk in resp.iter_bytes():
+        buf.extend(chunk)
+        if len(buf) > _MAX_CAMERA_FRAME_BYTES:
+            raise PrinterUnavailableError("Camera frame exceeded 10 MiB limit.")
+    if not buf:
+        return None
+    return CameraFrame(content=bytes(buf), content_type=content_type)
+
+
 def fetch_http_snapshot(
     url: str,
     *,
@@ -377,43 +415,41 @@ def fetch_http_snapshot(
     if scheme not in ("http", "https"):
         raise PrinterConfigError("HTTP snapshot URL must use http:// or https://.")
     try:
-        with (
-            httpx.Client(
-                timeout=timeout_s, transport=transport, follow_redirects=True
-            ) as client,
-            client.stream("GET", validated, headers=headers, auth=auth) as resp,
-        ):
-            if resp.status_code in (204, 404):
-                return None
-            if resp.status_code in (401, 403):
-                raise PrinterAuthError(
-                    f"Camera endpoint rejected credentials ({resp.status_code})."
-                )
-            if resp.status_code >= 500:
-                raise PrinterUnavailableError(
-                    f"Camera endpoint returned server error ({resp.status_code})."
-                )
-            if resp.status_code >= 400:
-                raise PrinterUnavailableError(
-                    f"Camera endpoint returned HTTP {resp.status_code}."
-                )
-            content_type = (
-                resp.headers.get("content-type") or "image/jpeg"
-            ).split(";", 1)[0].strip().lower()
-            if content_type.startswith("multipart/x-mixed-replace"):
-                frame = extract_mjpeg_frame(resp.iter_bytes())
-                if not frame:
-                    return None
-                return CameraFrame(content=frame, content_type="image/jpeg")
-            content_type = normalize_camera_content_type(content_type)
-            buf = bytearray()
-            for chunk in resp.iter_bytes():
-                buf.extend(chunk)
-                if len(buf) > _MAX_CAMERA_FRAME_BYTES:
-                    raise PrinterUnavailableError("Camera frame exceeded 10 MiB limit.")
-            if not buf:
-                return None
-            return CameraFrame(content=bytes(buf), content_type=content_type)
+        with httpx.Client(
+            timeout=timeout_s, transport=transport, follow_redirects=not headers
+        ) as client:
+            if not headers:
+                with client.stream("GET", validated, auth=auth) as resp:
+                    return _read_snapshot_frame(resp)
+            # Custom headers (e.g. X-Api-Key) must not be forwarded to a
+            # cross-origin redirect target, so resolve redirects manually and
+            # strip them when the origin changes.
+            current_url = validated
+            current_headers = dict(headers)
+            for _ in range(_MAX_CAMERA_REDIRECTS):
+                with client.stream(
+                    "GET", current_url, headers=current_headers, auth=auth
+                ) as resp:
+                    location = resp.headers.get("location")
+                    if resp.is_redirect and location:
+                        next_url = urljoin(current_url, location)
+                        parsed_next = urlparse(next_url)
+                        if (
+                            parsed_next.scheme.lower() not in ("http", "https")
+                            or not parsed_next.netloc
+                        ):
+                            raise PrinterUnavailableError(
+                                "Camera redirect target is not a valid HTTP(S) URL."
+                            )
+                        if (parsed_next.scheme.lower(), parsed_next.netloc.lower()) != (
+                            urlparse(current_url).scheme.lower(),
+                            urlparse(current_url).netloc.lower(),
+                        ):
+                            current_headers = {}
+                        current_url = next_url
+                        continue
+                    return _read_snapshot_frame(resp)
+            raise PrinterUnavailableError("Too many camera redirects.")
     except (httpx.TransportError, httpx.InvalidURL):
         raise PrinterUnavailableError("Camera endpoint unreachable.") from None
 

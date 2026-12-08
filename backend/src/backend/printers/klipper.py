@@ -25,7 +25,6 @@ from backend.printers.base import (
     clamp_progress,
     dig,
     fetch_camera_url,
-    fetch_http_snapshot,
     normalize_command,
     require_str,
     sanitize_filename,
@@ -274,7 +273,7 @@ class KlipperAdapter(BasePrinterAdapter):
                 continue
             resolved = urljoin(f"{self.base_url}/", raw_url.strip())
             same_origin = urlparse(resolved).netloc == base_netloc
-            return fetch_http_snapshot(
+            return fetch_camera_url(
                 resolved,
                 headers=self._headers if same_origin else None,
                 timeout_s=self.timeout_s,
