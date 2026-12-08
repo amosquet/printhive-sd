@@ -206,6 +206,12 @@ class CreatePrinterRequest(BaseModel):
     build_width_mm: float = Field(default=250.0, gt=0, le=2000)
     build_depth_mm: float = Field(default=220.0, gt=0, le=2000)
     build_height_mm: float = Field(default=270.0, gt=0, le=2000)
+    loaded_material: Annotated[
+        str, StringConstraints(strip_whitespace=True, max_length=50)
+    ] | None = None
+    loaded_color: Annotated[
+        str, StringConstraints(strip_whitespace=True, max_length=50)
+    ] | None = None
     camera_stream_url: str | None = Field(default=None, max_length=500)
     connection: PrinterConnectionRequest | None = None
 
@@ -224,6 +230,12 @@ class UpdatePrinterRequest(BaseModel):
     build_width_mm: float | None = Field(default=None, gt=0, le=2000)
     build_depth_mm: float | None = Field(default=None, gt=0, le=2000)
     build_height_mm: float | None = Field(default=None, gt=0, le=2000)
+    loaded_material: Annotated[
+        str, StringConstraints(strip_whitespace=True, max_length=50)
+    ] | None = None
+    loaded_color: Annotated[
+        str, StringConstraints(strip_whitespace=True, max_length=50)
+    ] | None = None
     camera_stream_url: str | None = Field(default=None, max_length=500)
     connection: PrinterConnectionRequest | None = None
 
@@ -473,6 +485,8 @@ def _printer_rows(db) -> list[dict[str, Any]]:
                       printers.bed_x_mm AS build_width_mm,
                       printers.bed_y_mm AS build_depth_mm,
                       printers.bed_z_mm AS build_height_mm,
+                      printers.loaded_material,
+                      printers.loaded_color,
                       printers.status AS state,
                       printers.held,
                       printers.bed_clear AS bed_cleared,
@@ -716,8 +730,8 @@ def create_printer(
         db.execute(
             """INSERT INTO printers
                    (id, name, model_key, manufacturer, bed_x_mm, bed_y_mm, bed_z_mm,
-                    camera_stream_url, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    loaded_material, loaded_color, camera_stream_url, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 printer_id,
                 payload.display_name,
@@ -726,6 +740,8 @@ def create_printer(
                 payload.build_width_mm,
                 payload.build_depth_mm,
                 payload.build_height_mm,
+                (payload.loaded_material or "").strip() or None,
+                (payload.loaded_color or "").strip() or None,
                 camera_url,
                 now_iso,
             ),
@@ -792,7 +808,8 @@ def update_printer(
         existing = _dict_one(
             db.execute(
                 """SELECT id, name, model_key, manufacturer,
-                          bed_x_mm, bed_y_mm, bed_z_mm, camera_stream_url
+                          bed_x_mm, bed_y_mm, bed_z_mm,
+                          loaded_material, loaded_color, camera_stream_url
                    FROM printers WHERE id = ?""",
                 (printer_id,),
             )
@@ -806,6 +823,16 @@ def update_printer(
         next_w = payload.build_width_mm if payload.build_width_mm is not None else existing["bed_x_mm"]
         next_d = payload.build_depth_mm if payload.build_depth_mm is not None else existing["bed_y_mm"]
         next_h = payload.build_height_mm if payload.build_height_mm is not None else existing["bed_z_mm"]
+        next_loaded_material = (
+            ((payload.loaded_material or "").strip() or None)
+            if "loaded_material" in fields_set
+            else existing["loaded_material"]
+        )
+        next_loaded_color = (
+            ((payload.loaded_color or "").strip() or None)
+            if "loaded_color" in fields_set
+            else existing["loaded_color"]
+        )
         next_camera = camera_url if update_camera else existing["camera_stream_url"]
 
         if payload.connection is not None:
@@ -835,6 +862,8 @@ def update_printer(
                    bed_x_mm = ?,
                    bed_y_mm = ?,
                    bed_z_mm = ?,
+                   loaded_material = ?,
+                   loaded_color = ?,
                    camera_stream_url = ?,
                    version = version + 1,
                    updated_at = ?
@@ -846,6 +875,8 @@ def update_printer(
                 next_w,
                 next_d,
                 next_h,
+                next_loaded_material,
+                next_loaded_color,
                 next_camera,
                 now_iso,
                 printer_id,
@@ -2077,6 +2108,10 @@ def update_telemetry(
     nozzle_val = float(nozzle_c) if isinstance(nozzle_c, (int, float)) and not isinstance(nozzle_c, bool) else None
     bed_val = float(bed_c) if isinstance(bed_c, (int, float)) and not isinstance(bed_c, bool) else None
     progress_val = float(progress) if isinstance(progress, (int, float)) and not isinstance(progress, bool) else None
+    from .printers.base import normalize_filament_name
+
+    telemetry_material = normalize_filament_name(payload.telemetry.get("loaded_material"))
+    telemetry_color = normalize_filament_name(payload.telemetry.get("loaded_color"))
 
     db_url, auth_token = _database_config(request)
     with open_db(db_url, auth_token=auth_token) as db:
@@ -2113,6 +2148,8 @@ def update_telemetry(
                        nozzle_temp_c = COALESCE(?, nozzle_temp_c),
                        bed_temp_c = COALESCE(?, bed_temp_c),
                        progress_pct = COALESCE(?, progress_pct),
+                       loaded_material = COALESCE(?, loaded_material),
+                       loaded_color = COALESCE(?, loaded_color),
                        last_telemetry_at = ?,
                        bed_clear = CASE
                            WHEN ? IN ('available', 'held', 'maintenance') THEN 1
@@ -2129,6 +2166,8 @@ def update_telemetry(
                     nozzle_val,
                     bed_val,
                     progress_val,
+                    telemetry_material,
+                    telemetry_color,
                     now_iso,
                     payload.state,
                     now_iso,

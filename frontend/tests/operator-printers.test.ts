@@ -158,15 +158,50 @@ describe("operator printer API and setup page", () => {
 		fd.set("transport", "direct");
 		fd.set("base_url", "http://172.20.10.42");
 		fd.set("api_key", "");
+		fd.set("loaded_material", "PETG");
+		fd.set("loaded_color", "Orange");
 		fd.set("camera_stream_url", "");
 		fd.set("enabled", "on");
 		const payload = buildPrinterUpdatePayload(fd);
 		expect(payload.display_name).toBe("Core One Updated");
 		expect(payload.build_width_mm).toBe(250);
+		expect(payload.loaded_material).toBe("PETG");
+		expect(payload.loaded_color).toBe("Orange");
 		expect(payload.connection.config).toEqual({ base_url: "http://172.20.10.42", auth_type: "api_key" });
 		expect(payload.connection.credentials).toEqual({});
 		expect(payload.connection.preserve_credentials).toBe(true);
 		expect(describePrinterEndpoint(payload.connection)).toBe("http://172.20.10.42");
 		expect(describePrinterEndpoint({ provider: "bambu", config: { mode: "cloud", region: "us", serial: "01P" } })).toBe("Cloud (us) · 01P");
+	});
+
+	test("renderPrinterCard shows loaded filament when set and omits the row when unset", async () => {
+		const { renderPrinterCard } = await import("../src/scripts/public-queue");
+		const withFilament = renderPrinterCard({
+			id: "one",
+			name: "Core ONE",
+			manufacturer: "Prusa Research",
+			bed_x_mm: 250,
+			bed_y_mm: 220,
+			bed_z_mm: 270,
+			loaded_material: "PLA",
+			loaded_color: "Black",
+			status: "available",
+		});
+		expect(withFilament).toContain("Loaded filament");
+		expect(withFilament).toContain("PLA Black");
+
+		const withoutFilament = renderPrinterCard({
+			id: "two",
+			name: "Core TWO",
+			manufacturer: "Prusa Research",
+			bed_x_mm: 250,
+			bed_y_mm: 220,
+			bed_z_mm: 270,
+			loaded_material: null,
+			loaded_color: "   ",
+			status: "available",
+		});
+		expect(withoutFilament).toContain("Build volume");
+		expect(withoutFilament).not.toContain("Loaded filament");
 	});
 });

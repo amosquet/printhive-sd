@@ -1106,6 +1106,13 @@ def dispatch_approved_submission(
             ),
         )
         if body.start_print:
+            printer_gateway.sync_printer_loaded_filament(
+                db,
+                body.printer_id,
+                part["material"],
+                part["color"],
+                now_iso,
+            )
             enqueue_printing_notifications(
                 db,
                 batch_id,

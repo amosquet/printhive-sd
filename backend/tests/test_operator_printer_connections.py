@@ -923,3 +923,123 @@ def test_operator_cancel_active_print(operator_db, monkeypatch):
             "SELECT event_type FROM audit_events WHERE entity_type = 'printer' AND entity_id = 'prusa-core-one+' ORDER BY id DESC LIMIT 1"
         ).fetchone()
         assert audit == ("print_canceled",)
+
+
+def test_operator_can_set_update_and_clear_loaded_filament(operator_db):
+    with TestClient(create_app(), base_url="http://testserver") as client:
+        headers = _login(client)
+
+        created = client.post(
+            "/api/operator/printers",
+            headers=headers,
+            json={
+                "id": "filament-printer",
+                "display_name": "Filament Printer",
+                "manufacturer": "Prusa Research",
+                "model_key": "prusa-core-one+",
+                "loaded_material": "PETG",
+                "loaded_color": "Orange",
+                "connection": {
+                    "provider": "prusa_link",
+                    "transport": "direct",
+                    "config": {"base_url": "http://192.168.1.90", "auth_type": "api_key"},
+                    "credentials": {"api_key": "secret"},
+                    "enabled": True,
+                },
+            },
+        )
+        assert created.status_code == 201, created.text
+        assert created.json()["printer"]["loaded_material"] == "PETG"
+        assert created.json()["printer"]["loaded_color"] == "Orange"
+
+        queue_res = client.get("/api/queue")
+        assert queue_res.status_code == 200
+        q_printer = next(
+            p for p in queue_res.json()["printers"] if p["id"] == "filament-printer"
+        )
+        assert q_printer["loaded_material"] == "PETG"
+        assert q_printer["loaded_color"] == "Orange"
+
+        updated = client.patch(
+            "/api/operator/printers/filament-printer",
+            headers=headers,
+            json={"loaded_material": "PLA", "loaded_color": ""},
+        )
+        assert updated.status_code == 200, updated.text
+        assert updated.json()["printer"]["loaded_material"] == "PLA"
+        assert updated.json()["printer"]["loaded_color"] is None
+
+
+def test_refresh_and_bambu_telemetry_sync_loaded_filament(
+    operator_db, monkeypatch
+):
+    from backend.printers.bambu import BambuAdapter
+
+    class _FakeMqtt:
+        def request_status(self, **_kwargs):
+            return {
+                "print": {
+                    "gcode_state": "IDLE",
+                    "tray_now": "0",
+                    "ams": {
+                        "ams": [
+                            {
+                                "id": "0",
+                                "tray": [
+                                    {
+                                        "id": "0",
+                                        "tray_type": "PETG",
+                                        "tray_color": "000000FF",
+                                    }
+                                ],
+                            }
+                        ]
+                    },
+                }
+            }
+
+    bambu_tele = BambuAdapter(
+        host="192.168.1.50",
+        serial="01P00A",
+        username="bblp",
+        access_code="12345678",
+        mqtt_transport=_FakeMqtt(),
+    ).fetch_telemetry()
+    assert bambu_tele.loaded_material == "PETG"
+    assert bambu_tele.loaded_color == "Black"
+
+    with open_db(operator_db) as db:
+        db.execute(
+            "UPDATE printers SET loaded_color = 'Gold' WHERE id = 'prusa-core-one+'"
+        )
+    printer_gateway.upsert_connection_spec(
+        printer_gateway.PrinterConnectionSpec(
+            printer_id="prusa-core-one+",
+            provider="prusa_link",
+            transport="direct",
+            config={"base_url": "http://prusa.local", "auth_type": "api_key"},
+            credentials={"api_key": "k"},
+            enabled=True,
+        ),
+        operator_db,
+    )
+
+    class _Adapter(BasePrinterAdapter):
+        def fetch_telemetry(self):
+            return Telemetry(state="available", loaded_material="PLA", loaded_color=None)
+
+        def fetch_camera_snapshot(self):
+            return None
+
+        def upload_gcode(self, filename, gcode, *, start_print=False):
+            return UploadResult(remote_path=filename, started=start_print)
+
+        def send_command(self, command, params=None):
+            return {}
+
+    monkeypatch.setattr(printer_gateway, "build_adapter", lambda *a, **kw: _Adapter())
+    printer_gateway.refresh_printer("prusa-core-one+", operator_db)
+    with open_db(operator_db) as db:
+        assert db.execute(
+            "SELECT loaded_material, loaded_color FROM printers WHERE id = 'prusa-core-one+'"
+        ).fetchone() == ("PLA", "Gold")

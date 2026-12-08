@@ -58,6 +58,8 @@ import OperatorLayout from "../../layouts/OperatorLayout.astro";
 				<label class="field" data-provider-field="bambu_cloud" hidden>Serial number<input name="cloud_serial" placeholder="01P00A000000000" /></label>
 				<label class="field" data-provider-field="bambu_cloud" hidden>Cloud User ID (uid)<input name="cloud_uid" placeholder="Numeric uid (or u_...)" /></label>
 				<label class="field" data-provider-field="bambu_cloud" hidden>Cloud Access Token<input name="cloud_access_token" type="password" placeholder="Bambu Cloud accessToken" /></label>
+				<label class="field">Loaded material (optional)<input name="loaded_material" maxlength="50" list="printer-materials-list" placeholder="PLA" /></label>
+				<label class="field">Loaded color (optional)<input name="loaded_color" maxlength="50" list="printer-colors-list" placeholder="Black" /></label>
 				<label class="field full-span">Camera stream / snapshot URL (optional)<input name="camera_stream_url" placeholder="http://.../snap.jpg, /stream.mjpg, or rtsp://..." /></label>
 				<p class="error-message full-span" id="add-printer-error"></p>
 				<div class="inline-actions full-span">
@@ -111,6 +113,8 @@ import OperatorLayout from "../../layouts/OperatorLayout.astro";
 				<label class="field" data-provider-field="bambu_cloud" hidden>Serial number<input name="cloud_serial" placeholder="01P00A000000000" /></label>
 				<label class="field" data-provider-field="bambu_cloud" hidden>Cloud User ID (uid)<input name="cloud_uid" placeholder="Leave blank to keep existing" /></label>
 				<label class="field" data-provider-field="bambu_cloud" hidden>Cloud Access Token<input name="cloud_access_token" type="password" placeholder="Leave blank to keep existing" /></label>
+				<label class="field">Loaded material (optional)<input name="loaded_material" maxlength="50" list="printer-materials-list" placeholder="PLA" /></label>
+				<label class="field">Loaded color (optional)<input name="loaded_color" maxlength="50" list="printer-colors-list" placeholder="Black" /></label>
 				<label class="field full-span">Camera stream / snapshot URL (optional)<input name="camera_stream_url" placeholder="http://.../snap.jpg, /stream.mjpg, or rtsp://..." /></label>
 				<label class="dispatch-start-check full-span">
 					<input type="checkbox" name="enabled" checked />
@@ -124,6 +128,8 @@ import OperatorLayout from "../../layouts/OperatorLayout.astro";
 				</div>
 			</form>
 		</dialog>
+		<datalist id="printer-materials-list"></datalist>
+		<datalist id="printer-colors-list"></datalist>
 	</main>
 	<script>
 		import { api, apiBlob, formatTime, idempotencyKey } from "../../scripts/operator-api";
@@ -188,6 +194,26 @@ import OperatorLayout from "../../layouts/OperatorLayout.astro";
 		addCancelBtn?.addEventListener("click", () => addDialog?.close());
 		providerSelect?.addEventListener("change", () => syncProviderFields(form, providerSelect.value));
 		syncProviderFields(form, providerSelect?.value ?? "prusa_link");
+		void api("/api/materials")
+			.then((res: any) => {
+				const matList = document.querySelector<HTMLDataListElement>("#printer-materials-list");
+				const colList = document.querySelector<HTMLDataListElement>("#printer-colors-list");
+				const mats = Array.isArray(res?.materials) ? res.materials : [];
+				if (matList) {
+					matList.innerHTML = mats.map((m: any) => `<option value="${escape(String(m.name ?? ""))}"></option>`).join("");
+				}
+				if (colList) {
+					const colors = new Set<string>();
+					for (const m of mats) {
+						for (const c of Array.isArray(m.colors) ? m.colors : []) {
+							const label = String(c?.color_name ?? "").trim();
+							if (label) colors.add(label);
+						}
+					}
+					colList.innerHTML = [...colors].map((c) => `<option value="${escape(c)}"></option>`).join("");
+				}
+			})
+			.catch(() => undefined);
 
 		form?.addEventListener("submit", async (event) => {
 			event.preventDefault();
@@ -377,6 +403,8 @@ import OperatorLayout from "../../layouts/OperatorLayout.astro";
 				setField("build_width_mm", printer.build_width_mm);
 				setField("build_depth_mm", printer.build_depth_mm);
 				setField("build_height_mm", printer.build_height_mm);
+				setField("loaded_material", printer.loaded_material ?? "");
+				setField("loaded_color", printer.loaded_color ?? "");
 				setField("camera_stream_url", printer.camera_stream_url ?? "");
 
 				const conn = printer.connection ?? {};

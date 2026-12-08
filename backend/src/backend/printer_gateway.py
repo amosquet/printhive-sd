@@ -33,6 +33,7 @@ from .printers import (
     build_adapter,
     fetch_camera_url,
     normalize_camera_content_type,
+    normalize_filament_name,
     redact_url_credentials,
     validate_connection_spec,
 )
@@ -505,6 +506,8 @@ def refresh_printer(
                 nozzle_temp_c = ?,
                 bed_temp_c = ?,
                 progress_pct = ?,
+                loaded_material = COALESCE(?, loaded_material),
+                loaded_color = COALESCE(?, loaded_color),
                 bed_clear = CASE WHEN ? = 'finished_needs_clearing' THEN 0 ELSE bed_clear END,
                 version = version + 1,
                 updated_at = ?
@@ -517,6 +520,8 @@ def refresh_printer(
                 telemetry.nozzle_c,
                 telemetry.bed_c,
                 telemetry.progress_pct,
+                telemetry.loaded_material,
+                telemetry.loaded_color,
                 effective_state,
                 now,
                 printer_id,
@@ -572,6 +577,30 @@ def refresh_printer(
                 )
 
     return telemetry
+
+
+def sync_printer_loaded_filament(
+    db: Any,
+    printer_id: str,
+    material: str | None,
+    color: str | None,
+    now_iso: str,
+) -> None:
+    """Update ``printers.loaded_material``/``loaded_color`` from a dispatched print when concrete."""
+    clean_material = normalize_filament_name(material)
+    raw_color = normalize_filament_name(color)
+    clean_color = (
+        raw_color if raw_color and raw_color.lower() != "random" else None
+    )
+    if clean_material or clean_color:
+        db.execute(
+            """UPDATE printers
+               SET loaded_material = COALESCE(?, loaded_material),
+                   loaded_color = COALESCE(?, loaded_color),
+                   updated_at = ?
+               WHERE id = ?""",
+            (clean_material, clean_color, now_iso, printer_id),
+        )
 
 
 def refresh_all_printers(

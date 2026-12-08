@@ -27,6 +27,7 @@ from backend.printers.base import (
     fetch_camera_url,
     normalize_camera_content_type,
     normalize_command,
+    normalize_filament_name,
     require_str,
     sanitize_filename,
     validate_camera_url,
@@ -301,6 +302,12 @@ class PrusaLinkAdapter(BasePrinterAdapter):
                 if time_elapsed_s is None:
                     time_elapsed_s = as_float(job_detail.get("time_printing"))
 
+        loaded_material = (
+            normalize_filament_name(printer.get("material"))
+            or normalize_filament_name(printer.get("filament"))
+            or normalize_filament_name(dig(status_data, "telemetry", "material"))
+        )
+
         return Telemetry(
             state=state,
             progress_pct=progress_pct,
@@ -311,6 +318,7 @@ class PrusaLinkAdapter(BasePrinterAdapter):
             time_remaining_s=time_remaining_s,
             time_elapsed_s=time_elapsed_s,
             current_file=current_file,
+            loaded_material=loaded_material,
             raw=raw_payload,
         )
 

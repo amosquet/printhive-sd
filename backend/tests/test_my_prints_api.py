@@ -525,3 +525,34 @@ def test_completed_part_not_stuck_as_printing_when_submission_status_stale(my_pr
         assert item["status"] == "ready"
         assert item["cubby"] == "A-01"
         assert item["progress"] == 100
+
+
+def test_public_queue_falls_back_to_active_batch_filament_and_ignores_random_color(
+    my_prints_db,
+) -> None:
+    now_iso = _utc_iso()
+    batch_id = str(uuid4())
+    with open_db(my_prints_db) as db:
+        db.execute(
+            """INSERT INTO dispatch_batches
+                   (id, printer_id, printer_model_key, title, material, color,
+                    profile, state, submitted_at, started_at)
+               VALUES (?, 'prusa-core-one+', 'prusa-core-one+', 'Active Print', 'PETG', 'random',
+                       'standard', 'printing', ?, ?)""",
+            (batch_id, now_iso, now_iso),
+        )
+        db.execute(
+            """UPDATE printers
+               SET status = 'printing', active_batch_id = ?, loaded_material = NULL, loaded_color = NULL
+               WHERE id = 'prusa-core-one+'""",
+            (batch_id,),
+        )
+
+    with TestClient(create_app()) as client:
+        res = client.get("/api/queue")
+        assert res.status_code == 200
+        printer = next(
+            p for p in res.json()["printers"] if p["id"] == "prusa-core-one+"
+        )
+        assert printer["loaded_material"] == "PETG"
+        assert printer["loaded_color"] is None
