@@ -786,27 +786,30 @@ def dispatch_approved_submission(
         duration_s = float(slice_row["duration_s"] or 0.0)
         filament_mm = float(slice_row["filament_mm"] or 0.0)
     else:
-        with open_db(db_url, auth_token=auth_token) as db:
-            try:
+        # Keep the slicing connection's transaction contained: on failure the
+        # `with` block rolls back and closes before the restore helpers open
+        # their own connections (avoids nested write locks).
+        try:
+            with open_db(db_url, auth_token=auth_token) as db:
                 sliced = slice_part_for_printer(db, part_id, model_key)
-            except UnsupportedJob as exc:
-                _restore_part_claim()
-                _restore_submission_claim()
-                raise HTTPException(400, str(exc)) from exc
-            except Exception as exc:
-                _restore_part_claim()
-                _restore_submission_claim()
-                raise HTTPException(502, f"Slicing failed: {exc}") from exc
-            gcode_bytes = bytes(sliced["gcode"])
-            duration_s = float(sliced["duration_s"])
-            filament_mm = float(sliced["filament_mm"])
-            latest_slice = _dict_one(
-                db.execute(
-                    "SELECT id FROM part_slices WHERE part_id = ? AND printer_model_key = ?",
-                    (part_id, model_key),
+                gcode_bytes = bytes(sliced["gcode"])
+                duration_s = float(sliced["duration_s"])
+                filament_mm = float(sliced["filament_mm"])
+                latest_slice = _dict_one(
+                    db.execute(
+                        "SELECT id FROM part_slices WHERE part_id = ? AND printer_model_key = ?",
+                        (part_id, model_key),
+                    )
                 )
-            )
-            slice_id = str(latest_slice["id"]) if latest_slice else None
+                slice_id = str(latest_slice["id"]) if latest_slice else None
+        except UnsupportedJob as exc:
+            _restore_part_claim()
+            _restore_submission_claim()
+            raise HTTPException(400, str(exc)) from exc
+        except Exception as exc:
+            _restore_part_claim()
+            _restore_submission_claim()
+            raise HTTPException(502, f"Slicing failed: {exc}") from exc
 
     stem = "".join(
         ch if (ch.isalnum() or ch in ("-", "_")) else "_"
