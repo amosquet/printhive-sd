@@ -1,6 +1,6 @@
 import { resolveApiBase, shouldRedirectUnauthorized } from "./operator-api-base";
 
-const API_BASE = resolveApiBase(import.meta.env.PUBLIC_API_BASE_URL, window.location.hostname);
+export const API_BASE = resolveApiBase(import.meta.env.PUBLIC_API_BASE_URL, window.location.hostname);
 
 function cookie(name: string): string {
 	return document.cookie.split("; ").find((item) => item.startsWith(`${name}=`))?.split("=").slice(1).join("=") ?? "";
@@ -22,7 +22,18 @@ export async function api(path: string, init: RequestInit = {}) {
 	return response.status === 204 ? null : response.json();
 }
 
-export async function apiBlob(path: string): Promise<Blob> {
+export async function apiBlob(path: string): Promise<{ status: number; blob: Blob | null }> {
+	const response = await fetch(`${API_BASE}${path}`, { credentials: "include" });
+	if (response.status === 401 && shouldRedirectUnauthorized(path)) {
+		location.assign("/operators/sign-in");
+		throw new Error("Operator sign-in required.");
+	}
+	if (response.status === 204) return { status: 204, blob: null };
+	if (!response.ok) return { status: response.status, blob: null };
+	return { status: 200, blob: await response.blob() };
+}
+
+export async function apiRequiredBlob(path: string): Promise<Blob> {
 	const response = await fetch(`${API_BASE}${path}`, { credentials: "include" });
 	if (response.status === 401 && shouldRedirectUnauthorized(path)) {
 		location.assign("/operators/sign-in");

@@ -38,7 +38,14 @@
 .signin { width: min(440px, 100%); margin: 36px auto 70px; }
 .signin h1 { font-size: 34px; margin-bottom: 20px; }
 .field { display: flex; flex-direction: column; gap: 7px; margin-bottom: 15px; font-size: 13px; font-weight: 600; }
-.field input { width: 100%; border: 1px solid var(--line-soft); border-radius: 5px; background: var(--surface); padding: 12px; }
+.field input, .field select { width: 100%; border: 1px solid var(--line-soft); border-radius: 5px; background: var(--surface); padding: 12px; font: inherit; }
+.add-printer-panel { margin-bottom: 22px; }
+.add-printer-panel summary { cursor: pointer; list-style: none; }
+.add-printer-form { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; margin-top: 16px; }
+.add-printer-form .full-span { grid-column: 1 / -1; }
+@media (max-width: 800px) {
+	.add-printer-form { grid-template-columns: 1fr; }
+}
 .signin .button { width: 100%; }
 .operator-table { width: 100%; border-collapse: collapse; font-size: 14px; }
 .operator-table th, .operator-table td { padding: 14px 16px; border-bottom: 1px solid var(--line); text-align: left; }

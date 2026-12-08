@@ -1,0 +1,552 @@
+"""Tests for operator printer-connection CRUD, secret redaction, refresh, and dispatch."""
+
+from __future__ import annotations
+
+import json
+from uuid import uuid4
+
+import pytest
+from fastapi.testclient import TestClient
+
+from backend import printer_gateway
+from backend.db import apply_drizzle_migrations, open_db
+from backend.operator_api import _utc_iso, hash_password, seed_operator_defaults
+from backend.printers.base import BasePrinterAdapter, Telemetry, UploadResult
+from backend.submissions import create_app
+
+
+@pytest.fixture
+def operator_db(tmp_path, monkeypatch):
+    db_path = tmp_path / "operator_conn_test.db"
+    url = f"file:{db_path}"
+    apply_drizzle_migrations(url)
+    monkeypatch.setenv("TURSO_DATABASE_URL", url)
+    monkeypatch.delenv("TURSO_AUTH_TOKEN", raising=False)
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.setenv("FRONTEND_ORIGINS", "http://testserver")
+
+    member_id = str(uuid4())
+    now_iso = _utc_iso()
+    with open_db(url) as db:
+        seed_operator_defaults(db)
+        db.execute(
+            "INSERT INTO members (id, created_at, updated_at) VALUES (?, ?, ?)",
+            (member_id, now_iso, now_iso),
+        )
+        db.execute(
+            """INSERT INTO member_identities
+                   (provider, subject, member_id, display_name,
+                    password_hash, role, organizer, active)
+               VALUES ('hive', 'op.user', ?, 'Operator', ?, 'operator', 1, 1)""",
+            (member_id, hash_password("operator-secret-pw")),
+        )
+    return url
+
+
+def _login(client: TestClient) -> dict[str, str]:
+    resp = client.post(
+        "/api/auth/operator/login",
+        json={"username": "op.user", "password": "operator-secret-pw"},
+    )
+    assert resp.status_code == 200
+    csrf = client.cookies.get("printhive_csrf")
+    assert csrf
+    return {"X-CSRF-Token": csrf, "Origin": "http://testserver"}
+
+
+def test_connection_endpoints_require_auth_and_csrf(operator_db):
+    with TestClient(create_app(), base_url="http://testserver") as client:
+        assert (
+            client.get("/api/operator/printers/prusa-core-one+/connection").status_code
+            == 401
+        )
+        assert (
+            client.put(
+                "/api/operator/printers/prusa-core-one+/connection",
+                json={
+                    "provider": "prusa_link",
+                    "transport": "direct",
+                    "config": {"base_url": "http://prusa.local"},
+                    "credentials": {"api_key": "k"},
+                },
+            ).status_code
+            == 401
+        )
+
+        _login(client)
+        # Missing CSRF header on mutation
+        assert (
+            client.put(
+                "/api/operator/printers/prusa-core-one+/connection",
+                json={
+                    "provider": "prusa_link",
+                    "transport": "direct",
+                    "config": {"base_url": "http://prusa.local"},
+                    "credentials": {"api_key": "k"},
+                },
+            ).status_code
+            == 403
+        )
+
+
+def test_connection_crud_all_providers_redacts_secrets_and_preserves_credentials(
+    operator_db,
+):
+    with TestClient(create_app(), base_url="http://testserver") as client:
+        headers = _login(client)
+
+        # Unconfigured initially
+        empty = client.get("/api/operator/printers/prusa-core-one+/connection")
+        assert empty.status_code == 200
+        assert empty.json() == {"configured": False, "printer_id": "prusa-core-one+"}
+
+        # Unknown printer -> 404
+        assert (
+            client.get("/api/operator/printers/does-not-exist/connection").status_code
+            == 404
+        )
+
+        # Invalid config -> 422
+        invalid = client.put(
+            "/api/operator/printers/prusa-core-one+/connection",
+            headers=headers,
+            json={
+                "provider": "prusa_link",
+                "transport": "direct",
+                "config": {},
+                "credentials": {},
+            },
+        )
+        assert invalid.status_code == 422
+
+        # Configure all 4 providers (using prusa-core-one+ and bambu-h2d-pro)
+        cases = [
+            (
+                "prusa-core-one+",
+                {
+                    "provider": "prusa_link",
+                    "transport": "edge_tunnel",
+                    "config": {"base_url": "http://prusa.local", "auth_type": "api_key"},
+                    "credentials": {"api_key": "super-secret-link-key"},
+                },
+                ["api_key"],
+                "super-secret-link-key",
+            ),
+            (
+                "prusa-core-one+",
+                {
+                    "provider": "prusa_connect",
+                    "transport": "direct",
+                    "config": {"connect_printer_id": "conn-123"},
+                    "credentials": {
+                        "client_id": "cid-1",
+                        "client_secret": "super-secret-oauth",
+                    },
+                },
+                ["client_id", "client_secret"],
+                "super-secret-oauth",
+            ),
+            (
+                "prusa-core-one+",
+                {
+                    "provider": "klipper",
+                    "transport": "edge_tunnel",
+                    "config": {
+                        "base_url": "http://voron.local:7125",
+                        "auth_type": "api_key",
+                    },
+                    "credentials": {"api_key": "super-secret-moonraker"},
+                },
+                ["api_key"],
+                "super-secret-moonraker",
+            ),
+            (
+                "bambu-h2d-pro",
+                {
+                    "provider": "bambu",
+                    "transport": "edge_tunnel",
+                    "config": {"host": "192.168.1.50", "serial": "01P00A0001"},
+                    "credentials": {"access_code": "super-secret-bambu"},
+                },
+                ["access_code"],
+                "super-secret-bambu",
+            ),
+        ]
+
+        for printer_id, body, expected_keys, secret_value in cases:
+            put_resp = client.put(
+                f"/api/operator/printers/{printer_id}/connection",
+                headers=headers,
+                json=body,
+            )
+            assert put_resp.status_code == 200
+            data = put_resp.json()
+            assert data["configured"] is True
+            assert data["provider"] == body["provider"]
+            assert data["transport"] == body["transport"]
+            assert data["has_credentials"] is True
+            assert data["credential_keys"] == expected_keys
+            assert "credentials" not in data
+            assert secret_value not in json.dumps(data)
+
+            get_resp = client.get(f"/api/operator/printers/{printer_id}/connection")
+            assert get_resp.status_code == 200
+            assert secret_value not in json.dumps(get_resp.json())
+
+        # Preserve credentials when updating config only
+        preserved = client.put(
+            "/api/operator/printers/bambu-h2d-pro/connection",
+            headers=headers,
+            json={
+                "provider": "bambu",
+                "transport": "direct",
+                "config": {"host": "192.168.1.55", "serial": "01P00A0001"},
+                "credentials": {},
+                "preserve_credentials": True,
+            },
+        )
+        assert preserved.status_code == 200
+        assert preserved.json()["has_credentials"] is True
+        assert preserved.json()["credential_keys"] == ["access_code"]
+        assert "super-secret-bambu" not in json.dumps(preserved.json())
+
+        # Audit events must never contain raw secrets
+        with open_db(operator_db) as db:
+            events = db.execute(
+                "SELECT event_type, details FROM audit_events WHERE event_type LIKE 'printer_connection%'"
+            ).fetchall()
+        assert len(events) >= 5
+        serialized_events = json.dumps(events)
+        for secret in (
+            "super-secret-link-key",
+            "super-secret-oauth",
+            "super-secret-moonraker",
+            "super-secret-bambu",
+        ):
+            assert secret not in serialized_events
+
+        # Delete connection
+        deleted = client.delete(
+            "/api/operator/printers/bambu-h2d-pro/connection",
+            headers=headers,
+        )
+        assert deleted.status_code == 200
+        assert deleted.json() == {"ok": True, "deleted": True}
+        assert (
+            client.get("/api/operator/printers/bambu-h2d-pro/connection").json()[
+                "configured"
+            ]
+            is False
+        )
+
+
+def test_operator_refresh_and_dispatch_pending_endpoints(operator_db, monkeypatch):
+    dispatched: list[tuple[str, dict]] = []
+
+    class StubAdapter(BasePrinterAdapter):
+        provider = "klipper"
+
+        def fetch_telemetry(self) -> Telemetry:
+            return Telemetry(
+                state="printing",
+                progress_pct=42.5,
+                nozzle_c=210.0,
+                bed_c=60.0,
+                current_file="cube.gcode",
+                raw={"source": "stub"},
+            )
+
+        def upload_gcode(
+            self, filename: str, gcode: bytes, *, start_print: bool = False
+        ) -> UploadResult:
+            return UploadResult(remote_path=filename, started=start_print)
+
+        def send_command(self, command_type: str, payload=None) -> None:
+            dispatched.append((command_type, dict(payload or {})))
+
+    monkeypatch.setattr(
+        printer_gateway,
+        "get_adapter_for_printer",
+        lambda *args, **kwargs: StubAdapter(),
+    )
+    monkeypatch.setattr(
+        printer_gateway,
+        "_adapter_from_spec",
+        lambda *args, **kwargs: StubAdapter(),
+    )
+
+    with open_db(operator_db) as db:
+        db.execute(
+            """INSERT INTO printer_connections
+                   (printer_id, provider, transport, config, credentials, enabled)
+               VALUES ('prusa-core-one+', 'klipper', 'direct', ?, '{}', 1)""",
+            (json.dumps({"base_url": "http://voron.local:7125"}),),
+        )
+        cmd_id = str(uuid4())
+        db.execute(
+            """INSERT INTO printer_commands
+                   (id, printer_id, command_type, status, idempotency_key, payload)
+               VALUES (?, 'prusa-core-one+', 'hold', 'pending', 'cmd-hold-1', '{}')""",
+            (cmd_id,),
+        )
+
+    with TestClient(create_app(), base_url="http://testserver") as client:
+        headers = _login(client)
+
+        refreshed = client.post(
+            "/api/operator/printers/prusa-core-one+/refresh",
+            headers=headers,
+        )
+        assert refreshed.status_code == 200
+        body = refreshed.json()
+        assert body["refreshed"] is True
+        assert body["printer"]["state"] == "printing"
+        assert body["printer"]["progress_pct"] == 42.5
+
+        dispatched_resp = client.post(
+            "/api/operator/printers/prusa-core-one+/dispatch-pending",
+            headers=headers,
+        )
+        assert dispatched_resp.status_code == 200
+        res = dispatched_resp.json()
+        assert res["printer_id"] == "prusa-core-one+"
+        assert len(res["results"]) == 1
+        assert res["results"][0]["status"] == "acknowledged"
+        assert dispatched == [("hold", {})]
+
+
+def test_create_printer_with_connection_and_dashboard_summary(operator_db, monkeypatch):
+    monkeypatch.setattr(
+        printer_gateway,
+        "refresh_printer",
+        lambda *args, **kwargs: None,
+    )
+    monkeypatch.setattr(
+        printer_gateway,
+        "refresh_all_printers",
+        lambda *args, **kwargs: {},
+    )
+
+    with TestClient(create_app(), base_url="http://testserver") as client:
+        headers = _login(client)
+
+        # Invalid connection config -> 422 and no orphan printer row created
+        bad = client.post(
+            "/api/operator/printers",
+            headers=headers,
+            json={
+                "id": "orphan-test",
+                "display_name": "Orphan Test",
+                "manufacturer": "Prusa Research",
+                "connection": {
+                    "provider": "prusa_link",
+                    "transport": "direct",
+                    "config": {},
+                    "credentials": {},
+                },
+            },
+        )
+        assert bad.status_code == 422
+        with open_db(operator_db) as db:
+            assert (
+                db.execute(
+                    "SELECT 1 FROM printers WHERE id = 'orphan-test'"
+                ).fetchone()
+                is None
+            )
+
+        created = client.post(
+            "/api/operator/printers",
+            headers=headers,
+            json={
+                "id": "one",
+                "display_name": "Prusa Core ONE (one)",
+                "model_key": "prusa-core-one+",
+                "manufacturer": "Prusa Research",
+                "build_width_mm": 250,
+                "build_depth_mm": 220,
+                "build_height_mm": 270,
+                "connection": {
+                    "provider": "prusa_link",
+                    "transport": "direct",
+                    "config": {"base_url": "http://172.20.10.9", "auth_type": "api_key"},
+                    "credentials": {"api_key": "secret-live-key"},
+                },
+            },
+        )
+        assert created.status_code == 201
+        printer = created.json()["printer"]
+        assert printer["id"] == "one"
+        assert printer["connection"] == {
+            "provider": "prusa_link",
+            "transport": "direct",
+            "enabled": True,
+        }
+        assert "secret-live-key" not in json.dumps(created.json())
+
+        # Duplicate ID -> 409
+        dup = client.post(
+            "/api/operator/printers",
+            headers=headers,
+            json={
+                "id": "one",
+                "display_name": "Duplicate",
+                "manufacturer": "Prusa Research",
+            },
+        )
+        assert dup.status_code == 409
+
+        # Appears in both /api/operator/printers and /api/operator/dashboard
+        printers_list = client.get("/api/operator/printers").json()["printers"]
+        one = next(p for p in printers_list if p["id"] == "one")
+        assert one["connection"]["provider"] == "prusa_link"
+        assert "secret-live-key" not in json.dumps(printers_list)
+
+        dash_printers = client.get("/api/operator/dashboard").json()["printers"]
+        dash_one = next(p for p in dash_printers if p["id"] == "one")
+        assert dash_one["connection"]["provider"] == "prusa_link"
+        assert "secret-live-key" not in json.dumps(dash_printers)
+
+
+def test_operator_camera_config_redaction_and_snapshot_proxy(operator_db, monkeypatch):
+    from backend.printers.base import CameraFrame, PrinterUnavailableError
+
+    with TestClient(create_app(), base_url="http://testserver") as client:
+        # Snapshot requires operator auth
+        assert (
+            client.get("/api/operator/printers/prusa-core-one+/camera/snapshot").status_code
+            == 401
+        )
+        headers = _login(client)
+
+        # Invalid URL scheme -> 422
+        bad_cam = client.patch(
+            "/api/operator/printers/prusa-core-one+/camera",
+            headers=headers,
+            json={"camera_stream_url": "file:///etc/passwd"},
+        )
+        assert bad_cam.status_code == 422
+
+        # Set RTSP URL with credentials -> password redacted in response, _printer_rows, and audit_events
+        ok_cam = client.patch(
+            "/api/operator/printers/prusa-core-one+/camera",
+            headers=headers,
+            json={"camera_stream_url": "rtsp://maker:cam-secret@192.168.1.99:554/stream1"},
+        )
+        assert ok_cam.status_code == 200
+        assert ok_cam.json()["camera_stream_url"] == "rtsp://maker:***@192.168.1.99:554/stream1"
+        assert "cam-secret" not in json.dumps(ok_cam.json())
+
+        printers_list = client.get("/api/operator/printers").json()["printers"]
+        core_one = next(p for p in printers_list if p["id"] == "prusa-core-one+")
+        assert core_one["camera_stream_url"] == "rtsp://maker:***@192.168.1.99:554/stream1"
+        assert core_one["camera_snapshot_url"] == "/api/operator/printers/prusa-core-one+/camera/snapshot"
+        assert "cam-secret" not in json.dumps(printers_list)
+
+        # Snapshot 200 JPEG
+        monkeypatch.setattr(
+            printer_gateway,
+            "fetch_printer_camera_snapshot",
+            lambda *args, **kwargs: CameraFrame(content=b"\xff\xd8\xff\xe0OP", content_type="image/jpeg"),
+        )
+        snap_ok = client.get("/api/operator/printers/prusa-core-one+/camera/snapshot")
+        assert snap_ok.status_code == 200
+        assert snap_ok.content == b"\xff\xd8\xff\xe0OP"
+        assert snap_ok.headers["content-type"].startswith("image/jpeg")
+
+        # Snapshot 204 when no camera feed available
+        monkeypatch.setattr(
+            printer_gateway,
+            "fetch_printer_camera_snapshot",
+            lambda *args, **kwargs: None,
+        )
+        snap_none = client.get("/api/operator/printers/prusa-core-one+/camera/snapshot")
+        assert snap_none.status_code == 204
+
+        # Snapshot 502 when camera unreachable
+        def raise_unavail(*args, **kwargs):
+            raise PrinterUnavailableError("Camera offline")
+
+        monkeypatch.setattr(printer_gateway, "fetch_printer_camera_snapshot", raise_unavail)
+        snap_err = client.get("/api/operator/printers/prusa-core-one+/camera/snapshot")
+        assert snap_err.status_code == 502
+
+
+def test_operator_bambu_cloud_connection_and_login_endpoints(operator_db, monkeypatch):
+    import backend.printers as printers_pkg
+
+    class StubCloudClient:
+        def __init__(self, *, region: str = "us") -> None:
+            self.region = region
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc) -> None:
+            pass
+
+        def request_email_code(self, email: str) -> None:
+            pass
+
+        def login(self, email: str, password: str = "", *, code: str | None = None):
+            if password == "2fa":
+                return {"status": "verification_required", "login_type": "verifyCode"}
+            return {"status": "authenticated", "access_token": "bambu-tok", "uid": "4242"}
+
+        def get_uid(self, access_token: str) -> str:
+            return "4242"
+
+        def list_bind_devices(self, access_token: str):
+            return [
+                {
+                    "serial": "01P00A0009",
+                    "name": "Lab H2D",
+                    "model": "H2D Pro",
+                    "online": True,
+                    "print_status": "IDLE",
+                }
+            ]
+
+    monkeypatch.setattr(printers_pkg, "BambuCloudClient", StubCloudClient)
+
+    with TestClient(create_app(), base_url="http://testserver") as client:
+        headers = _login(client)
+
+        tfa_resp = client.post(
+            "/api/operator/bambu-cloud/login",
+            headers=headers,
+            json={"email": "hive@purdue.edu", "password": "2fa", "region": "us"},
+        )
+        assert tfa_resp.status_code == 200
+        assert tfa_resp.json()["status"] == "verification_required"
+
+        login_resp = client.post(
+            "/api/operator/bambu-cloud/login",
+            headers=headers,
+            json={"email": "hive@purdue.edu", "code": "654321", "region": "us"},
+        )
+        assert login_resp.status_code == 200
+        assert login_resp.json()["uid"] == "4242"
+        assert login_resp.json()["devices"][0]["serial"] == "01P00A0009"
+
+        devices_resp = client.post(
+            "/api/operator/bambu-cloud/devices",
+            headers=headers,
+            json={"access_token": "bambu-tok", "region": "us"},
+        )
+        assert devices_resp.status_code == 200
+        assert devices_resp.json()["uid"] == "4242"
+
+        saved = client.put(
+            "/api/operator/printers/bambu-h2d-pro/connection",
+            headers=headers,
+            json={
+                "provider": "bambu",
+                "transport": "direct",
+                "config": {"mode": "cloud", "region": "us", "serial": "01P00A0009"},
+                "credentials": {"uid": "4242", "access_token": "bambu-tok"},
+            },
+        )
+        assert saved.status_code == 200
+        assert saved.json()["credential_keys"] == ["access_token", "uid"]
+        assert "bambu-tok" not in json.dumps(saved.json())

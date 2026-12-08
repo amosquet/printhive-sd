@@ -1,4 +1,4 @@
-import { api, apiBlob, formatTime } from "./operator-api";
+import { api, apiRequiredBlob, formatTime } from "./operator-api";
 import { escapeHtml } from "./operator-ui";
 import { PrintPreview } from "./print-preview";
 import { PROFILES, previewColor, type ModelUnits } from "./print-settings";
@@ -346,7 +346,7 @@ export async function initApprovalsPage() {
       const loadingEl = document.querySelector<HTMLElement>("#preview-loading");
       if (loadingEl) loadingEl.hidden = false;
       try {
-        const blob = await apiBlob(part.model_url);
+        const blob = await apiRequiredBlob(part.model_url);
         const file = new File([blob], part.filename, { type: "application/octet-stream" });
         fileCache.set(part.id, file);
         if (activePart()?.id === part.id) {
