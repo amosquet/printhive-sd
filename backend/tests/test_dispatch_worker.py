@@ -231,3 +231,84 @@ def test_dispatch_worker_dispatches_all_parts_of_multipart_submission(dispatch_d
             ).fetchall()
         }
         assert dispatched_parts == {part1_id, part2_id}
+
+
+def test_dispatch_next_claims_part_lifecycle_atomically(dispatch_db, monkeypatch):
+    """The worker claims lifecycle_status='queued' before upload, skips claimed
+    parts, and restores 'submitted' when the upload fails."""
+    sub_id, part_id = _insert_submission_with_slice(
+        dispatch_db, title="Claimed Part", approval_status="approved"
+    )
+
+    lifecycle_at_upload: list[str] = []
+
+    class FakeAdapter:
+        def upload_gcode(self, filename: str, gcode: bytes, *, start_print: bool = False):
+            with open_db(dispatch_db) as db:
+                row = db.execute(
+                    "SELECT lifecycle_status FROM print_submission_parts WHERE id = ?",
+                    (part_id,),
+                ).fetchone()
+                lifecycle_at_upload.append(row[0])
+            return UploadResult(remote_path=f"/usb/{filename}", started=start_print, raw={})
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(
+        printer_gateway,
+        "get_adapter_for_printer",
+        lambda _pid, _url, auth_token=None: FakeAdapter(),
+    )
+
+    result = dispatch_worker.dispatch_next_for_printer(dispatch_db, "one")
+    assert result is not None and result["submission_id"] == sub_id
+    assert lifecycle_at_upload == ["queued"]
+
+    # A part already claimed ('queued') by a concurrent caller is skipped.
+    with open_db(dispatch_db) as db:
+        db.execute(
+            "UPDATE print_submission_parts SET lifecycle_status = 'queued' WHERE id = ?",
+            (part_id,),
+        )
+    assert dispatch_worker.dispatch_next_for_printer(dispatch_db, "one") is None
+
+    # On upload failure the claim is restored to 'submitted'.
+    with open_db(dispatch_db) as db:
+        db.execute(
+            "UPDATE print_submission_parts SET lifecycle_status = 'submitted' WHERE id = ?",
+            (part_id,),
+        )
+        db.execute(
+            "UPDATE printers SET status = 'available', active_batch_id = NULL WHERE id = 'one'"
+        )
+        db.execute(
+            "UPDATE print_submissions SET status = 'submitted' WHERE id = ?", (sub_id,)
+        )
+        # Clear the batch created by the first dispatch so the part is a
+        # candidate again.
+        db.execute("UPDATE dispatch_batches SET state = 'canceled'")
+
+    class FailingAdapter:
+        def upload_gcode(self, filename: str, gcode: bytes, *, start_print: bool = False):
+            raise RuntimeError("printer offline")
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(
+        printer_gateway,
+        "get_adapter_for_printer",
+        lambda _pid, _url, auth_token=None: FailingAdapter(),
+    )
+    with pytest.raises(RuntimeError):
+        dispatch_worker.dispatch_next_for_printer(dispatch_db, "one")
+    with open_db(dispatch_db) as db:
+        row = db.execute(
+            "SELECT lifecycle_status FROM print_submission_parts WHERE id = ?", (part_id,)
+        ).fetchone()
+        printer = db.execute(
+            "SELECT status, active_batch_id FROM printers WHERE id = 'one'"
+        ).fetchone()
+    assert row[0] == "submitted"
+    assert printer[0] == "available" and printer[1] is None

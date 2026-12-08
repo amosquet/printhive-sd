@@ -756,6 +756,30 @@ def dispatch_approved_submission(
             )
             db.commit()
 
+    def _restore_part_claim() -> None:
+        with open_db(db_url, auth_token=auth_token) as db:
+            db.execute(
+                """UPDATE print_submission_parts
+                   SET lifecycle_status = 'submitted', version = version + 1, updated_at = ?
+                   WHERE id = ? AND lifecycle_status = 'queued'""",
+                (_utc_iso(), part_id),
+            )
+            db.commit()
+
+    # Atomically claim the part as well so the queue worker cannot pick it up
+    # while this dispatch is slicing and uploading.
+    with open_db(db_url, auth_token=auth_token) as db:
+        claimed_part = db.execute(
+            """UPDATE print_submission_parts
+               SET lifecycle_status = 'queued', version = version + 1, updated_at = ?
+               WHERE id = ? AND lifecycle_status = 'submitted'""",
+            (now_iso, part_id),
+        )
+        if claimed_part.rowcount != 1:
+            _restore_submission_claim()
+            raise HTTPException(409, "Part was claimed by a concurrent dispatch.")
+        db.commit()
+
     if slice_row is not None and slice_row["gcode"] is not None:
         slice_id: str | None = str(slice_row["id"])
         gcode_bytes = bytes(slice_row["gcode"])
@@ -766,9 +790,11 @@ def dispatch_approved_submission(
             try:
                 sliced = slice_part_for_printer(db, part_id, model_key)
             except UnsupportedJob as exc:
+                _restore_part_claim()
                 _restore_submission_claim()
                 raise HTTPException(400, str(exc)) from exc
             except Exception as exc:
+                _restore_part_claim()
                 _restore_submission_claim()
                 raise HTTPException(502, f"Slicing failed: {exc}") from exc
             gcode_bytes = bytes(sliced["gcode"])
@@ -798,6 +824,7 @@ def dispatch_approved_submission(
                 (batch_id, now_iso, body.printer_id),
             )
             if claimed.rowcount != 1:
+                _restore_part_claim()
                 _restore_submission_claim()
                 raise HTTPException(409, "Target printer is unavailable for dispatch.")
             db.commit()
@@ -820,10 +847,12 @@ def dispatch_approved_submission(
         )
     except PrinterError as exc:
         _release_printer_claim()
+        _restore_part_claim()
         _restore_submission_claim()
         raise HTTPException(400, str(exc)) from exc
     except Exception:
         _release_printer_claim()
+        _restore_part_claim()
         _restore_submission_claim()
         raise
 
@@ -833,10 +862,12 @@ def dispatch_approved_submission(
         )
     except PrinterError as exc:
         _release_printer_claim()
+        _restore_part_claim()
         _restore_submission_claim()
         raise HTTPException(502, f"Printer upload failed: {exc}") from exc
     except Exception:
         _release_printer_claim()
+        _restore_part_claim()
         _restore_submission_claim()
         raise
     finally:
