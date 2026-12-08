@@ -681,3 +681,101 @@ def test_part_modification_rejects_blank_material_and_color():
     mod = PartModification(part_id="p1", material="  PLA  ", color=" black ")
     assert mod.material == "PLA"
     assert mod.color == "black"
+
+
+def test_operator_queue_endpoint_lists_active_items_and_filters(approval_env):
+    printing_sub, printing_part = _seed_submission(
+        approval_env, title="Active Bracket", with_completed_slice=True
+    )
+    queued_sub, _queued_part = _seed_submission(
+        approval_env, title="Queued Gear", with_completed_slice=True
+    )
+    _pending_sub, _pending_part = _seed_submission(
+        approval_env, title="Pending Enclosure", with_completed_slice=False
+    )
+    rejected_sub, _rejected_part = _seed_submission(
+        approval_env, title="Rejected Part", with_completed_slice=False
+    )
+    done_sub, done_part = _seed_submission(
+        approval_env, title="Finished Part", with_completed_slice=True
+    )
+
+    now_iso = _utc_iso()
+    batch_id = str(uuid4())
+    with open_db(approval_env) as db:
+        db.execute(
+            """UPDATE print_submissions
+               SET status = 'printing', approval_status = 'approved'
+               WHERE id = ?""",
+            (printing_sub,),
+        )
+        db.execute(
+            "UPDATE print_submission_parts SET lifecycle_status = 'printing' WHERE id = ?",
+            (printing_part,),
+        )
+        db.execute(
+            """INSERT INTO dispatch_batches
+                   (id, title, printer_id, printer_model_key, material, color, profile, state,
+                    duration_s, submitted_at, started_at, created_at, updated_at)
+               VALUES (?, 'Active Bracket', 'prusa-core-one+', 'prusa-core-one+', 'PLA', 'black', 'standard',
+                       'printing', 1200, ?, ?, ?, ?)""",
+            (batch_id, now_iso, now_iso, now_iso, now_iso),
+        )
+        db.execute(
+            """INSERT INTO dispatch_batch_items (batch_id, part_id, copy_index, outcome)
+               VALUES (?, ?, 0, 'printing')""",
+            (batch_id, printing_part),
+        )
+        db.execute(
+            """UPDATE print_submissions
+               SET status = 'queued', approval_status = 'approved'
+               WHERE id = ?""",
+            (queued_sub,),
+        )
+        db.execute(
+            "UPDATE print_submissions SET approval_status = 'rejected' WHERE id = ?",
+            (rejected_sub,),
+        )
+        db.execute(
+            """UPDATE print_submissions
+               SET status = 'picked_up', approval_status = 'approved'
+               WHERE id = ?""",
+            (done_sub,),
+        )
+        db.execute(
+            "UPDATE print_submission_parts SET lifecycle_status = 'picked_up' WHERE id = ?",
+            (done_part,),
+        )
+        db.commit()
+
+    with TestClient(create_app()) as client:
+        assert client.get("/api/operator/queue").status_code == 401
+        _login_operator(client)
+
+        all_resp = client.get("/api/operator/queue")
+        assert all_resp.status_code == 200
+        payload = all_resp.json()
+        assert payload["counts"] == {
+            "all": 3,
+            "printing": 1,
+            "queued": 1,
+            "pending_approval": 1,
+        }
+        titles = [item["title"] for item in payload["items"]]
+        assert titles == ["Active Bracket", "Queued Gear", "Pending Enclosure"]
+
+        first = payload["items"][0]
+        assert first["queue_state"] == "printing"
+        assert first["assigned_printer_id"] == "prusa-core-one+"
+        assert first["parts"][0]["bbox_x_mm"] == 40.0
+        assert first["parts"][0]["slices"][0]["status"] == "completed"
+        assert first["parts"][0]["batch"]["batch_state"] == "printing"
+
+        queued_only = client.get("/api/operator/queue?status=queued").json()
+        assert [i["title"] for i in queued_only["items"]] == ["Queued Gear"]
+
+        pending_only = client.get("/api/operator/queue?status=pending_approval").json()
+        assert [i["title"] for i in pending_only["items"]] == ["Pending Enclosure"]
+
+        dash = client.get("/api/operator/dashboard").json()
+        assert dash["queue_count"] == 3

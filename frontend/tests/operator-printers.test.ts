@@ -63,6 +63,14 @@ describe("operator printer API and setup page", () => {
 		expect(source).toContain("syncProviderFields");
 		expect(source).toContain("buildPrinterPayload");
 		expect(source).toContain("cameraBadgeFor");
+		expect(source).toContain("remove-printer");
+		expect(source).toContain('method: "DELETE"');
+		expect(source).toContain("edit-printer");
+		expect(source).toContain('method: "PATCH"');
+		expect(source).toContain("buildPrinterUpdatePayload");
+		expect(source).toContain("edit-printer-dialog");
+		expect(source).toContain("cancel-print");
+		expect(source).toContain("/cancel");
 	});
 
 	test("buildPrinterPayload maps each provider's fields to the API payload", async () => {
@@ -131,5 +139,30 @@ describe("operator printer API and setup page", () => {
 		expect(cameraBadgeFor(502, 0, true)).toEqual({ text: "OFFLINE", offline: true, emptyText: null });
 		expect(cameraBadgeFor(200, 0, false)).toEqual({ text: "OFFLINE", offline: true, emptyText: "Camera unreachable" });
 		expect(cameraBadgeFor(null, 0, false).text).toBe("OFFLINE");
+	});
+
+	test("buildPrinterUpdatePayload and describePrinterEndpoint support editing IP and settings", async () => {
+		const { buildPrinterUpdatePayload, describePrinterEndpoint } = await import("../src/scripts/printer-form");
+		const fd = new FormData();
+		fd.set("display_name", "Core One Updated");
+		fd.set("manufacturer", "Prusa Research");
+		fd.set("model_key", "prusa-core-one+");
+		fd.set("build_width_mm", "250");
+		fd.set("build_depth_mm", "220");
+		fd.set("build_height_mm", "270");
+		fd.set("provider", "prusa_link");
+		fd.set("transport", "direct");
+		fd.set("base_url", "http://172.20.10.42");
+		fd.set("api_key", "");
+		fd.set("camera_stream_url", "");
+		fd.set("enabled", "on");
+		const payload = buildPrinterUpdatePayload(fd);
+		expect(payload.display_name).toBe("Core One Updated");
+		expect(payload.build_width_mm).toBe(250);
+		expect(payload.connection.config).toEqual({ base_url: "http://172.20.10.42", auth_type: "api_key" });
+		expect(payload.connection.credentials).toEqual({});
+		expect(payload.connection.preserve_credentials).toBe(true);
+		expect(describePrinterEndpoint(payload.connection)).toBe("http://172.20.10.42");
+		expect(describePrinterEndpoint({ provider: "bambu", config: { mode: "cloud", region: "us", serial: "01P" } })).toBe("Cloud (us) · 01P");
 	});
 });

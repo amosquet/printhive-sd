@@ -10,11 +10,20 @@ from pathlib import Path
 from typing import Annotated, Any, Literal
 from uuid import uuid4
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from fastapi import (
+    APIRouter,
+    BackgroundTasks,
+    Depends,
+    HTTPException,
+    Query,
+    Request,
+    Response,
+)
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from . import printer_gateway
 from .db import open_db
+from .email_service import enqueue_printing_notifications, flush_notification_outbox
 from .operator_api import (
     _database_config,
     _dict_one,
@@ -151,6 +160,7 @@ def _load_parts_for_submissions(
                            status,
                            duration_s,
                            filament_mm,
+                           error,
                            updated_at
                     FROM part_slices
                     WHERE part_id IN ({part_placeholders})
@@ -160,6 +170,30 @@ def _load_parts_for_submissions(
         )
         for row in slice_rows:
             slices_by_part.setdefault(str(row["part_id"]), []).append(row)
+
+    batches_by_part: dict[str, dict[str, Any]] = {}
+    if part_ids:
+        part_placeholders = ",".join("?" for _ in part_ids)
+        batch_rows = _dicts(
+            db.execute(
+                f"""SELECT dbi.part_id,
+                           b.id AS batch_id,
+                           b.state AS batch_state,
+                           b.printer_id,
+                           pr.name AS printer_name,
+                           b.started_at,
+                           b.duration_s
+                    FROM dispatch_batch_items dbi
+                    JOIN dispatch_batches b ON b.id = dbi.batch_id
+                    LEFT JOIN printers pr ON pr.id = b.printer_id
+                    WHERE dbi.part_id IN ({part_placeholders})
+                      AND b.state NOT IN ('canceled')
+                    ORDER BY b.created_at DESC""",
+                tuple(part_ids),
+            )
+        )
+        for row in batch_rows:
+            batches_by_part.setdefault(str(row["part_id"]), row)
 
     colors = _color_lookup(materials)
     by_submission: dict[str, list[dict[str, Any]]] = {}
@@ -206,6 +240,18 @@ def _load_parts_for_submissions(
                     if completed_slice
                     else None
                 ),
+                "slices": [
+                    {
+                        "printer_model_key": s["printer_model_key"],
+                        "status": s["status"],
+                        "duration_s": s["duration_s"],
+                        "filament_mm": s["filament_mm"],
+                        "error": s.get("error"),
+                        "updated_at": s["updated_at"],
+                    }
+                    for s in slices
+                ],
+                "batch": batches_by_part.get(part_id),
             }
         )
     return by_submission
@@ -253,6 +299,97 @@ def _fetch_submission_detail(db, submission_id: str) -> dict[str, Any] | None:
     parts_map = _load_parts_for_submissions(db, [submission_id], materials)
     sub["parts"] = parts_map.get(submission_id, [])
     return sub
+
+
+def _queue_bucket(sub: dict[str, Any]) -> str:
+    parts = sub.get("parts") or []
+    if sub.get("status") == "printing" or any(
+        p.get("lifecycle_status") == "printing" for p in parts
+    ):
+        return "printing"
+    if (sub.get("approval_status") or "pending") == "pending":
+        return "pending_approval"
+    return "queued"
+
+
+@router.get("/operator/queue")
+def list_operator_queue(
+    request: Request,
+    _operator: Annotated[dict[str, Any], Depends(current_operator)],
+    status: Literal["all", "printing", "queued", "pending_approval"] = Query(default="all"),
+) -> dict[str, Any]:
+    db_url, auth_token = _database_config(request)
+    with open_db(db_url, auth_token=auth_token) as db:
+        materials = _list_materials_with_colors(db)
+        submissions = _dicts(
+            db.execute(
+                """SELECT s.id, s.title, s.email, s.notes, s.status, s.priority,
+                          COALESCE(s.approval_status, 'pending') AS approval_status,
+                          s.reviewed_by, s.reviewed_at, s.rejection_message,
+                          s.operator_note, s.created_at, s.updated_at
+                   FROM print_submissions s
+                   WHERE COALESCE(s.approval_status, 'pending') != 'rejected'
+                     AND (
+                         s.status IN ('submitted', 'slicing', 'queued', 'printing')
+                         OR EXISTS (
+                             SELECT 1 FROM print_submission_parts sp
+                             WHERE sp.submission_id = s.id
+                               AND sp.lifecycle_status IN (
+                                   'submitted', 'slicing', 'queued', 'printing',
+                                   'awaiting_clearance', 'requeued'
+                               )
+                         )
+                     )
+                   ORDER BY s.priority DESC, s.created_at ASC"""
+            )
+        )
+        parts_map = _load_parts_for_submissions(
+            db, [str(s["id"]) for s in submissions], materials
+        )
+
+    bucket_rank = {"printing": 0, "queued": 1, "pending_approval": 2}
+    counts = {"all": 0, "printing": 0, "queued": 0, "pending_approval": 0}
+    enriched: list[dict[str, Any]] = []
+    for sub in submissions:
+        sub_parts = parts_map.get(str(sub["id"]), [])
+        sub["parts"] = sub_parts
+        bucket = _queue_bucket(sub)
+        sub["queue_state"] = bucket
+        active_batch = next(
+            (p["batch"] for p in sub_parts if p.get("batch")),
+            None,
+        )
+        sub["assigned_printer_id"] = (
+            active_batch.get("printer_id") if active_batch else None
+        )
+        sub["assigned_printer_name"] = (
+            active_batch.get("printer_name") if active_batch else None
+        )
+        sub["batch_id"] = active_batch.get("batch_id") if active_batch else None
+        sub["batch_state"] = active_batch.get("batch_state") if active_batch else None
+        sub["started_at"] = active_batch.get("started_at") if active_batch else None
+        counts["all"] += 1
+        counts[bucket] += 1
+        enriched.append(sub)
+
+    enriched.sort(
+        key=lambda s: (
+            bucket_rank.get(s["queue_state"], 9),
+            -float(s.get("priority") or 0.0),
+            str(s.get("created_at") or ""),
+        )
+    )
+    filtered = (
+        enriched
+        if status == "all"
+        else [s for s in enriched if s["queue_state"] == status]
+    )
+    return {
+        "items": filtered,
+        "counts": counts,
+        "materials": materials,
+        "server_time": _utc_iso(),
+    }
 
 
 @router.get("/operator/approvals")
@@ -359,6 +496,7 @@ def approve_submission(
     body: ApproveSubmissionRequest,
     request: Request,
     operator: Annotated[dict[str, Any], Depends(mutation_operator)],
+    background_tasks: BackgroundTasks,
 ) -> dict[str, Any]:
 
     db_url, auth_token = _database_config(request)
@@ -551,6 +689,7 @@ def approve_submission(
         db.commit()
         updated = _fetch_submission_detail(db, submission_id)
 
+    background_tasks.add_task(flush_notification_outbox, db_url, auth_token)
     return {
         "submission": updated,
         "modified_parts": modified_parts,
@@ -565,6 +704,7 @@ def reject_submission(
     body: RejectSubmissionRequest,
     request: Request,
     operator: Annotated[dict[str, Any], Depends(mutation_operator)],
+    background_tasks: BackgroundTasks,
 ) -> dict[str, Any]:
 
     db_url, auth_token = _database_config(request)
@@ -651,6 +791,7 @@ def reject_submission(
         db.commit()
         updated = _fetch_submission_detail(db, submission_id)
 
+    background_tasks.add_task(flush_notification_outbox, db_url, auth_token)
     return {
         "submission": updated,
         "server_time": now_iso,
@@ -663,6 +804,7 @@ def dispatch_approved_submission(
     body: DispatchSubmissionRequest,
     request: Request,
     operator: Annotated[dict[str, Any], Depends(mutation_operator)],
+    background_tasks: BackgroundTasks,
 ) -> dict[str, Any]:
     from .slice_worker import UnsupportedJob, slice_part_for_printer
 
@@ -963,7 +1105,17 @@ def dispatch_approved_submission(
                 now_iso,
             ),
         )
+        if body.start_print:
+            enqueue_printing_notifications(
+                db,
+                batch_id,
+                now_iso,
+                printer_name=str(printer["name"]),
+            )
         db.commit()
+
+    if body.start_print:
+        background_tasks.add_task(flush_notification_outbox, db_url, auth_token)
 
     try:
         printer_gateway.refresh_printer(body.printer_id, db_url, auth_token=auth_token)

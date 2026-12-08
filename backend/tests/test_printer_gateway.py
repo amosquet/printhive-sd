@@ -658,6 +658,51 @@ def test_refresh_printer_tunneled_prusa_link_and_outage(
     assert refresh_printer("does-not-exist", db_url) is None
 
 
+def test_refresh_printer_moves_printing_batch_to_clearance_when_printer_stops(
+    tmp_path: Path,
+) -> None:
+    db_url = _setup_db(tmp_path)
+    _seed_printer(db_url, "p-stopped")
+    with open_db(db_url) as db:
+        db.execute(
+            """INSERT INTO dispatch_batches
+                   (id, printer_id, printer_model_key, title, material, color, profile,
+                    state, submitted_at, started_at)
+               VALUES ('batch-stopped', 'p-stopped', 'prusa-core-one+', 'Clip',
+                       'PLA', 'black', 'standard', 'printing',
+                       '2026-12-07T23:00:00.000Z', '2026-12-07T23:01:00.000Z')"""
+        )
+        db.execute(
+            "UPDATE printers SET status = 'printing', active_batch_id = 'batch-stopped' WHERE id = 'p-stopped'"
+        )
+    upsert_connection_spec(
+        PrinterConnectionSpec(
+            printer_id="p-stopped",
+            provider="prusa_link",
+            transport="direct",
+            config={"base_url": "http://printer.local", "auth_type": "api_key"},
+            credentials={"api_key": "k"},
+        ),
+        db_url,
+    )
+    stopped_transport = httpx.MockTransport(
+        lambda _req: httpx.Response(
+            200,
+            json={"printer": {"state": "STOPPED", "temp_nozzle": 40.0, "temp_bed": 30.0}},
+        )
+    )
+    tele = refresh_printer("p-stopped", db_url, http_transport=stopped_transport)
+    assert tele is not None
+    with open_db(db_url) as db:
+        assert db.execute("SELECT status, bed_clear FROM printers WHERE id = 'p-stopped'").fetchone() == (
+            "finished_needs_clearing",
+            0,
+        )
+        assert db.execute("SELECT state, finished_at FROM dispatch_batches WHERE id = 'batch-stopped'").fetchone()[0] == (
+            "awaiting_clearance"
+        )
+
+
 def test_refresh_all_printers(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

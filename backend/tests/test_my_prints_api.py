@@ -368,3 +368,160 @@ def test_public_queue_returns_printing_and_queued_jobs_without_pii(
         assert "secret@purdue.edu" not in res.text
         assert "secret2@purdue.edu" not in res.text
         assert len(data["printers"]) >= 1
+
+
+def test_member_can_delete_own_non_printing_submission(my_prints_db) -> None:
+    member_id = str(uuid4())
+    other_member_id = str(uuid4())
+    session_token = "delete-session-token"
+    csrf_token = "delete-csrf-token"
+    now_iso = _utc_iso()
+    expires_iso = _utc_iso(datetime.now(UTC) + timedelta(hours=2))
+
+    with open_db(my_prints_db) as db:
+        db.execute(
+            "INSERT INTO members (id, contact_email, created_at, updated_at) VALUES (?, ?, ?, ?)",
+            (member_id, "owner@purdue.edu", now_iso, now_iso),
+        )
+        db.execute(
+            "INSERT INTO members (id, contact_email, created_at, updated_at) VALUES (?, ?, ?, ?)",
+            (other_member_id, "other@purdue.edu", now_iso, now_iso),
+        )
+        db.execute(
+            """INSERT INTO member_identities
+                   (provider, subject, member_id, display_name, verified_email, organizer, active)
+               VALUES ('purduehackers', 'phid-del-1', ?, 'Owner', 'owner@purdue.edu', 0, 1)""",
+            (member_id,),
+        )
+        db.execute(
+            """INSERT INTO member_sessions
+                   (token_hash, provider, subject, organizer, csrf_hash, expires_at, created_at)
+               VALUES (?, 'purduehackers', 'phid-del-1', 0, ?, ?, ?)""",
+            (_digest_hex(session_token), _digest_hex(csrf_token), expires_iso, now_iso),
+        )
+        sub_queued, part_queued = _insert_submission(
+            db,
+            title="Queued Print",
+            email="owner@purdue.edu",
+            member_id=member_id,
+        )
+        slice_queued = str(uuid4())
+        db.execute(
+            """INSERT INTO part_slices (id, part_id, printer_model_key, status, duration_s)
+               VALUES (?, ?, 'prusa-core-one+', 'completed', 600.0)""",
+            (slice_queued, part_queued),
+        )
+        ready_batch = str(uuid4())
+        db.execute(
+            """INSERT INTO dispatch_batches
+                   (id, printer_id, printer_model_key, title, material, color,
+                    profile, state, submitted_at, created_at, updated_at)
+               VALUES (?, NULL, 'prusa-core-one+', 'Queued Print', 'PLA', 'black',
+                       'standard', 'ready', ?, ?, ?)""",
+            (ready_batch, now_iso, now_iso, now_iso),
+        )
+        db.execute(
+            """INSERT INTO dispatch_batch_items (batch_id, part_id, copy_index, part_slice_id)
+               VALUES (?, ?, 0, ?)""",
+            (ready_batch, part_queued, slice_queued),
+        )
+
+        sub_printing, part_printing = _insert_submission(
+            db,
+            title="Active Print",
+            email="owner@purdue.edu",
+            member_id=member_id,
+            status="printing",
+        )
+        printing_batch = str(uuid4())
+        db.execute(
+            """INSERT INTO dispatch_batches
+                   (id, printer_id, printer_model_key, title, material, color,
+                    profile, state, submitted_at, started_at, created_at, updated_at)
+               VALUES (?, 'prusa-core-one+', 'prusa-core-one+', 'Active Print', 'PLA', 'black',
+                       'standard', 'printing', ?, ?, ?, ?)""",
+            (printing_batch, now_iso, now_iso, now_iso, now_iso),
+        )
+        db.execute(
+            """INSERT INTO dispatch_batch_items (batch_id, part_id, copy_index)
+               VALUES (?, ?, 0)""",
+            (printing_batch, part_printing),
+        )
+
+        sub_other, _ = _insert_submission(
+            db,
+            title="Other User Print",
+            email="other@purdue.edu",
+            member_id=other_member_id,
+        )
+
+    with TestClient(create_app()) as client:
+        assert client.delete(f"/api/my-prints/{sub_queued}").status_code == 401
+
+        client.cookies.set("printhive_operator", session_token)
+        client.cookies.set("printhive_csrf", csrf_token)
+        headers = {"X-CSRF-Token": csrf_token}
+
+        assert client.delete(f"/api/my-prints/{sub_queued}").status_code == 403
+        assert client.delete("/api/my-prints/not-a-uuid", headers=headers).status_code == 404
+        assert client.delete(f"/api/my-prints/{uuid4()}", headers=headers).status_code == 404
+        assert client.delete(f"/api/my-prints/{sub_other}", headers=headers).status_code == 403
+        assert client.delete(f"/api/my-prints/{sub_printing}", headers=headers).status_code == 409
+
+        deleted = client.delete(f"/api/my-prints/{sub_queued}", headers=headers)
+        assert deleted.status_code == 200, deleted.text
+        assert deleted.json() == {"ok": True, "deleted": sub_queued}
+
+        remaining_ids = [p["id"] for p in client.get("/api/my-prints").json()["prints"]]
+        assert sub_queued not in remaining_ids
+        assert sub_printing in remaining_ids
+
+    with open_db(my_prints_db) as db:
+        assert db.execute("SELECT 1 FROM print_submissions WHERE id = ?", (sub_queued,)).fetchone() is None
+        assert db.execute("SELECT 1 FROM print_submission_parts WHERE id = ?", (part_queued,)).fetchone() is None
+        assert db.execute("SELECT 1 FROM dispatch_batches WHERE id = ?", (ready_batch,)).fetchone() is None
+        audit = db.execute(
+            "SELECT event_type FROM audit_events WHERE entity_type = 'submission' AND entity_id = ?",
+            (sub_queued,),
+        ).fetchone()
+        assert audit == ("submission_deleted",)
+
+
+def test_completed_part_not_stuck_as_printing_when_submission_status_stale(my_prints_db) -> None:
+    now_iso = _utc_iso()
+    with open_db(my_prints_db) as db:
+        sub_id, part_id = _insert_submission(
+            db,
+            title="cable clip",
+            email="student@purdue.edu",
+            status="printing",
+        )
+        db.execute(
+            """UPDATE print_submission_parts
+               SET lifecycle_status = 'ready_for_pickup', current_cubby_code = 'A-01'
+               WHERE id = ?""",
+            (part_id,),
+        )
+        batch_id = str(uuid4())
+        db.execute(
+            """INSERT INTO dispatch_batches
+                   (id, printer_id, printer_model_key, title, material, color,
+                    profile, state, submitted_at, started_at, finished_at, cleared_at)
+               VALUES (?, 'prusa-core-one+', 'prusa-core-one+', 'cable clip', 'PLA', 'black',
+                       'standard', 'completed', ?, ?, ?, ?)""",
+            (batch_id, now_iso, now_iso, now_iso, now_iso),
+        )
+        db.execute(
+            """INSERT INTO dispatch_batch_items
+                   (batch_id, part_id, copy_index, outcome, cubby_code)
+               VALUES (?, ?, 0, 'success', 'A-01')""",
+            (batch_id, part_id),
+        )
+
+    with TestClient(create_app()) as client:
+        res = client.get(f"/api/my-prints?ids={sub_id}")
+        assert res.status_code == 200
+        item = res.json()["prints"][0]
+        assert item["status"] == "ready"
+        assert item["cubby"] == "A-01"
+        assert item["progress"] == 100

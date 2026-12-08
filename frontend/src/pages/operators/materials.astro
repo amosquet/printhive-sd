@@ -45,7 +45,7 @@ import OperatorLayout from "../../layouts/OperatorLayout.astro";
 	<script>
 		import { api, requireSession } from "../../scripts/operator-api";
 		import { escapeHtml as escape } from "../../scripts/operator-ui";
-		import { resolveColor, type Material, type MaterialColor } from "../../scripts/print-settings";
+		import { formatColorLabel, isRandomColor, resolveColor, type FilamentProfile, type Material, type MaterialColor } from "../../scripts/print-settings";
 
 		const statusNode = document.querySelector<HTMLElement>("#materials-status")!;
 		const errorNode = document.querySelector<HTMLElement>("#materials-error")!;
@@ -58,9 +58,32 @@ import OperatorLayout from "../../layouts/OperatorLayout.astro";
 		const newCodeInput = document.querySelector<HTMLInputElement>("#new-material-code")!;
 		const newHexLabel = document.querySelector<HTMLElement>("#new-material-hex")!;
 
+		const BED_TYPES = ["Hot Plate", "Cool Plate", "Textured PEI Plate", "Engineering Plate"] as const;
+		const PRESET_LABELS: Record<string, string> = {
+			pla: "PLA",
+			petg: "PETG",
+			abs: "ABS",
+			asa: "ASA",
+			tpu: "TPU / Flex",
+		};
+		const FALLBACK_PROFILE: FilamentProfile = {
+			preset: "pla",
+			bed_type: "Hot Plate",
+			nozzle_temp_c: 220,
+			nozzle_temp_initial_c: 230,
+			bed_temp_c: 60,
+			bed_temp_initial_c: 60,
+			fan_min_speed: 85,
+			fan_max_speed: 100,
+			max_volumetric_speed: 15,
+			flow_ratio: 1,
+		};
+
 		let materials: Material[] = [];
+		let filamentPresets: Record<string, FilamentProfile> = {};
 		let busy = false;
 		const draftColorInputs = new Map<number, { name: string; code: string; customCode: boolean }>();
+		const openProfileDetails = new Set<number>();
 
 		function showStatus(text: string) {
 			errorNode.hidden = true;
@@ -91,6 +114,9 @@ import OperatorLayout from "../../layouts/OperatorLayout.astro";
 					const draft = draftColorInputs.get(mat.id) ?? { name: "", code: "#2563eb", customCode: false };
 					const onlyOneMaterial = materials.length === 1;
 					const onlyOneColor = mat.colors.length === 1;
+					const fp = mat.filament_profile ?? FALLBACK_PROFILE;
+					const isOpen = openProfileDetails.has(mat.id);
+					const presetKeys = Object.keys(filamentPresets).length ? Object.keys(filamentPresets) : Object.keys(PRESET_LABELS);
 					return `<article class="material-card" data-material-id="${mat.id}">
 						<div class="material-card-top">
 							<div class="material-card-title">
@@ -105,19 +131,29 @@ import OperatorLayout from "../../layouts/OperatorLayout.astro";
 						<div class="color-badge-list" aria-label="Colours for ${escape(mat.name)}">
 							${mat.colors
 								.map((col: MaterialColor) => {
+									const randomBadge = isRandomColor(col.name);
 									const swatch = resolveColor(col.name, col.code);
 									return `<span class="color-badge ${col.is_default ? "is-default" : ""}">
-										<i class="swatch" style="background-color: ${escape(swatch)}"></i>
-										<span>${escape(col.name)}</span>
+										<i class="swatch ${randomBadge ? "is-random" : ""}" ${randomBadge ? "" : `style="background-color: ${escape(swatch)}"`}></i>
+										<span>${escape(formatColorLabel(col.name))}</span>
 										${
 											col.is_default
 												? `<span class="color-default-tag" aria-label="Default colour for ${escape(mat.name)}">Default</span>`
-												: `<button type="button" class="set-default-color" data-default-color="${mat.id}:${col.id}" ${busy ? "disabled" : ""} aria-label="Set ${escape(col.name)} as default colour for ${escape(mat.name)}">Set default</button>`
+												: `<button type="button" class="set-default-color" data-default-color="${mat.id}:${col.id}" ${busy ? "disabled" : ""} aria-label="Set ${escape(formatColorLabel(col.name))} as default colour for ${escape(mat.name)}">Set default</button>`
 										}
-										<button type="button" class="remove-color" data-remove-color="${mat.id}:${col.id}" ${busy || onlyOneColor ? "disabled" : ""} title="${onlyOneColor ? "Each material must have at least one colour." : `Remove colour ${escape(col.name)}`}" aria-label="Remove colour ${escape(col.name)} from ${escape(mat.name)}">×</button>
+										<button type="button" class="remove-color" data-remove-color="${mat.id}:${col.id}" ${busy || onlyOneColor ? "disabled" : ""} title="${onlyOneColor ? "Each material must have at least one colour." : `Remove colour ${escape(formatColorLabel(col.name))}`}" aria-label="Remove colour ${escape(formatColorLabel(col.name))} from ${escape(mat.name)}">×</button>
 									</span>`;
 								})
 								.join("")}
+							${
+								!mat.colors.some((col: MaterialColor) => isRandomColor(col.name))
+									? `<span class="color-badge random-built-in" title="Always offered to students on the submit form so any loaded colour can be used">
+										<i class="swatch is-random"></i>
+										<span>Random (any colour)</span>
+										<button type="button" class="set-default-color" data-default-random-color="${mat.id}" ${busy ? "disabled" : ""} aria-label="Set Random (any colour) as default colour for ${escape(mat.name)}">Set default</button>
+									</span>`
+									: ""
+							}
 						</div>
 						<form class="add-color-form" data-add-color-form="${mat.id}">
 							<label class="sr-only" for="color-name-${mat.id}">Colour name for ${escape(mat.name)}</label>
@@ -126,6 +162,81 @@ import OperatorLayout from "../../layouts/OperatorLayout.astro";
 							<input id="color-picker-${mat.id}" data-color-picker="${mat.id}" type="color" value="${escape(draft.code)}" ${busy ? "disabled" : ""} title="Select colour shade" />
 							<button type="submit" class="button secondary" ${busy ? "disabled" : ""}>Add colour</button>
 						</form>
+						<details class="filament-profile-details" data-filament-details="${mat.id}" ${isOpen ? "open" : ""}>
+							<summary>
+								<span>Filament profile · ${escape(fp.bed_type)} · ${fp.nozzle_temp_c}°C nozzle · ${fp.bed_temp_c}°C bed</span>
+								${mat.filament_profile_customized ? `<span class="profile-custom-tag">Custom</span>` : `<span class="profile-preset-tag">Preset (${escape(PRESET_LABELS[fp.preset] ?? fp.preset.toUpperCase())})</span>`}
+							</summary>
+							<form class="filament-profile-form" data-filament-form="${mat.id}">
+								<div class="filament-profile-grid">
+									<label>
+										<span>Base preset</span>
+										<select name="preset" ${busy ? "disabled" : ""}>
+											${presetKeys
+												.map(
+													(key) =>
+														`<option value="${escape(key)}" ${fp.preset === key ? "selected" : ""}>${escape(PRESET_LABELS[key] ?? key.toUpperCase())}</option>`,
+												)
+												.join("")}
+										</select>
+									</label>
+									<label>
+										<span>Build plate type</span>
+										<select name="bed_type" ${busy ? "disabled" : ""}>
+											${BED_TYPES.map(
+												(bt) => `<option value="${escape(bt)}" ${fp.bed_type === bt ? "selected" : ""}>${escape(bt)}</option>`,
+											).join("")}
+										</select>
+									</label>
+									<label>
+										<span>Nozzle temp (°C)</span>
+										<input name="nozzle_temp_c" type="number" min="150" max="350" step="1" value="${fp.nozzle_temp_c}" ${busy ? "disabled" : ""} required />
+									</label>
+									<label>
+										<span>Initial layer nozzle (°C)</span>
+										<input name="nozzle_temp_initial_c" type="number" min="150" max="350" step="1" value="${fp.nozzle_temp_initial_c}" ${busy ? "disabled" : ""} required />
+									</label>
+									<label>
+										<span>Bed temp (°C)</span>
+										<input name="bed_temp_c" type="number" min="0" max="150" step="1" value="${fp.bed_temp_c}" ${busy ? "disabled" : ""} required />
+									</label>
+									<label>
+										<span>Initial layer bed (°C)</span>
+										<input name="bed_temp_initial_c" type="number" min="0" max="150" step="1" value="${fp.bed_temp_initial_c}" ${busy ? "disabled" : ""} required />
+									</label>
+									<label>
+										<span>Min fan speed (%)</span>
+										<input name="fan_min_speed" type="number" min="0" max="100" step="1" value="${fp.fan_min_speed}" ${busy ? "disabled" : ""} required />
+									</label>
+									<label>
+										<span>Max fan speed (%)</span>
+										<input name="fan_max_speed" type="number" min="0" max="100" step="1" value="${fp.fan_max_speed}" ${busy ? "disabled" : ""} required />
+									</label>
+									<label>
+										<span>Max volumetric speed (mm³/s)</span>
+										<input name="max_volumetric_speed" type="number" min="0.5" max="100" step="0.5" value="${fp.max_volumetric_speed}" ${busy ? "disabled" : ""} required />
+									</label>
+									<label>
+										<span>Flow ratio</span>
+										<input name="flow_ratio" type="number" min="0.5" max="1.5" step="0.01" value="${fp.flow_ratio}" ${busy ? "disabled" : ""} required />
+									</label>
+								</div>
+								<div class="filament-profile-actions">
+									<button type="submit" class="button" ${busy ? "disabled" : ""}>Save filament profile</button>
+									<button type="button" class="button secondary" data-import-filament="${mat.id}" ${busy ? "disabled" : ""}>Import JSON…</button>
+									<input type="file" accept=".json,application/json" data-import-file="${mat.id}" hidden />
+									<button type="button" class="text-button" data-toggle-paste="${mat.id}" ${busy ? "disabled" : ""}>Paste JSON</button>
+									<button type="button" class="text-button" data-reset-filament="${mat.id}" ${busy ? "disabled" : ""}>Load preset defaults</button>
+								</div>
+								<div class="filament-import-paste" data-paste-box="${mat.id}" hidden>
+									<label class="sr-only" for="paste-json-${mat.id}">Paste OrcaSlicer or PrusaSlicer filament JSON</label>
+									<textarea id="paste-json-${mat.id}" data-paste-text="${mat.id}" rows="4" placeholder='Paste OrcaSlicer or PrusaSlicer filament JSON (e.g. {"nozzle_temperature": ["220"], "hot_plate_temp": ["60"]})…'></textarea>
+									<div class="filament-profile-actions">
+										<button type="button" class="button secondary" data-apply-paste="${mat.id}" ${busy ? "disabled" : ""}>Apply pasted JSON</button>
+									</div>
+								</div>
+							</form>
+						</details>
 					</article>`;
 				})
 				.join("");
@@ -174,9 +285,26 @@ import OperatorLayout from "../../layouts/OperatorLayout.astro";
 					try {
 						const data = await api(`/api/materials/${matId}/colors/${colId}/default`, { method: "POST" });
 						materials = data.materials;
-						showStatus(`“${col?.name ?? "Colour"}” set as the default colour for ${mat?.name ?? "material"}.`);
+						showStatus(`“${col ? formatColorLabel(col.name) : "Colour"}” set as the default colour for ${mat?.name ?? "material"}.`);
 					} catch (reason) {
 						showError(reason instanceof Error ? reason.message : "Could not set default colour.");
+					} finally {
+						setBusy(false);
+					}
+				});
+			}
+
+			for (const btn of listNode.querySelectorAll<HTMLButtonElement>("[data-default-random-color]")) {
+				btn.addEventListener("click", async () => {
+					const matId = Number(btn.dataset.defaultRandomColor);
+					const mat = materials.find((m) => m.id === matId);
+					setBusy(true);
+					try {
+						const data = await api(`/api/materials/${matId}/colors/random/default`, { method: "POST" });
+						materials = data.materials;
+						showStatus(`“Random (any colour)” set as the default colour for ${mat?.name ?? "material"}.`);
+					} catch (reason) {
+						showError(reason instanceof Error ? reason.message : "Could not set Random as default colour.");
 					} finally {
 						setBusy(false);
 					}
@@ -245,6 +373,126 @@ import OperatorLayout from "../../layouts/OperatorLayout.astro";
 					}
 				});
 			}
+
+			function applyPresetToForm(form: HTMLFormElement, presetKey: string) {
+				const preset = filamentPresets[presetKey];
+				if (!preset) return;
+				const setVal = (field: string, value: string | number) => {
+					const el = form.elements.namedItem(field) as HTMLInputElement | HTMLSelectElement | null;
+					if (el) el.value = String(value);
+				};
+				setVal("bed_type", preset.bed_type);
+				setVal("nozzle_temp_c", preset.nozzle_temp_c);
+				setVal("nozzle_temp_initial_c", preset.nozzle_temp_initial_c);
+				setVal("bed_temp_c", preset.bed_temp_c);
+				setVal("bed_temp_initial_c", preset.bed_temp_initial_c);
+				setVal("fan_min_speed", preset.fan_min_speed);
+				setVal("fan_max_speed", preset.fan_max_speed);
+				setVal("max_volumetric_speed", preset.max_volumetric_speed);
+				setVal("flow_ratio", preset.flow_ratio);
+			}
+
+			for (const details of listNode.querySelectorAll<HTMLDetailsElement>("[data-filament-details]")) {
+				details.addEventListener("toggle", () => {
+					const matId = Number(details.dataset.filamentDetails);
+					if (details.open) openProfileDetails.add(matId);
+					else openProfileDetails.delete(matId);
+				});
+			}
+
+			for (const form of listNode.querySelectorAll<HTMLFormElement>("[data-filament-form]")) {
+				const matId = Number(form.dataset.filamentForm);
+				const presetSelect = form.elements.namedItem("preset") as HTMLSelectElement | null;
+				if (presetSelect) {
+					presetSelect.addEventListener("change", () => {
+						applyPresetToForm(form, presetSelect.value);
+					});
+				}
+				const resetBtn = form.querySelector<HTMLButtonElement>(`[data-reset-filament="${matId}"]`);
+				if (resetBtn && presetSelect) {
+					resetBtn.addEventListener("click", () => {
+						applyPresetToForm(form, presetSelect.value);
+					});
+				}
+				async function submitImportedJson(rawText: string) {
+					setBusy(true);
+					try {
+						const data = await api(`/api/materials/${matId}/filament-profile/import`, {
+							method: "POST",
+							body: JSON.stringify({ profile_json: rawText }),
+						});
+						materials = data.materials;
+						const label =
+							data.imported_from === "prusa"
+								? "PrusaSlicer"
+								: data.imported_from === "orca"
+									? "OrcaSlicer"
+									: "PrintHive";
+						showStatus(`Imported ${label} filament profile for ${data.material.name}.`);
+					} catch (reason) {
+						showError(reason instanceof Error ? reason.message : "Could not import filament JSON.");
+					} finally {
+						setBusy(false);
+					}
+				}
+				const importBtn = form.querySelector<HTMLButtonElement>(`[data-import-filament="${matId}"]`);
+				const importInput = form.querySelector<HTMLInputElement>(`[data-import-file="${matId}"]`);
+				if (importBtn && importInput) {
+					importBtn.addEventListener("click", () => importInput.click());
+					importInput.addEventListener("change", async () => {
+						const file = importInput.files?.[0];
+						importInput.value = "";
+						if (!file) return;
+						const text = await file.text();
+						await submitImportedJson(text);
+					});
+				}
+				const togglePasteBtn = form.querySelector<HTMLButtonElement>(`[data-toggle-paste="${matId}"]`);
+				const pasteBox = form.querySelector<HTMLElement>(`[data-paste-box="${matId}"]`);
+				const pasteArea = form.querySelector<HTMLTextAreaElement>(`[data-paste-text="${matId}"]`);
+				const applyPasteBtn = form.querySelector<HTMLButtonElement>(`[data-apply-paste="${matId}"]`);
+				if (togglePasteBtn && pasteBox) {
+					togglePasteBtn.addEventListener("click", () => {
+						pasteBox.hidden = !pasteBox.hidden;
+					});
+				}
+				if (applyPasteBtn && pasteArea) {
+					applyPasteBtn.addEventListener("click", async () => {
+						const raw = pasteArea.value.trim();
+						if (!raw) return;
+						await submitImportedJson(raw);
+					});
+				}
+				form.addEventListener("submit", async (event) => {
+					event.preventDefault();
+					const fd = new FormData(form);
+					const body: FilamentProfile = {
+						preset: String(fd.get("preset") ?? "pla"),
+						bed_type: String(fd.get("bed_type") ?? "Hot Plate") as FilamentProfile["bed_type"],
+						nozzle_temp_c: Number(fd.get("nozzle_temp_c")),
+						nozzle_temp_initial_c: Number(fd.get("nozzle_temp_initial_c")),
+						bed_temp_c: Number(fd.get("bed_temp_c")),
+						bed_temp_initial_c: Number(fd.get("bed_temp_initial_c")),
+						fan_min_speed: Number(fd.get("fan_min_speed")),
+						fan_max_speed: Number(fd.get("fan_max_speed")),
+						max_volumetric_speed: Number(fd.get("max_volumetric_speed")),
+						flow_ratio: Number(fd.get("flow_ratio")),
+					};
+					setBusy(true);
+					try {
+						const data = await api(`/api/materials/${matId}/filament-profile`, {
+							method: "PUT",
+							body: JSON.stringify(body),
+						});
+						materials = data.materials;
+						showStatus(`Filament profile updated for ${data.material.name}.`);
+					} catch (reason) {
+						showError(reason instanceof Error ? reason.message : "Could not update filament profile.");
+					} finally {
+						setBusy(false);
+					}
+				});
+			}
 		}
 
 		newColorInput.addEventListener("input", () => {
@@ -288,6 +536,7 @@ import OperatorLayout from "../../layouts/OperatorLayout.astro";
 		Promise.all([requireSession(), api("/api/materials")])
 			.then(([, data]) => {
 				materials = data.materials;
+				filamentPresets = data.filament_presets ?? {};
 				renderMaterials();
 			})
 			.catch((reason) => {

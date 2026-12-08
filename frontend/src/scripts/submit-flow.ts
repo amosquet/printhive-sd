@@ -25,7 +25,10 @@ import {
   normalizePartOverrides,
   partScale,
   partSupportAngle,
-  resolveColor,
+  materialColorsWithRandom,
+  formatColorLabel,
+  swatchStyle,
+  applySwatchAppearance,
   checkPrinterFit,
   type Material,
   type SharedPartSettings,
@@ -370,7 +373,7 @@ function fileOptionsHtml(): string {
     return `${p.name} — ${p.description}`;
   })();
   const material = activeMaterials.find((m) => m.name.toLowerCase() === resolved.material.toLowerCase()) ?? getDefaultMaterial(activeMaterials);
-  const colorOptions = material.colors.map((c) => [c.name, c.name] as [string, string]);
+  const colorOptions = materialColorsWithRandom(material).map((c) => [c.name, formatColorLabel(c.name)] as [string, string]);
   const supportsOptions = SUPPORTS.map((s) => [s, supportLabel(s)] as [string, string]);
   const unitsOptions: Array<[string, string]> = [
     ['mm', 'Millimeters (mm)'],
@@ -403,11 +406,11 @@ function fileOptionsHtml(): string {
         <div class="part-color-field">
           <label>Filament color
             <select data-override="color" aria-label="Filament color for this part">
-              <option value="">Use default (${esc(state.global.color)})</option>
+              <option value="">Use default (${esc(formatColorLabel(state.global.color))})</option>
               ${colorOptions.map(([v, t]) => `<option value="${esc(v)}" ${overrides.color === v ? 'selected' : ''}>${esc(t)}</option>`).join('')}
             </select>
           </label>
-          <i class="swatch" aria-hidden="true" style="background-color: ${resolveColor(resolved.color, colorCode(resolved))}"></i>
+          <i class="swatch" aria-hidden="true" style="${swatchStyle(resolved.color, colorCode(resolved))}"></i>
         </div>
         ${overrideSelect('supports', 'Supports', supportsOptions, supportLabel(state.global.supports))}
         <label>Support overhang angle
@@ -439,7 +442,7 @@ function renderReview() {
     .map((entry, i) => {
       const part = resolvePartSettings(state.global, state.partOptions.get(entry.file), activeMaterials);
       const profile = getProfile(part.profile);
-      const swatchHex = resolveColor(part.color, colorCode(part));
+      const swatchStyleText = swatchStyle(part.color, colorCode(part));
       const stem = entry.file.name.replace(/\.(stl|obj)$/i, '').trim() || `Part ${i + 1}`;
       const partTitle = files.length > 1 ? `${state.title.trim()} · ${stem}` : state.title.trim();
       const rot = state.orientations.get(entry.file) ?? DEFAULT_ROTATION;
@@ -460,7 +463,7 @@ function renderReview() {
   <dl class="settings-grid review-settings-grid">
     <div><dt>Print profile</dt><dd>${esc(profile.name)} · ${profile.layerHeight} mm · ${profile.walls} walls · ${profile.infill}% infill</dd></div>
     <div><dt>Material</dt><dd>${esc(part.material)}</dd></div>
-    <div><dt>Filament</dt><dd><i class="swatch" style="background-color: ${swatchHex}"></i>${esc(part.color)}</dd></div>
+    <div><dt>Filament</dt><dd><i class="swatch" style="${swatchStyleText}"></i>${esc(formatColorLabel(part.color))}</dd></div>
     <div><dt>Supports</dt><dd>${esc(supportLabel(part.supports))}</dd></div>
     <div><dt>Support angle</dt><dd>${angle === null || angle === undefined ? 'Printer default' : `${angle}°`}</dd></div>
     <div><dt>Copies</dt><dd>${part.copies}</dd></div>
@@ -738,8 +741,8 @@ function rebuildMaterialOptions() {
 function rebuildColorOptions() {
   const material = activeMaterials.find((m) => m.name.toLowerCase() === state.global.material.toLowerCase()) ?? getDefaultMaterial(activeMaterials);
   const select = $('#setting-color') as HTMLSelectElement;
-  select.innerHTML = material.colors
-    .map((c) => `<option value="${esc(c.name)}" ${c.name.toLowerCase() === state.global.color.toLowerCase() ? 'selected' : ''}>${esc(c.name)}</option>`)
+  select.innerHTML = materialColorsWithRandom(material)
+    .map((c) => `<option value="${esc(c.name)}" ${c.name.toLowerCase() === state.global.color.toLowerCase() ? 'selected' : ''}>${esc(formatColorLabel(c.name))}</option>`)
     .join('');
   updateSwatch();
 }
@@ -747,7 +750,7 @@ function rebuildColorOptions() {
 function updateSwatch() {
   const material = activeMaterials.find((m) => m.name.toLowerCase() === state.global.material.toLowerCase());
   const code = material?.colors.find((c) => c.name.toLowerCase() === state.global.color.toLowerCase())?.code;
-  ($('#color-swatch') as HTMLElement).style.backgroundColor = resolveColor(state.global.color, code);
+  applySwatchAppearance($('#color-swatch') as HTMLElement, state.global.color, code);
 }
 
 function updateGlobalSettings(change: Partial<SharedPartSettings>) {

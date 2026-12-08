@@ -1,0 +1,1 @@
+ALTER TABLE `materials` ADD `filament_profile` text;

@@ -190,9 +190,24 @@ def plan_batches(
     is packed onto its printer's plate from :data:`PRINTER_PLATES`.
     """
 
-    groups: dict[tuple[str, str, str, str], list[PrintJob]] = {}
+    by_pmp: dict[tuple[str, str, str], dict[str, list[PrintJob]]] = {}
     for job in jobs:
-        groups.setdefault(job.compatibility_key, []).append(job)
+        printer, material, color, profile = job.compatibility_key
+        by_pmp.setdefault((printer, material, profile), {}).setdefault(
+            color, []
+        ).append(job)
+
+    groups: dict[tuple[str, str, str, str], list[PrintJob]] = {}
+    for (printer, material, profile), color_buckets in by_pmp.items():
+        random_jobs = color_buckets.pop("random", [])
+        if random_jobs:
+            if color_buckets:
+                first_color = next(iter(color_buckets))
+                color_buckets[first_color].extend(random_jobs)
+            else:
+                color_buckets["random"] = random_jobs
+        for color, bucket_jobs in color_buckets.items():
+            groups[(printer, material, color, profile)] = bucket_jobs
 
     batches: list[Batch] = []
     for (printer, _, _, _), group_jobs in groups.items():

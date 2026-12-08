@@ -15,10 +15,12 @@ optionally a ``--datadir`` with the team's preset bundle via
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
 from pathlib import Path
+from typing import Any
 
 DEFAULT_MACOS_BUNDLE = Path("/Applications/OrcaSlicer.app/Contents/MacOS/OrcaSlicer")
 
@@ -42,6 +44,29 @@ FILAMENT_PRESETS: dict[str, str] = {
     "asa": "asa.filament.json",
     "tpu": "tpu.filament.json",
     "flex": "tpu.filament.json",
+}
+VALID_BED_TYPES: tuple[str, ...] = (
+    "Hot Plate",
+    "Cool Plate",
+    "Textured PEI Plate",
+    "Engineering Plate",
+)
+BED_TYPE_TEMP_KEYS: dict[str, tuple[str, str]] = {
+    "Hot Plate": ("hot_plate_temp", "hot_plate_temp_initial_layer"),
+    "Cool Plate": ("cool_plate_temp", "cool_plate_temp_initial_layer"),
+    "Textured PEI Plate": ("textured_plate_temp", "textured_plate_temp_initial_layer"),
+    "Engineering Plate": ("eng_plate_temp", "eng_plate_temp_initial_layer"),
+}
+BED_TYPE_ALIASES: dict[str, str] = {
+    "hot plate": "Hot Plate",
+    "high temp plate": "Hot Plate",
+    "smooth pei plate": "Hot Plate",
+    "smooth pei": "Hot Plate",
+    "cool plate": "Cool Plate",
+    "cool plate supertack": "Cool Plate",
+    "textured pei plate": "Textured PEI Plate",
+    "textured plate": "Textured PEI Plate",
+    "engineering plate": "Engineering Plate",
 }
 
 
@@ -67,12 +92,354 @@ def default_profiles_dir() -> Path:
     return Path(__file__).resolve().parents[3] / "profiles"
 
 
-def filament_preset_for_material(material: str = "PLA") -> Path:
+def normalize_filament_preset_key(preset_or_material: str = "PLA") -> str:
+    """Return the canonical key in ``FILAMENT_PRESETS`` (defaulting to ``pla``)."""
+
+    key = (preset_or_material or "pla").strip().lower()
+    if key == "flex":
+        return "tpu"
+    if key in FILAMENT_PRESETS:
+        return key
+    return "pla"
+
+
+def filament_preset_for_material(
+    material: str = "PLA",
+    preset: str | None = None,
+) -> Path:
     """Resolved filament preset path under ``backend/profiles/filaments/``."""
 
-    key = material.strip().lower()
+    key = (preset or material).strip().lower()
     filename = FILAMENT_PRESETS.get(key, FILAMENT_PRESETS["pla"])
     return default_profiles_dir() / "filaments" / filename
+
+
+def _first_str(data: dict[str, Any], key: str) -> str | None:
+    raw = data.get(key)
+    if isinstance(raw, list):
+        raw = raw[0] if raw else None
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    return text if text and text.lower() != "nil" else None
+
+
+def _first_num(data: dict[str, Any], *keys: str) -> float | None:
+    for key in keys:
+        text = _first_str(data, key)
+        if text is None:
+            continue
+        cleaned = text[:-1].strip() if text.endswith("%") else text
+        try:
+            return float(cleaned)
+        except ValueError:
+            continue
+    return None
+
+
+def _preset_num(data: dict[str, Any], key: str, fallback: float) -> float:
+    parsed = _first_num(data, key)
+    return parsed if parsed is not None else fallback
+
+
+def _infer_preset_key(data: dict[str, Any], material_name: str) -> str:
+    explicit = _first_str(data, "preset")
+    if explicit and explicit.lower() in FILAMENT_PRESETS:
+        return normalize_filament_preset_key(explicit)
+    hints = [
+        _first_str(data, "filament_type") or "",
+        _first_str(data, "name") or "",
+        _first_str(data, "filament_settings_id") or "",
+        _first_str(data, "inherits") or "",
+        material_name or "",
+    ]
+    combined = " ".join(hints).lower()
+    for token, preset_key in (
+        ("petg", "petg"),
+        ("asa", "asa"),
+        ("abs", "abs"),
+        ("tpu", "tpu"),
+        ("flex", "tpu"),
+        ("pla", "pla"),
+    ):
+        if token in combined:
+            return preset_key
+    return normalize_filament_preset_key(material_name)
+
+
+def parse_filament_profile_json(
+    raw: dict[str, Any],
+    *,
+    material_name: str = "PLA",
+) -> tuple[dict[str, Any], str]:
+    """Parse an OrcaSlicer, PrusaSlicer, or PrintHive JSON filament preset.
+
+    Returns ``(normalized_profile, source_format)`` where ``source_format`` is
+    ``"orca"``, ``"prusa"``, or ``"printhive"``.
+    """
+
+    if not isinstance(raw, dict):
+        raise TypeError("Filament JSON must be a JSON object.")
+
+    raw_type = _first_str(raw, "type")
+    if raw_type is not None and raw_type.lower() not in ("filament", "filament_profile"):
+        raise ValueError(
+            f"Expected a filament profile JSON, got type {raw_type!r}."
+        )
+
+    prusa_keys = {
+        "temperature",
+        "first_layer_temperature",
+        "bed_temperature",
+        "first_layer_bed_temperature",
+        "min_fan_speed",
+        "max_fan_speed",
+        "extrusion_multiplier",
+    }
+    orca_keys = {
+        "nozzle_temperature",
+        "nozzle_temperature_initial_layer",
+        "hot_plate_temp",
+        "cool_plate_temp",
+        "textured_plate_temp",
+        "eng_plate_temp",
+        "fan_min_speed",
+        "fan_max_speed",
+        "filament_flow_ratio",
+    }
+    native_keys = {
+        "nozzle_temp_c",
+        "nozzle_temp_initial_c",
+        "bed_temp_c",
+        "bed_temp_initial_c",
+        "max_volumetric_speed",
+        "flow_ratio",
+    }
+
+    has_prusa = any(k in raw for k in prusa_keys)
+    has_orca = any(k in raw for k in orca_keys)
+    has_native = any(k in raw for k in native_keys)
+    has_shared = any(
+        k in raw
+        for k in ("filament_max_volumetric_speed", "bed_type", "filament_type")
+    )
+    if not (has_prusa or has_orca or has_native or has_shared):
+        raise ValueError(
+            "No recognized OrcaSlicer, PrusaSlicer, or PrintHive filament settings were found in JSON."
+        )
+
+    if has_native and not (has_prusa or has_orca):
+        source_format = "printhive"
+    elif has_prusa and not has_orca:
+        source_format = "prusa"
+    else:
+        source_format = "orca"
+
+    preset_key = _infer_preset_key(raw, material_name)
+    profile = default_filament_profile(material_name, preset=preset_key)
+
+    raw_bed = _first_str(raw, "bed_type")
+    if raw_bed is not None:
+        mapped_bed = BED_TYPE_ALIASES.get(raw_bed.lower())
+        if mapped_bed is None:
+            raise ValueError(f"Unsupported bed_type {raw_bed!r} in filament JSON.")
+        profile["bed_type"] = mapped_bed
+
+    nozzle = _first_num(raw, "nozzle_temp_c", "nozzle_temperature", "temperature")
+    if nozzle is not None:
+        profile["nozzle_temp_c"] = round(nozzle)
+        if _first_num(
+            raw,
+            "nozzle_temp_initial_c",
+            "nozzle_temperature_initial_layer",
+            "first_layer_temperature",
+        ) is None:
+            profile["nozzle_temp_initial_c"] = round(nozzle)
+
+    nozzle_init = _first_num(
+        raw,
+        "nozzle_temp_initial_c",
+        "nozzle_temperature_initial_layer",
+        "first_layer_temperature",
+    )
+    if nozzle_init is not None:
+        profile["nozzle_temp_initial_c"] = round(nozzle_init)
+
+    temp_key, init_key = BED_TYPE_TEMP_KEYS[profile["bed_type"]]
+    bed = _first_num(
+        raw,
+        "bed_temp_c",
+        temp_key,
+        "bed_temperature",
+        "hot_plate_temp",
+        "textured_plate_temp",
+        "cool_plate_temp",
+        "eng_plate_temp",
+    )
+    if bed is not None:
+        profile["bed_temp_c"] = round(bed)
+        if _first_num(
+            raw,
+            "bed_temp_initial_c",
+            init_key,
+            "first_layer_bed_temperature",
+            "hot_plate_temp_initial_layer",
+            "textured_plate_temp_initial_layer",
+            "cool_plate_temp_initial_layer",
+            "eng_plate_temp_initial_layer",
+        ) is None:
+            profile["bed_temp_initial_c"] = round(bed)
+
+    bed_init = _first_num(
+        raw,
+        "bed_temp_initial_c",
+        init_key,
+        "first_layer_bed_temperature",
+        "hot_plate_temp_initial_layer",
+        "textured_plate_temp_initial_layer",
+        "cool_plate_temp_initial_layer",
+        "eng_plate_temp_initial_layer",
+    )
+    if bed_init is not None:
+        profile["bed_temp_initial_c"] = round(bed_init)
+
+    fan_min = _first_num(raw, "fan_min_speed", "min_fan_speed")
+    if fan_min is not None:
+        profile["fan_min_speed"] = round(fan_min)
+    fan_max = _first_num(raw, "fan_max_speed", "max_fan_speed")
+    if fan_max is not None:
+        profile["fan_max_speed"] = round(fan_max)
+    profile["fan_max_speed"] = max(profile["fan_max_speed"], profile["fan_min_speed"])
+
+    max_vol = _first_num(raw, "max_volumetric_speed", "filament_max_volumetric_speed")
+    if max_vol is not None and max_vol > 0:
+        profile["max_volumetric_speed"] = round(max_vol, 2)
+
+    flow = _first_num(raw, "flow_ratio", "filament_flow_ratio", "extrusion_multiplier")
+    if flow is not None:
+        profile["flow_ratio"] = round(flow, 3)
+
+    return profile, source_format
+
+
+def default_filament_profile(
+    material_name: str = "PLA",
+    preset: str | None = None,
+) -> dict[str, Any]:
+    """Return UI/API filament profile defaults derived from the Orca preset JSON."""
+
+    preset_key = normalize_filament_preset_key(preset or material_name)
+    data = json.loads(
+        filament_preset_for_material(material_name, preset=preset_key).read_text(
+            encoding="utf-8"
+        )
+    )
+    raw_bed = data.get("bed_type")
+    if isinstance(raw_bed, list):
+        raw_bed = raw_bed[0] if raw_bed else None
+    bed_type = raw_bed if raw_bed in VALID_BED_TYPES else "Hot Plate"
+
+    temp_key, init_key = BED_TYPE_TEMP_KEYS[bed_type]
+    fallback_bed = _preset_num(data, "hot_plate_temp", 60.0)
+    fallback_bed_init = _preset_num(data, "hot_plate_temp_initial_layer", fallback_bed)
+    bed_temp = _preset_num(data, temp_key, fallback_bed)
+    bed_temp_init = _preset_num(data, init_key, fallback_bed_init)
+    nozzle = _preset_num(data, "nozzle_temperature", 220.0)
+    nozzle_init = _preset_num(data, "nozzle_temperature_initial_layer", nozzle)
+
+    return {
+        "preset": preset_key,
+        "bed_type": bed_type,
+        "nozzle_temp_c": round(nozzle),
+        "nozzle_temp_initial_c": round(nozzle_init),
+        "bed_temp_c": round(bed_temp),
+        "bed_temp_initial_c": round(bed_temp_init),
+        "fan_min_speed": round(_preset_num(data, "fan_min_speed", 0.0)),
+        "fan_max_speed": round(_preset_num(data, "fan_max_speed", 100.0)),
+        "max_volumetric_speed": round(
+            _preset_num(data, "filament_max_volumetric_speed", 15.0), 2
+        ),
+        "flow_ratio": round(_preset_num(data, "filament_flow_ratio", 1.0), 3),
+    }
+
+
+def resolve_filament_profile(
+    material_name: str,
+    raw: str | dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Merge stored ``materials.filament_profile`` JSON with preset defaults."""
+
+    parsed: dict[str, Any] = {}
+    if isinstance(raw, str) and raw.strip():
+        try:
+            loaded = json.loads(raw)
+            if isinstance(loaded, dict):
+                parsed = loaded
+        except ValueError:
+            parsed = {}
+    elif isinstance(raw, dict):
+        parsed = dict(raw)
+
+    preset_hint = parsed.get("preset") if isinstance(parsed.get("preset"), str) else None
+    merged = default_filament_profile(material_name, preset=preset_hint)
+    if parsed.get("bed_type") in VALID_BED_TYPES:
+        merged["bed_type"] = parsed["bed_type"]
+    for int_key in (
+        "nozzle_temp_c",
+        "nozzle_temp_initial_c",
+        "bed_temp_c",
+        "bed_temp_initial_c",
+        "fan_min_speed",
+        "fan_max_speed",
+    ):
+        val = parsed.get(int_key)
+        if val is not None:
+            merged[int_key] = round(float(val))
+    for float_key in ("max_volumetric_speed", "flow_ratio"):
+        val = parsed.get(float_key)
+        if val is not None:
+            merged[float_key] = float(val)
+    return merged
+
+
+def apply_filament_profile_overrides(
+    base_filament: dict[str, Any],
+    profile: dict[str, Any],
+) -> dict[str, Any]:
+    """Return a copy of an Orca ``.filament.json`` dict with profile overrides applied."""
+
+    updated = dict(base_filament)
+    bed_type = profile["bed_type"]
+    if bed_type not in VALID_BED_TYPES:
+        bed_type = "Hot Plate"
+    bed_temp = str(int(profile["bed_temp_c"]))
+    bed_temp_init = str(int(profile["bed_temp_initial_c"]))
+    nozzle_temp = int(profile["nozzle_temp_c"])
+    nozzle_temp_init = int(profile["nozzle_temp_initial_c"])
+
+    updated["bed_type"] = [bed_type]
+    for temp_key, init_key in BED_TYPE_TEMP_KEYS.values():
+        updated[temp_key] = [bed_temp]
+        updated[init_key] = [bed_temp_init]
+
+    updated["nozzle_temperature"] = [str(nozzle_temp)]
+    updated["nozzle_temperature_initial_layer"] = [str(nozzle_temp_init)]
+    updated["fan_min_speed"] = [str(int(profile["fan_min_speed"]))]
+    updated["fan_max_speed"] = [str(int(profile["fan_max_speed"]))]
+    updated["filament_max_volumetric_speed"] = [
+        f"{float(profile['max_volumetric_speed']):g}"
+    ]
+    updated["filament_flow_ratio"] = [f"{float(profile['flow_ratio']):g}"]
+
+    low = _preset_num(updated, "nozzle_temperature_range_low", float(nozzle_temp))
+    high = _preset_num(updated, "nozzle_temperature_range_high", float(nozzle_temp_init))
+    updated["nozzle_temperature_range_low"] = [
+        str(int(min(low, nozzle_temp, nozzle_temp_init)))
+    ]
+    updated["nozzle_temperature_range_high"] = [
+        str(int(max(high, nozzle_temp, nozzle_temp_init)))
+    ]
+    return updated
 
 
 def default_settings(profile: str = "standard", printer: str = "prusa-mk4") -> tuple[str, str]:

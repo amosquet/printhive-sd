@@ -78,6 +78,17 @@ printer protocols, configured per printer in `printer_connections` (migration `0
 
 `src/backend/printer_gateway.py` routes each printer either `direct` from the backend or via `edge_tunnel` to `printhive-edge-relay` (`python -m backend.edge_relay --port 9700`, authenticated with `EDGE_RELAY_TOKEN`). Operator endpoints under `/api/operator/printers/{printer_id}/connection`, `/refresh`, and `/dispatch-pending` manage connection specs (with redacted credentials) and on-demand telemetry/command dispatch.
 
+## Email delivery (Cloudflare Email Sending)
+
+`src/backend/email_service.py` sends all outbound emails (HIVE sign-in magic links and `notification_outbox` lifecycle emails for approval, rejection, pickup cubby readiness, failure/requeue, and cancellation) via the Cloudflare Email Sending REST API (`POST /accounts/{account_id}/email/sending/send`). Configure these variables in `backend/.env`:
+
+- `CLOUDFLARE_ACCOUNT_ID`: Cloudflare Account ID.
+- `CLOUDFLARE_API_TOKEN`: API token with `Email Sending: Edit` permission.
+- `CLOUDFLARE_EMAIL_FROM`: Verified sender address (supports `"PrintHive <noreply@yourdomain.com>"`).
+- `CLOUDFLARE_EMAIL_REPLY_TO` (optional): Reply-To address.
+
+If Cloudflare variables are unset, `email_service` falls back to SMTP (`SMTP_HOST`, `SMTP_FROM`) or logs sign-in links in local development. Outbox rows are flushed in the background after operator actions and periodically by `dispatch_worker` or `uv run printhive-flush-emails`.
+
 ## Local upload-to-scheduler demo
 
 Set up the submission API first (`backend/.env` and `frontend/.env` with

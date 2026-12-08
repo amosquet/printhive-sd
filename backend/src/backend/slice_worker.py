@@ -8,6 +8,7 @@ This module does not dispatch prints or expose customer data over HTTP.
 from __future__ import annotations
 
 import argparse
+import inspect
 import json
 import logging
 import math
@@ -28,10 +29,13 @@ from backend.batching.slicer import (
     MACHINE_PRESETS,
     SliceError,
     SlicerUnavailableError,
+    apply_filament_profile_overrides,
     default_profiles_dir,
+    filament_preset_for_material,
     find_orca_slicer,
     machine_preset_for_printer,
     normalize_printer_name,
+    resolve_filament_profile,
     slice_stl,
 )
 from backend.batching.stl import load_stl
@@ -63,6 +67,79 @@ def _parse_aware_timestamp(raw: str) -> datetime:
     if ts.tzinfo is None or ts.utcoffset() is None:
         raise ValueError("Timestamps must include a timezone offset")
     return ts
+
+
+def _load_material_filament_profile(db, material: str) -> dict[str, Any]:
+    row = db.execute(
+        "SELECT filament_profile FROM materials WHERE LOWER(name) = LOWER(?) LIMIT 1",
+        (material or "PLA",),
+    ).fetchone()
+    raw = row[0] if row else None
+    return resolve_filament_profile(material or "PLA", raw)
+
+
+def _prepare_slice_configs(
+    workdir: Path,
+    *,
+    printer: str,
+    profile: str,
+    material: str,
+    filament_profile: dict[str, Any],
+    supports: str | None = None,
+    support_angle: int | None = None,
+) -> tuple[str, str, str]:
+    profiles_dir = default_profiles_dir()
+    machine_file = profiles_dir / machine_preset_for_printer(printer)
+    process_file = profiles_dir / f"{profile}.process.json"
+
+    proc_data = json.loads(process_file.read_text(encoding="utf-8"))
+    proc_modified = False
+    if supports in ("tree", "normal"):
+        proc_data["enable_support"] = "1"
+        proc_data["support_type"] = (
+            "tree(auto)" if supports == "tree" else "normal(auto)"
+        )
+        proc_modified = True
+    elif supports == "none":
+        proc_data["enable_support"] = "0"
+        proc_modified = True
+    if support_angle is not None:
+        proc_data["support_threshold_angle"] = str(int(support_angle))
+        proc_modified = True
+    if filament_profile.get("bed_type") and proc_data.get("curr_bed_type") != filament_profile["bed_type"]:
+        proc_data["curr_bed_type"] = filament_profile["bed_type"]
+        proc_modified = True
+
+    if proc_modified:
+        custom_proc = workdir / f"{profile}.custom.process.json"
+        custom_proc.write_text(json.dumps(proc_data), encoding="utf-8")
+        settings_arg = f"{machine_file};{custom_proc}"
+    else:
+        settings_arg = f"{machine_file};{process_file}"
+
+    base_filament_path = filament_preset_for_material(
+        material, preset=filament_profile.get("preset")
+    )
+    base_filament_data = json.loads(base_filament_path.read_text(encoding="utf-8"))
+    custom_filament_data = apply_filament_profile_overrides(
+        base_filament_data, filament_profile
+    )
+    custom_filament = workdir / "custom.filament.json"
+    custom_filament.write_text(json.dumps(custom_filament_data), encoding="utf-8")
+    return str(profiles_dir), settings_arg, str(custom_filament)
+
+
+def _invoke_slicer(slicer_fn, stl_path: Path, output_dir: Path, **kwargs: Any) -> Path:
+    sig = inspect.signature(slicer_fn)
+    accepts_var_kw = any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+    )
+    filtered = (
+        kwargs
+        if accepts_var_kw
+        else {k: v for k, v in kwargs.items() if k in sig.parameters}
+    )
+    return slicer_fn(stl_path, output_dir, **filtered)
 
 
 def _printer(printer: str) -> str:
@@ -238,33 +315,26 @@ def slice_part_for_printer(
         ):
             raise UnsupportedJob("Transformed STL exceeds the printer build volume")
 
-        profiles_dir = default_profiles_dir()
-        machine_file = profiles_dir / machine_preset_for_printer(printer)
-        process_file = profiles_dir / f"{profile}.process.json"
-        if supports in ("none", "tree", "normal") or support_angle is not None:
-            proc_data = json.loads(process_file.read_text(encoding="utf-8"))
-            if supports in ("tree", "normal"):
-                proc_data["enable_support"] = "1"
-                proc_data["support_type"] = (
-                    "tree(auto)" if supports == "tree" else "normal(auto)"
-                )
-            elif supports == "none":
-                proc_data["enable_support"] = "0"
-            if support_angle is not None:
-                proc_data["support_threshold_angle"] = str(int(support_angle))
-            custom_proc = workdir / f"{profile}.custom.process.json"
-            custom_proc.write_text(json.dumps(proc_data), encoding="utf-8")
-            settings_arg = f"{machine_file};{custom_proc}"
-            datadir_arg = str(profiles_dir)
-        else:
-            settings_arg = f"{machine_file};{process_file}"
-            datadir_arg = str(profiles_dir)
+        filament_profile = _load_material_filament_profile(
+            db, str(_material or "PLA")
+        )
+        datadir_arg, settings_arg, filaments_arg = _prepare_slice_configs(
+            workdir,
+            printer=printer,
+            profile=str(profile),
+            material=str(_material or "PLA"),
+            filament_profile=filament_profile,
+            supports=supports,
+            support_angle=support_angle,
+        )
 
-        output = slicer(
+        output = _invoke_slicer(
+            slicer,
             stl_path,
             workdir / "output",
             settings=settings_arg,
             datadir=datadir_arg,
+            filaments=filaments_arg,
             material=str(_material or "PLA"),
             profile=str(profile),
             printer=printer,
@@ -446,6 +516,9 @@ def process_one(
                    WHERE id = ?""",
                 (part_id,),
             ).fetchone()
+            filament_profile = _load_material_filament_profile(
+                db, str(row[2] or "PLA")
+            )
         (
             filename,
             profile,
@@ -474,7 +547,8 @@ def process_one(
         }
         part = _validate_part(filename, settings)
         with TemporaryDirectory(prefix="printhive-slice-") as directory:
-            path = Path(directory) / "model.stl"
+            workdir = Path(directory)
+            path = workdir / "model.stl"
             path.write_bytes(bytes(model))
             mesh = load_stl(path)
             if not all(
@@ -494,13 +568,24 @@ def process_one(
                 or (y <= plate.width and x <= plate.height)
             ):
                 raise UnsupportedJob("STL exceeds the printer build volume")
-            output = slicer(
+            datadir_arg, settings_arg, filaments_arg = _prepare_slice_configs(
+                workdir,
+                printer=printer,
+                profile=part.profile,
+                material=part.material,
+                filament_profile=filament_profile,
+            )
+            output = _invoke_slicer(
+                slicer,
                 path,
-                path.parent / "output",
+                workdir / "output",
+                settings=settings_arg,
+                datadir=datadir_arg,
+                filaments=filaments_arg,
                 material=part.material,
                 profile=part.profile,
                 printer=printer,
-                working_dir=path.parent,
+                working_dir=workdir,
             )
             if Path(output).stat().st_size > MAX_GCODE_BYTES:
                 raise UnsupportedJob("G-code exceeds the 50 MB worker limit")

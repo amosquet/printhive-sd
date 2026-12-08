@@ -173,6 +173,46 @@ def test_filament_color_is_part_of_batch_compatibility(
     assert all(len(batch.items) == 1 for batch in batches)
 
 
+def test_random_filament_color_batches_with_any_compatible_color(
+    tmp_path: Path, stl_file: Path
+) -> None:
+    gcode = fixture_slice_stl(stl_file, tmp_path / "sliced")
+
+    mixed = plan_batches(
+        [
+            PrintJob(source=stl_file, gcode_path=gcode, color="black"),
+            PrintJob(source=stl_file, gcode_path=gcode, color="random"),
+        ],
+        PLATE,
+        workdir=tmp_path,
+    )
+    assert len(mixed) == 1
+    assert len(mixed[0].items) == 2
+
+    all_random = plan_batches(
+        [
+            PrintJob(source=stl_file, gcode_path=gcode, color="random"),
+            PrintJob(source=stl_file, gcode_path=gcode, color="Random"),
+        ],
+        PLATE,
+        workdir=tmp_path,
+    )
+    assert len(all_random) == 1
+    assert len(all_random[0].items) == 2
+
+    separate_concretes = plan_batches(
+        [
+            PrintJob(source=stl_file, gcode_path=gcode, color="black"),
+            PrintJob(source=stl_file, gcode_path=gcode, color="white"),
+            PrintJob(source=stl_file, gcode_path=gcode, color="random"),
+        ],
+        PLATE,
+        workdir=tmp_path,
+    )
+    assert len(separate_concretes) == 2
+    assert sorted(len(b.items) for b in separate_concretes) == [1, 2]
+
+
 def test_rotated_placements_never_collide_or_overflow(tmp_path: Path) -> None:
     box = Path(__file__).parent / "stl" / "box_40x60x8.stl"
     jobs = [PrintJob(source=box, name=f"box_{i}") for i in range(7)]

@@ -3,8 +3,8 @@ import { readFile } from "node:fs/promises";
 import test from "node:test";
 
 import { MAX_FILE_SIZE, MAX_BATCH_SIZE, canContinue, validateFiles, formatMiB } from "../src/scripts/file-validation.js";
-import { PROFILES, MATERIALS, defaultPartSettings, resolvePartSettings, partScale, partSupportAngle } from "../src/scripts/print-settings.ts";
-import { PRINT_STATUS_STEPS, getPrintStatusSteps, parseEstMinutes, renderStatusBar } from "../src/scripts/queue-page.ts";
+import { PROFILES, MATERIALS, RANDOM_COLOR, isRandomColor, materialColorsWithRandom, swatchStyle, defaultPartSettings, getDefaultColor, resolvePartSettings, normalizePartOverrides, partScale, partSupportAngle } from "../src/scripts/print-settings.ts";
+import { PRINT_STATUS_STEPS, getPrintStatusSteps, parseEstMinutes, renderMyPrintPanel, renderMyPrintRow, renderStatusBar, shortPrintRef } from "../src/scripts/queue-page.ts";
 import { resolveApiBase, shouldRedirectUnauthorized } from "../src/scripts/operator-api-base.ts";
 import { accountDisplayName, afterSignIn, hiveSignInDestination } from "../src/scripts/auth-api.ts";
 import { failureReasonLabel, printerProgressPercent, printerStateLabel } from "../src/scripts/operator-ui.ts";
@@ -16,6 +16,7 @@ const signInPage = await readFile(new URL("../dist/sign-in/index.html", import.m
 const signInEmailPage = await readFile(new URL("../dist/sign-in/email/index.html", import.meta.url), "utf8");
 const operatorSignIn = await readFile(new URL("../dist/operators/sign-in/index.html", import.meta.url), "utf8");
 const operatorInbox = await readFile(new URL("../dist/operators/index.html", import.meta.url), "utf8");
+const operatorQueue = await readFile(new URL("../dist/operators/queue/index.html", import.meta.url), "utf8");
 const operatorPrinters = await readFile(new URL("../dist/operators/printers/index.html", import.meta.url), "utf8");
 const operatorCompleted = await readFile(new URL("../dist/operators/completed/index.html", import.meta.url), "utf8");
 const operatorMaterials = await readFile(new URL("../dist/operators/materials/index.html", import.meta.url), "utf8");
@@ -31,6 +32,9 @@ test("the operator workspace exposes the complete guided flow", () => {
 	assert.match(signInPage, /Continue with Purdue Hackers ID/);
 	assert.match(signInEmailPage, /Continue to PrintHive/);
 	assert.match(operatorInbox, /Attendant action inbox/);
+	assert.match(operatorQueue, /Print queue/);
+	assert.match(operatorQueue, /Object &amp; queue details/);
+	assert.match(operatorQueue, /Slicer &amp; printer status/);
 	assert.match(operatorPrinters, /edge relay/i);
 	assert.match(operatorCompleted, /Completed prints/);
 	assert.match(operatorMaterials, /Manage materials &amp; colours/);
@@ -39,8 +43,9 @@ test("the operator workspace exposes the complete guided flow", () => {
 	assert.match(operatorHiveMembers, /Preview additions/);
 	assert.match(operatorClearance, /Loading clearance task/);
 	assert.match(operatorFailure, /Loading failed part details/);
-	for (const page of [operatorInbox, operatorPrinters, operatorCompleted, operatorMaterials, operatorHiveMembers]) {
+	for (const page of [operatorInbox, operatorQueue, operatorPrinters, operatorCompleted, operatorMaterials, operatorHiveMembers]) {
 		assert.match(page, /Action inbox/);
+		assert.match(page, /href="\/operators\/queue"/);
 		assert.match(page, /href="\/operators\/printers"/);
 		assert.match(page, /href="\/operators\/completed"/);
 		assert.match(page, /href="\/operators\/materials"/);
@@ -100,6 +105,15 @@ test("the my-prints page shows only your own prints plus the S5–S7 inspector",
 	assert.doesNotMatch(myPrintsPage, /Bracket v2/, "the public queue stays on /, not on /my-prints");
 	assert.match(myPrintsPage, /href="\/submit"/);
 	assert.match(myPrintsPage, /href="\/my-prints"[^>]*>My prints</, "nav links to My prints");
+});
+
+test("my-prints and operator scripts expose delete-print and cancel-print actions", async () => {
+	const queueScript = await readFile(new URL("../src/scripts/queue-page.ts", import.meta.url), "utf8");
+	const operatorIndexSrc = await readFile(new URL("../src/pages/operators/index.astro", import.meta.url), "utf8");
+	assert.match(queueScript, /data-action="delete-print"/);
+	assert.match(queueScript, /\/api\/my-prints\//);
+	assert.match(operatorIndexSrc, /cancel-print/);
+	assert.match(operatorIndexSrc, /\/cancel/);
 });
 
 test("the intake requires a title and accepts multiple STL or OBJ files", () => {
@@ -265,4 +279,84 @@ test("S5 my-prints shipping status bar covers all lifecycle states", () => {
 	assert.match(compactFailed, /sr-only/);
 	assert.match(compactFailed, /title="/);
 	assert.match(compactFailed, /✕/);
+});
+
+test("materials operator page wires filament profile editor and JSON import", async () => {
+	const materialsSource = await readFile(new URL("../src/pages/operators/materials.astro", import.meta.url), "utf8");
+	assert.match(materialsSource, /\/api\/materials\/\$\{matId\}\/filament-profile/);
+	assert.match(materialsSource, /\/api\/materials\/\$\{matId\}\/filament-profile\/import/);
+	assert.match(materialsSource, /Import JSON/);
+	assert.match(materialsSource, /Paste JSON/);
+	assert.match(materialsSource, /Save filament profile/);
+	assert.match(materialsSource, /Load preset defaults/);
+	assert.match(materialsSource, /nozzle_temp_c/);
+	assert.match(materialsSource, /bed_temp_c/);
+	assert.match(materialsSource, /Random \(any colour\)/);
+	assert.match(materialsSource, /\/colors\/random\/default/);
+});
+
+test("random filament color is available across materials, defaultable, and preserved on settings", () => {
+	assert.match(submitPage, /value="random"/);
+	assert.match(submitPage, /Random \(any colour\)/);
+	assert.equal(isRandomColor("random"), true);
+	assert.equal(isRandomColor("Random"), true);
+	assert.match(swatchStyle("random"), /conic-gradient/);
+
+	const petg = MATERIALS.find((m) => m.name === "PETG");
+	assert.ok(materialColorsWithRandom(petg).some((c) => c.name === RANDOM_COLOR));
+
+	const randomDefaultMaterial = {
+		...petg,
+		colors: [
+			...petg.colors.map((c) => ({ ...c, is_default: false })),
+			{ id: 99, material_id: petg.id, name: "random", code: "#94a3b8", is_default: true },
+		],
+	};
+	assert.equal(getDefaultColor(randomDefaultMaterial), RANDOM_COLOR);
+
+	const globals = defaultPartSettings(MATERIALS);
+	const resolved = resolvePartSettings(
+		{ ...globals, color: RANDOM_COLOR },
+		undefined,
+		MATERIALS,
+	);
+	assert.equal(resolved.color, RANDOM_COLOR);
+
+	const normalized = normalizePartOverrides(
+		globals,
+		{ material: "PETG", color: RANDOM_COLOR },
+		MATERIALS,
+	);
+	assert.equal(normalized.color, RANDOM_COLOR);
+});
+
+test("my-prints keeps full UUIDs out of job titles and inspector headings", () => {
+	const fullUuid = "34cae7e8-cbd3-4f0e-98e6-184a08a33d3b";
+	assert.equal(shortPrintRef(fullUuid), "34cae7e8");
+	const sample = {
+		title: "cable clip",
+		ref: fullUuid,
+		email: "student@purdue.edu",
+		profileName: "Standard",
+		material: "PLA",
+		color: "black",
+		printer: "Prusa Core One+",
+		estTime: "24 min",
+		status: "ready",
+		progress: 100,
+		queuePosition: 0,
+		startedAt: "",
+		estReady: "",
+		finishedAt: "3:15 PM",
+		cubby: "Cubby A1",
+		submittedAt: Date.now(),
+	};
+	const rowHtml = renderMyPrintRow(sample, fullUuid);
+	assert.match(rowHtml, /<p class="job-title">cable clip<\/p>/);
+
+	const panelHtml = renderMyPrintPanel(sample);
+	assert.match(panelHtml, /<h2 class="panel-title">cable clip<\/h2>/);
+	assert.match(panelHtml, /Tagged #34cae7e8/);
+	assert.match(panelHtml, /data-copy-ref="34cae7e8-cbd3-4f0e-98e6-184a08a33d3b"/);
+	assert.match(panelHtml, /<code>#34cae7e8<\/code>/);
 });

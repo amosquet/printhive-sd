@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import hmac
+import json
 from typing import Annotated, Any
 from uuid import UUID
 
-from fastapi import APIRouter, Cookie, HTTPException, Request, Response
+from fastapi import APIRouter, Cookie, Header, HTTPException, Request, Response
 
 from .db import open_db
+from .member_auth import get_current_member
 from .operator_api import (
+    CSRF_COOKIE,
     SESSION_COOKIE,
     _database_config,
     _dict_one,
@@ -226,28 +230,38 @@ def _build_print_record(db, sub: dict[str, Any]) -> dict[str, Any]:
             "",
         )
 
+    part_statuses = {str(p.get("lifecycle_status") or "submitted") for p in parts}
     raw_status = sub["status"]
     approval_status = sub.get("approval_status") or "pending"
-    effective_status = raw_status
-    if approval_status == "rejected":
+    if approval_status == "rejected" or raw_status == "canceled" or (part_statuses and part_statuses == {"canceled"}):
         effective_status = "canceled"
-    elif raw_status not in {"picked_up", "ready", "printing", "failed", "canceled"}:
-        if any(b["batch_state"] == "printing" for b in batch_rows):
-            effective_status = "printing"
-        elif any(
-            b["batch_state"] in {"awaiting_clearance", "cleared", "completed"}
-            and b.get("outcome") == "success"
-            and (b.get("item_cubby") or cubby)
-            for b in batch_rows
-        ):
-            effective_status = "ready"
-        elif raw_status == "submitted":
-            if slice_status == "failed":
-                effective_status = "failed"
-            elif slice_status == "processing":
-                effective_status = "slicing"
-            elif slice_status == "ready":
-                effective_status = "queued"
+    elif raw_status == "picked_up" or (
+        part_statuses
+        and part_statuses <= {"picked_up", "canceled"}
+        and "picked_up" in part_statuses
+    ):
+        effective_status = "picked_up"
+    elif any(
+        b["batch_state"] in {"printing", "awaiting_clearance"} for b in batch_rows
+    ):
+        effective_status = "printing"
+    elif "ready_for_pickup" in part_statuses or any(
+        b["batch_state"] in {"awaiting_clearance", "cleared", "completed"}
+        and b.get("outcome") == "success"
+        and (b.get("item_cubby") or cubby)
+        for b in batch_rows
+    ):
+        effective_status = "ready"
+    elif "needs_student_action" in part_statuses and not (
+        part_statuses & {"submitted", "slicing", "queued", "requeued", "printing"}
+    ) or raw_status == "failed" or slice_status == "failed":
+        effective_status = "failed"
+    elif slice_status == "processing":
+        effective_status = "slicing"
+    elif slice_status == "ready" or (part_statuses & {"queued", "requeued"}):
+        effective_status = "queued"
+    else:
+        effective_status = raw_status
 
     printer_name = (
         latest_batch["printer_name"]
@@ -573,3 +587,121 @@ def my_print_camera_snapshot(
         media_type=safe_type,
         headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
     )
+
+
+@router.delete("/my-prints/{submission_id}")
+def delete_my_print(
+    submission_id: str,
+    request: Request,
+    token: Annotated[str | None, Cookie(alias=SESSION_COOKIE)] = None,
+    csrf_header: Annotated[str | None, Header(alias="X-CSRF-Token")] = None,
+    csrf_cookie: Annotated[str | None, Cookie(alias=CSRF_COOKIE)] = None,
+) -> dict[str, Any]:
+    member = get_current_member(request, token)
+    if member is None:
+        raise HTTPException(401, "Sign in to delete a submitted print.")
+
+    origin = request.headers.get("origin")
+    allowed = getattr(request.app.state, "frontend_origins", ())
+    if origin and allowed and origin not in allowed:
+        raise HTTPException(403, "Untrusted request origin.")
+    if (
+        not csrf_header
+        or not csrf_cookie
+        or not hmac.compare_digest(csrf_header, csrf_cookie)
+    ):
+        raise HTTPException(403, "CSRF validation failed.")
+    if not member.get("csrf_hash") or not hmac.compare_digest(
+        _digest_hex(csrf_header), member["csrf_hash"]
+    ):
+        raise HTTPException(403, "CSRF validation failed.")
+
+    try:
+        normalized_id = str(UUID(submission_id))
+    except ValueError as exc:
+        raise HTTPException(404, "Print submission not found.") from exc
+
+    db_url, auth_token = _database_config(request)
+    now_iso = _utc_iso()
+    with open_db(db_url, auth_token=auth_token) as db:
+        _, member_emails = _member_identity(db, token)
+        sub = _dict_one(
+            db.execute(
+                """SELECT id, member_id, email, title, status
+                   FROM print_submissions
+                   WHERE id = ?""",
+                (normalized_id,),
+            )
+        )
+        if sub is None:
+            raise HTTPException(404, "Print submission not found.")
+
+        email_matches = (
+            sub["member_id"] is None
+            and isinstance(sub["email"], str)
+            and sub["email"].strip().lower() in member_emails
+        )
+        if sub["member_id"] != member["id"] and not email_matches:
+            raise HTTPException(403, "You can only delete prints you submitted.")
+
+        active_batch = db.execute(
+            """SELECT 1
+               FROM dispatch_batch_items i
+               JOIN dispatch_batches b ON b.id = i.batch_id
+               JOIN print_submission_parts p ON p.id = i.part_id
+               WHERE p.submission_id = ?
+                 AND b.state IN ('claimed', 'dispatch_pending', 'printing', 'awaiting_clearance')
+               LIMIT 1""",
+            (normalized_id,),
+        ).fetchone()
+        active_part = db.execute(
+            """SELECT 1
+               FROM print_submission_parts
+               WHERE submission_id = ?
+                 AND lifecycle_status IN ('printing', 'awaiting_clearance')
+               LIMIT 1""",
+            (normalized_id,),
+        ).fetchone()
+        if active_batch is not None or active_part is not None:
+            raise HTTPException(
+                409,
+                "Cannot delete a print while it is printing or awaiting clearance. Ask an operator to cancel it first.",
+            )
+
+        ready_batch_ids = [
+            row[0]
+            for row in db.execute(
+                """SELECT DISTINCT b.id
+                   FROM dispatch_batches b
+                   JOIN dispatch_batch_items i ON i.batch_id = b.id
+                   JOIN print_submission_parts p ON p.id = i.part_id
+                   WHERE p.submission_id = ? AND b.state = 'ready'""",
+                (normalized_id,),
+            ).fetchall()
+        ]
+
+        db.execute("DELETE FROM print_submissions WHERE id = ?", (normalized_id,))
+        for batch_id in ready_batch_ids:
+            db.execute(
+                """DELETE FROM dispatch_batches
+                   WHERE id = ?
+                     AND state = 'ready'
+                     AND NOT EXISTS (
+                         SELECT 1 FROM dispatch_batch_items WHERE batch_id = ?
+                     )""",
+                (batch_id, batch_id),
+            )
+
+        db.execute(
+            """INSERT INTO audit_events
+                   (member_id, event_type, entity_type, entity_id, details, created_at)
+               VALUES (?, 'submission_deleted', 'submission', ?, ?, ?)""",
+            (
+                member["id"],
+                normalized_id,
+                json.dumps({"title": sub["title"]}),
+                now_iso,
+            ),
+        )
+
+    return {"ok": True, "deleted": normalized_id}

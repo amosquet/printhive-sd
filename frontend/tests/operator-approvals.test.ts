@@ -102,3 +102,67 @@ test("part and note drafts survive navigation and polling, and approval can be r
     else Reflect.deleteProperty(globalThis, "document");
   }
 });
+
+test("queue helpers filter items and format dimensions and status badges", async () => {
+  const { filterQueueItems, formatPartDimensions, formatQueueStateBadge } = await import(
+    "../src/scripts/operator-queue"
+  );
+  const sampleItems = [
+    {
+      id: "q1",
+      title: "Motor Mount",
+      email: "alice@purdue.edu",
+      notes: "",
+      status: "printing",
+      priority: 0,
+      approval_status: "approved" as const,
+      reviewed_by: "op",
+      reviewed_at: null,
+      operator_note: null,
+      created_at: "2026-12-08T00:00:00Z",
+      queue_state: "printing" as const,
+      assigned_printer_id: "p1",
+      assigned_printer_name: "Core One+",
+      batch_id: "b1",
+      batch_state: "printing",
+      started_at: "2026-12-08T00:05:00Z",
+      parts: [
+        {
+          id: "part1",
+          submission_id: "q1",
+          position: 0,
+          filename: "mount.stl",
+          file_size_bytes: 1024,
+          profile: "standard" as const,
+          material: "PETG",
+          color: "blue",
+          color_code: "#2563eb",
+          supports: "tree" as const,
+          support_angle: 45,
+          units: "mm" as const,
+          scale_percent: 100,
+          copies: 2,
+          mirror: false,
+          rotation: [1, 0, 0, 0, 1, 0, 0, 0, 1],
+          bbox_x_mm: 42.5,
+          bbox_y_mm: 30,
+          bbox_z_mm: 18.25,
+          lifecycle_status: "printing",
+          model_url: "/api/operator/approvals/q1/parts/part1/model",
+          slice_summary: null,
+        },
+      ],
+    },
+  ];
+
+  expect(filterQueueItems(sampleItems, "petg")).toHaveLength(1);
+  expect(filterQueueItems(sampleItems, "alice")).toHaveLength(1);
+  expect(filterQueueItems(sampleItems, "mount.stl")).toHaveLength(1);
+  expect(filterQueueItems(sampleItems, "abs")).toHaveLength(0);
+  expect(formatPartDimensions(sampleItems[0]!.parts[0]!)).toBe("42.5 × 30.0 × 18.3 mm");
+  expect(formatQueueStateBadge(sampleItems[0]!)).toEqual({ label: "printing", tone: "" });
+  expect(formatQueueStateBadge({ queue_state: "pending_approval", status: "submitted" })).toEqual({
+    label: "awaiting approval",
+    tone: "amber",
+  });
+});

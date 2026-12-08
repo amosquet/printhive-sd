@@ -436,3 +436,79 @@ def test_main_cli_validation_and_commands(turso_local_db, tmp_path, monkeypatch,
     )
     out = capsys.readouterr().out.strip()
     assert out.startswith(f"{req_id} ")
+
+
+def test_slice_worker_uses_material_filament_profile_overrides(
+    turso_local_db, tmp_path, member_sign_in
+):
+    cube = _stl_bytes(tmp_path, 20.0, 20.0, 20.0)
+    with TestClient(create_app()) as client:
+        with open_db(turso_local_db) as db:
+            db.execute(
+                "UPDATE materials SET filament_profile = ? WHERE LOWER(name) = 'pla'",
+                (
+                    json.dumps(
+                        {
+                            "preset": "pla",
+                            "bed_type": "Textured PEI Plate",
+                            "nozzle_temp_c": 212,
+                            "nozzle_temp_initial_c": 222,
+                            "bed_temp_c": 65,
+                            "bed_temp_initial_c": 68,
+                            "fan_min_speed": 60,
+                            "fan_max_speed": 95,
+                            "max_volumetric_speed": 12.5,
+                            "flow_ratio": 0.97,
+                        }
+                    ),
+                ),
+            )
+            db.commit()
+        member_sign_in(turso_local_db, client)
+        req_id = str(uuid4())
+        res = client.post(
+            "/api/prints",
+            data={
+                "submission": json.dumps(
+                    {
+                        "id": req_id,
+                        "title": "Custom PLA profile",
+                        "email": "student@purdue.edu",
+                        "notes": "",
+                        "parts": [_base_settings()],
+                    }
+                )
+            },
+            files=[("models", ("cube.stl", cube))],
+        )
+        assert res.status_code == 201
+
+    captured: dict[str, object] = {}
+
+    def inspecting_slicer(src, out, **kwargs):
+        captured["filaments_json"] = json.loads(
+            Path(kwargs["filaments"]).read_text(encoding="utf-8")
+        )
+        proc_path = Path(str(kwargs["settings"]).split(";")[-1])
+        captured["process_json"] = json.loads(proc_path.read_text(encoding="utf-8"))
+        return fixture_slice_stl(src, out)
+
+    assert process_one(
+        turso_local_db,
+        "prusa-core-one+",
+        slicer=inspecting_slicer,
+        apply_transforms=True,
+    ) == UUID(req_id)
+
+    fil = captured["filaments_json"]
+    proc = captured["process_json"]
+    assert isinstance(fil, dict)
+    assert isinstance(proc, dict)
+    assert fil["bed_type"] == ["Textured PEI Plate"]
+    assert fil["textured_plate_temp"] == ["65"]
+    assert fil["textured_plate_temp_initial_layer"] == ["68"]
+    assert fil["nozzle_temperature"] == ["212"]
+    assert fil["nozzle_temperature_initial_layer"] == ["222"]
+    assert fil["filament_max_volumetric_speed"] == ["12.5"]
+    assert fil["filament_flow_ratio"] == ["0.97"]
+    assert proc["curr_bed_type"] == "Textured PEI Plate"

@@ -14,7 +14,16 @@ from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any, Literal
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, Cookie, Depends, Header, HTTPException, Request, Response
+from fastapi import (
+    APIRouter,
+    BackgroundTasks,
+    Cookie,
+    Depends,
+    Header,
+    HTTPException,
+    Request,
+    Response,
+)
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 from .db import APPROVED_BATCHES_CTE, open_db
@@ -167,6 +176,11 @@ class MaintenanceRequest(BaseModel):
     idempotency_key: Annotated[str, StringConstraints(min_length=8, max_length=200)]
 
 
+class CancelPrintRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    reason: str | None = Field(default=None, max_length=500)
+
+
 class PrinterConnectionRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     provider: Literal["prusa_link", "prusa_connect", "klipper", "bambu"]
@@ -192,6 +206,24 @@ class CreatePrinterRequest(BaseModel):
     build_width_mm: float = Field(default=250.0, gt=0, le=2000)
     build_depth_mm: float = Field(default=220.0, gt=0, le=2000)
     build_height_mm: float = Field(default=270.0, gt=0, le=2000)
+    camera_stream_url: str | None = Field(default=None, max_length=500)
+    connection: PrinterConnectionRequest | None = None
+
+
+class UpdatePrinterRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    display_name: Annotated[
+        str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)
+    ] | None = None
+    model_key: Annotated[
+        str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)
+    ] | None = None
+    manufacturer: Annotated[
+        str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)
+    ] | None = None
+    build_width_mm: float | None = Field(default=None, gt=0, le=2000)
+    build_depth_mm: float | None = Field(default=None, gt=0, le=2000)
+    build_height_mm: float | None = Field(default=None, gt=0, le=2000)
     camera_stream_url: str | None = Field(default=None, max_length=500)
     connection: PrinterConnectionRequest | None = None
 
@@ -436,6 +468,7 @@ def _printer_rows(db) -> list[dict[str, Any]]:
         db.execute(
             """SELECT printers.id,
                       printers.name AS display_name,
+                      printers.model_key,
                       printers.manufacturer,
                       printers.bed_x_mm AS build_width_mm,
                       printers.bed_y_mm AS build_depth_mm,
@@ -452,6 +485,7 @@ def _printer_rows(db) -> list[dict[str, Any]]:
                       printers.version,
                       pc.provider AS connection_provider,
                       pc.transport AS connection_transport,
+                      pc.config AS connection_config,
                       pc.enabled AS connection_enabled,
                       (SELECT cb.title FROM dispatch_batches cb
                         WHERE cb.id = printers.active_batch_id) AS current_job_title,
@@ -485,11 +519,17 @@ def _printer_rows(db) -> list[dict[str, Any]]:
         row["camera_snapshot_url"] = f"/api/operator/printers/{row['id']}/camera/snapshot"
         provider = row.pop("connection_provider")
         transport = row.pop("connection_transport")
+        raw_config = row.pop("connection_config", None)
         enabled = row.pop("connection_enabled")
+        config_dict = _json_load(raw_config, {})
+        if isinstance(config_dict, dict) and isinstance(config_dict.get("camera_url"), str):
+            config_dict = dict(config_dict)
+            config_dict["camera_url"] = redact_url_credentials(config_dict["camera_url"])
         row["connection"] = (
             {
                 "provider": provider,
                 "transport": transport,
+                "config": config_dict if isinstance(config_dict, dict) else {},
                 "enabled": bool(enabled),
             }
             if provider
@@ -584,6 +624,24 @@ def dashboard(
                 "SELECT count(*) AS total FROM print_submissions WHERE approval_status = 'pending'"
             )
         )
+        queue_count_row = _dict_one(
+            db.execute(
+                """SELECT count(*) AS total
+                   FROM print_submissions s
+                   WHERE COALESCE(s.approval_status, 'pending') != 'rejected'
+                     AND (
+                         s.status IN ('submitted', 'slicing', 'queued', 'printing')
+                         OR EXISTS (
+                             SELECT 1 FROM print_submission_parts sp
+                             WHERE sp.submission_id = s.id
+                               AND sp.lifecycle_status IN (
+                                   'submitted', 'slicing', 'queued', 'printing',
+                                   'awaiting_clearance', 'requeued'
+                               )
+                         )
+                     )"""
+            )
+        )
     return {
         "operator": {
             "id": operator["id"],
@@ -596,6 +654,7 @@ def dashboard(
         "printers": printers,
         "pending_approvals": pending_approvals,
         "pending_approval_count": int(pending_count_row["total"]) if pending_count_row else 0,
+        "queue_count": int(queue_count_row["total"]) if queue_count_row else 0,
         "server_time": now_iso,
     }
 
@@ -701,6 +760,158 @@ def create_printer(
             None,
         )
     return {"printer": printer}
+
+
+@router.patch("/operator/printers/{printer_id}")
+def update_printer(
+    printer_id: str,
+    payload: UpdatePrinterRequest,
+    request: Request,
+    operator: Annotated[dict[str, Any], Depends(mutation_operator)],
+) -> dict[str, Any]:
+    from .printer_gateway import refresh_printer, upsert_connection_spec
+    from .printers import (
+        PrinterConfigError,
+        PrinterConnectionSpec,
+        validate_camera_url,
+    )
+
+    db_url, auth_token = _database_config(request)
+    now_iso = _utc_iso()
+    fields_set = payload.model_fields_set
+
+    camera_url: str | None = None
+    update_camera = "camera_stream_url" in fields_set
+    if update_camera and isinstance(payload.camera_stream_url, str) and payload.camera_stream_url.strip():
+        try:
+            camera_url = validate_camera_url(payload.camera_stream_url)
+        except PrinterConfigError as error:
+            raise HTTPException(422, str(error)) from error
+
+    with open_db(db_url, auth_token=auth_token) as db:
+        existing = _dict_one(
+            db.execute(
+                """SELECT id, name, model_key, manufacturer,
+                          bed_x_mm, bed_y_mm, bed_z_mm, camera_stream_url
+                   FROM printers WHERE id = ?""",
+                (printer_id,),
+            )
+        )
+        if existing is None:
+            raise HTTPException(404, "Printer not found.")
+
+        next_name = payload.display_name if payload.display_name is not None else existing["name"]
+        next_model_key = payload.model_key if payload.model_key is not None else existing["model_key"]
+        next_manufacturer = payload.manufacturer if payload.manufacturer is not None else existing["manufacturer"]
+        next_w = payload.build_width_mm if payload.build_width_mm is not None else existing["bed_x_mm"]
+        next_d = payload.build_depth_mm if payload.build_depth_mm is not None else existing["bed_y_mm"]
+        next_h = payload.build_height_mm if payload.build_height_mm is not None else existing["bed_z_mm"]
+        next_camera = camera_url if update_camera else existing["camera_stream_url"]
+
+        if payload.connection is not None:
+            spec = PrinterConnectionSpec(
+                printer_id=printer_id,
+                provider=payload.connection.provider,
+                transport=payload.connection.transport,
+                config=payload.connection.config,
+                credentials=payload.connection.credentials,
+                enabled=payload.connection.enabled,
+            )
+            try:
+                upsert_connection_spec(
+                    spec,
+                    db_url,
+                    auth_token=auth_token,
+                    preserve_credentials=payload.connection.preserve_credentials,
+                )
+            except PrinterConfigError as error:
+                raise HTTPException(422, str(error)) from error
+
+        db.execute(
+            """UPDATE printers
+               SET name = ?,
+                   model_key = ?,
+                   manufacturer = ?,
+                   bed_x_mm = ?,
+                   bed_y_mm = ?,
+                   bed_z_mm = ?,
+                   camera_stream_url = ?,
+                   version = version + 1,
+                   updated_at = ?
+               WHERE id = ?""",
+            (
+                next_name,
+                next_model_key,
+                next_manufacturer,
+                next_w,
+                next_d,
+                next_h,
+                next_camera,
+                now_iso,
+                printer_id,
+            ),
+        )
+        db.execute(
+            """INSERT INTO audit_events
+                   (member_id, event_type, entity_type, entity_id, details, created_at)
+               VALUES (?, 'printer_updated', 'printer', ?, ?, ?)""",
+            (
+                operator["id"],
+                printer_id,
+                json.dumps(
+                    {
+                        "display_name": next_name,
+                        "provider": payload.connection.provider if payload.connection else None,
+                    }
+                ),
+                now_iso,
+            ),
+        )
+
+    if payload.connection is not None and payload.connection.enabled:
+        try:
+            refresh_printer(printer_id, db_url, auth_token=auth_token)
+        except Exception:
+            LOG.debug("post-edit refresh failed for %s", printer_id, exc_info=True)
+
+    with open_db(db_url, auth_token=auth_token) as db:
+        updated = next(
+            (row for row in _printer_rows(db) if row["id"] == printer_id),
+            None,
+        )
+    return {"printer": updated}
+
+
+@router.delete("/operator/printers/{printer_id}")
+def delete_printer(
+    printer_id: str,
+    request: Request,
+    operator: Annotated[dict[str, Any], Depends(mutation_operator)],
+) -> dict[str, Any]:
+    db_url, auth_token = _database_config(request)
+    now_iso = _utc_iso()
+    with open_db(db_url, auth_token=auth_token) as db:
+        printer = _dict_one(
+            db.execute(
+                "SELECT id, name FROM printers WHERE id = ?",
+                (printer_id,),
+            )
+        )
+        if printer is None:
+            raise HTTPException(404, "Printer not found.")
+        db.execute("DELETE FROM printers WHERE id = ?", (printer_id,))
+        db.execute(
+            """INSERT INTO audit_events
+                   (member_id, event_type, entity_type, entity_id, details, created_at)
+               VALUES (?, 'printer_deleted', 'printer', ?, ?, ?)""",
+            (
+                operator["id"],
+                printer_id,
+                json.dumps({"display_name": printer["name"]}),
+                now_iso,
+            ),
+        )
+    return {"ok": True, "deleted": printer_id}
 
 
 @router.get("/operator/clearance-tasks/{plate_id}")
@@ -908,12 +1119,71 @@ def set_part_outcome(
     }
 
 
+def _sync_submission_status(db, submission_id: str, now_iso: str) -> None:
+    sub = _dict_one(
+        db.execute(
+            "SELECT approval_status FROM print_submissions WHERE id = ?",
+            (submission_id,),
+        )
+    )
+    if sub is None:
+        return
+    part_rows = _dicts(
+        db.execute(
+            """SELECT lifecycle_status, current_cubby_code
+               FROM print_submission_parts
+               WHERE submission_id = ?""",
+            (submission_id,),
+        )
+    )
+    if sub["approval_status"] == "rejected":
+        next_status = "canceled"
+    elif not part_rows:
+        return
+    else:
+        statuses = {str(r["lifecycle_status"]) for r in part_rows}
+        if "printing" in statuses or "awaiting_clearance" in statuses:
+            next_status = "printing"
+        elif statuses == {"canceled"}:
+            next_status = "canceled"
+        elif statuses <= {"picked_up", "canceled"} and "picked_up" in statuses:
+            next_status = "picked_up"
+        elif "ready_for_pickup" in statuses:
+            next_status = "ready"
+        elif "needs_student_action" in statuses and not (
+            statuses & {"submitted", "slicing", "queued", "requeued"}
+        ):
+            next_status = "failed"
+        elif statuses & {"queued", "requeued"}:
+            next_status = "queued"
+        else:
+            next_status = "submitted"
+
+    cubby = next(
+        (
+            str(r["current_cubby_code"])
+            for r in part_rows
+            if r.get("current_cubby_code")
+        ),
+        None,
+    )
+    db.execute(
+        """UPDATE print_submissions
+           SET status = ?,
+               cubby = COALESCE(?, cubby),
+               updated_at = ?
+           WHERE id = ?""",
+        (next_status, cubby, now_iso, submission_id),
+    )
+
+
 @router.post("/operator/clearance-tasks/{plate_id}/complete")
 def complete_clearance(
     plate_id: UUID,
     payload: CompleteClearanceRequest,
     request: Request,
     operator: Annotated[dict[str, Any], Depends(mutation_operator)],
+    background_tasks: BackgroundTasks,
 ) -> dict[str, Any]:
     if not all(payload.checklist.model_dump().values()):
         raise HTTPException(
@@ -958,9 +1228,11 @@ def complete_clearance(
 
         parts = _dicts(
             db.execute(
-                """SELECT part_id, outcome, cubby_code, failure_note
-                   FROM dispatch_batch_items
-                   WHERE batch_id = ?""",
+                """SELECT bi.part_id, bi.outcome, bi.cubby_code, bi.failure_note,
+                          sp.submission_id
+                   FROM dispatch_batch_items bi
+                   JOIN print_submission_parts sp ON sp.id = bi.part_id
+                   WHERE bi.batch_id = ?""",
                 (batch_id,),
             )
         )
@@ -1001,6 +1273,8 @@ def complete_clearance(
                     now_iso,
                 ),
             )
+        for sub_id in sorted({str(part["submission_id"]) for part in parts}):
+            _sync_submission_status(db, sub_id, now_iso)
 
         cleared = db.execute(
             """UPDATE dispatch_batches
@@ -1198,6 +1472,9 @@ def complete_clearance(
                 now_iso,
             ),
         )
+    from .email_service import flush_notification_outbox
+
+    background_tasks.add_task(flush_notification_outbox, db_url, auth_token)
     return result
 
 
@@ -1260,12 +1537,14 @@ def mark_picked_up(
                        updated_at = ?,
                        version = version + 1
                    WHERE id = ? AND lifecycle_status = 'ready_for_pickup'
-                   RETURNING id, lifecycle_status, current_cubby_code""",
+                   RETURNING id, submission_id, lifecycle_status, current_cubby_code""",
                 (now_iso, part_id_str),
             )
         )
         if not row:
             raise HTTPException(409, "This part is not ready for pickup.")
+        sub_id = str(row.pop("submission_id"))
+        _sync_submission_status(db, sub_id, now_iso)
         db.execute(
             """INSERT INTO audit_events
                    (member_id, event_type, entity_type, entity_id, created_at)
@@ -1338,6 +1617,159 @@ def take_offline(
             ),
         )
     return {**printer, "command": command}
+
+
+@router.post("/operator/printers/{printer_id}/cancel")
+def cancel_active_print(
+    printer_id: str,
+    request: Request,
+    operator: Annotated[dict[str, Any], Depends(mutation_operator)],
+    background_tasks: BackgroundTasks,
+    payload: CancelPrintRequest | None = None,
+) -> dict[str, Any]:
+    from .printer_gateway import dispatch_command, load_connection_spec
+    from .printers.base import (
+        PrinterAuthError,
+        PrinterCommandError,
+        PrinterConfigError,
+        PrinterUnavailableError,
+    )
+
+    reason = (payload.reason if payload and payload.reason else None) or "Canceled by operator"
+    db_url, auth_token = _database_config(request)
+    with open_db(db_url, auth_token=auth_token) as db:
+        printer = _dict_one(
+            db.execute(
+                "SELECT id, name, status, active_batch_id FROM printers WHERE id = ?",
+                (printer_id,),
+            )
+        )
+        if printer is None:
+            raise HTTPException(404, "Printer not found.")
+        active_batch = _dict_one(
+            db.execute(
+                """SELECT id, state
+                   FROM dispatch_batches
+                   WHERE printer_id = ?
+                     AND state IN ('claimed', 'dispatch_pending', 'printing')
+                   ORDER BY updated_at DESC
+                   LIMIT 1""",
+                (printer_id,),
+            )
+        )
+        batch_id: str | None = None
+        if printer["active_batch_id"]:
+            linked = _dict_one(
+                db.execute(
+                    """SELECT id, state
+                       FROM dispatch_batches
+                       WHERE id = ? AND state IN ('claimed', 'dispatch_pending', 'printing')""",
+                    (printer["active_batch_id"],),
+                )
+            )
+            if linked is not None:
+                batch_id = str(linked["id"])
+        if batch_id is None and active_batch is not None:
+            batch_id = str(active_batch["id"])
+
+        is_printing = printer["status"] in ("printing", "dispatch_pending") or batch_id is not None
+        if not is_printing:
+            raise HTTPException(409, "No print is currently active on this printer.")
+
+    spec = load_connection_spec(printer_id, db_url, auth_token=auth_token)
+    if spec is not None:
+        try:
+            dispatch_command(
+                printer_id,
+                "cancel",
+                {"reason": reason},
+                db_url,
+                auth_token=auth_token,
+            )
+        except PrinterCommandError as exc:
+            LOG.warning("Printer %s had no active hardware job during cancel: %s", printer_id, exc)
+        except (PrinterAuthError, PrinterConfigError, PrinterUnavailableError) as exc:
+            raise HTTPException(502, f"Could not cancel print on printer: {exc}") from exc
+
+    now_iso = _utc_iso()
+    with open_db(db_url, auth_token=auth_token) as db:
+        db.execute(
+            """UPDATE printers
+               SET status = 'available',
+                   held = 0,
+                   active_batch_id = NULL,
+                   progress_pct = NULL,
+                   version = version + 1,
+                   updated_at = ?
+               WHERE id = ?""",
+            (now_iso, printer_id),
+        )
+        if batch_id is not None:
+            db.execute(
+                """UPDATE dispatch_batches
+                   SET state = 'canceled',
+                       failure_reason = ?,
+                       finished_at = COALESCE(finished_at, ?),
+                       version = version + 1,
+                       updated_at = ?
+                   WHERE id = ? AND state IN ('claimed', 'dispatch_pending', 'printing')""",
+                (reason, now_iso, now_iso, batch_id),
+            )
+            affected_rows = _dicts(
+                db.execute(
+                    """SELECT DISTINCT p.id AS part_id, p.submission_id
+                       FROM dispatch_batch_items i
+                       JOIN print_submission_parts p ON p.id = i.part_id
+                       WHERE i.batch_id = ?""",
+                    (batch_id,),
+                )
+            )
+            part_ids = [str(row["part_id"]) for row in affected_rows]
+            submission_ids = sorted({str(row["submission_id"]) for row in affected_rows})
+            if part_ids:
+                placeholders = ",".join("?" for _ in part_ids)
+                db.execute(
+                    f"""UPDATE print_submission_parts
+                        SET lifecycle_status = 'canceled',
+                            version = version + 1,
+                            updated_at = ?
+                        WHERE id IN ({placeholders})
+                          AND lifecycle_status IN ('submitted', 'slicing', 'queued', 'printing', 'requeued')""",
+                    (now_iso, *part_ids),
+                )
+            for sub_id in submission_ids:
+                _sync_submission_status(db, sub_id, now_iso)
+            for pid in part_ids:
+                db.execute(
+                    """INSERT INTO notification_outbox
+                           (id, part_id, event_type, payload, created_at)
+                       VALUES (?, ?, 'print_canceled', ?, ?)""",
+                    (
+                        str(uuid4()),
+                        pid,
+                        json.dumps({"reason": reason}),
+                        now_iso,
+                    ),
+                )
+        db.execute(
+            """INSERT INTO audit_events
+                   (member_id, event_type, entity_type, entity_id, details, created_at)
+               VALUES (?, 'print_canceled', 'printer', ?, ?, ?)""",
+            (
+                operator["id"],
+                printer_id,
+                json.dumps({"batch_id": batch_id, "reason": reason}),
+                now_iso,
+            ),
+        )
+        updated_printer = next(
+            (row for row in _printer_rows(db) if row["id"] == printer_id),
+            None,
+        )
+    from .email_service import flush_notification_outbox
+
+    background_tasks.add_task(flush_notification_outbox, db_url, auth_token)
+    return {"ok": True, "printer": updated_printer, "canceled_batch_id": batch_id}
 
 
 def _require_printer(db, printer_id: str) -> None:
@@ -1633,6 +2065,7 @@ def update_telemetry(
     payload: EdgeTelemetryRequest,
     request: Request,
     _: Annotated[None, Depends(edge_authorized)],
+    background_tasks: BackgroundTasks,
 ) -> dict[str, Any]:
     if len(json.dumps(payload.telemetry)) > 32_000:
         raise HTTPException(413, "Telemetry payload is too large.")
@@ -1703,8 +2136,9 @@ def update_telemetry(
                 ),
             )
         )
+        printing_started = False
         if batch_id and payload.state == "printing":
-            db.execute(
+            transitioned = db.execute(
                 """UPDATE dispatch_batches
                    SET state = 'printing',
                        started_at = COALESCE(started_at, ?),
@@ -1712,9 +2146,16 @@ def update_telemetry(
                        updated_at = ?
                    WHERE id = ?
                      AND printer_id = ?
-                     AND state IN ('ready', 'claimed', 'dispatch_pending')""",
+                     AND state IN ('ready', 'claimed', 'dispatch_pending')
+                   RETURNING id""",
                 (now_iso, now_iso, batch_id, printer_id),
-            )
+            ).fetchone()
+            if transitioned is not None:
+                from .email_service import enqueue_printing_notifications
+
+                printing_started = (
+                    enqueue_printing_notifications(db, batch_id, now_iso) > 0
+                )
         elif batch_id and payload.state == "finished_needs_clearing":
             db.execute(
                 """UPDATE dispatch_batches
@@ -1727,6 +2168,21 @@ def update_telemetry(
                      AND state IN ('dispatch_pending', 'printing')""",
                 (now_iso, now_iso, batch_id, printer_id),
             )
+            db.execute(
+                """UPDATE print_submission_parts
+                   SET lifecycle_status = 'awaiting_clearance',
+                       version = version + 1,
+                       updated_at = ?
+                   WHERE id IN (
+                       SELECT part_id FROM dispatch_batch_items WHERE batch_id = ?
+                   )
+                     AND lifecycle_status IN ('submitted', 'queued', 'printing')""",
+                (now_iso, batch_id),
+            )
+    if printing_started:
+        from .email_service import flush_notification_outbox
+
+        background_tasks.add_task(flush_notification_outbox, db_url, auth_token)
     return printer or {}
 
 

@@ -381,6 +381,7 @@ def test_create_printer_with_connection_and_dashboard_summary(operator_db, monke
         assert printer["connection"] == {
             "provider": "prusa_link",
             "transport": "direct",
+            "config": {"base_url": "http://172.20.10.9", "auth_type": "api_key"},
             "enabled": True,
         }
         assert "secret-live-key" not in json.dumps(created.json())
@@ -609,3 +610,316 @@ def test_connection_url_redaction_survives_round_trip(operator_db):
         assert client.put(url, headers=headers, json=payload).status_code == 200
     spec = printer_gateway.load_connection_spec("prusa-core-one+", operator_db)
     assert spec.config["camera_url"] == "rtsp://user:dummy-camera-secret@camera.test/snapshot"
+
+
+def test_operator_delete_printer(operator_db, monkeypatch):
+    monkeypatch.setattr(printer_gateway, "refresh_printer", lambda *args, **kwargs: None)
+    monkeypatch.setattr(printer_gateway, "refresh_all_printers", lambda *args, **kwargs: {})
+
+    with TestClient(create_app(), base_url="http://testserver") as client:
+        assert client.delete("/api/operator/printers/prusa-core-one+").status_code == 401
+        headers = _login(client)
+        assert (
+            client.delete("/api/operator/printers/does-not-exist", headers=headers).status_code
+            == 404
+        )
+
+        # Create a new printer with a connection, then delete it cleanly.
+        created = client.post(
+            "/api/operator/printers",
+            headers=headers,
+            json={
+                "id": "temp-printer",
+                "display_name": "Temp Printer",
+                "manufacturer": "Prusa Research",
+                "connection": {
+                    "provider": "klipper",
+                    "transport": "direct",
+                    "config": {"base_url": "http://10.0.0.50", "auth_type": "none"},
+                    "credentials": {},
+                },
+            },
+        )
+        assert created.status_code == 201
+
+        # Add a completed batch (should survive with printer_id = NULL) and an audit check.
+        now_iso = _utc_iso()
+        with open_db(operator_db) as db:
+            db.execute(
+                """INSERT INTO dispatch_batches
+                       (id, printer_id, printer_model_key, title, material, color, profile,
+                        state, submitted_at, created_at, updated_at)
+                   VALUES ('batch-done', 'temp-printer', 'prusa-core-one+', 'Old Job', 'PLA', 'black',
+                           'standard', 'completed', ?, ?, ?)""",
+                (now_iso, now_iso, now_iso),
+            )
+
+        deleted = client.delete("/api/operator/printers/temp-printer", headers=headers)
+        assert deleted.status_code == 200, deleted.text
+        assert deleted.json() == {"ok": True, "deleted": "temp-printer"}
+
+        printers_list = client.get("/api/operator/printers").json()["printers"]
+        assert all(p["id"] != "temp-printer" for p in printers_list)
+        dash_printers = client.get("/api/operator/dashboard").json()["printers"]
+        assert all(p["id"] != "temp-printer" for p in dash_printers)
+
+        with open_db(operator_db) as db:
+            assert db.execute("SELECT 1 FROM printers WHERE id = 'temp-printer'").fetchone() is None
+            assert (
+                db.execute("SELECT 1 FROM printer_connections WHERE printer_id = 'temp-printer'").fetchone()
+                is None
+            )
+            assert db.execute("SELECT printer_id FROM dispatch_batches WHERE id = 'batch-done'").fetchone() == (
+                None,
+            )
+            audit = db.execute(
+                "SELECT event_type FROM audit_events WHERE entity_type = 'printer' AND entity_id = 'temp-printer' ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+            assert audit == ("printer_deleted",)
+
+        # Deleting a printer succeeds even if a print/batch was marked active on it,
+        # without interrupting the physical machine; batches keep printer_id = NULL.
+        with open_db(operator_db) as db:
+            db.execute(
+                """INSERT INTO dispatch_batches
+                       (id, printer_id, printer_model_key, title, material, color, profile,
+                        state, submitted_at, created_at, updated_at)
+                   VALUES ('batch-active', 'prusa-core-one+', 'prusa-core-one+', 'Active Print', 'PLA', 'black',
+                           'standard', 'printing', ?, ?, ?)""",
+                (now_iso, now_iso, now_iso),
+            )
+            db.execute(
+                "UPDATE printers SET status = 'printing', active_batch_id = 'batch-active' WHERE id = 'prusa-core-one+'"
+            )
+        deleted_active = client.delete("/api/operator/printers/prusa-core-one+", headers=headers)
+        assert deleted_active.status_code == 200, deleted_active.text
+        assert deleted_active.json() == {"ok": True, "deleted": "prusa-core-one+"}
+        with open_db(operator_db) as db:
+            assert db.execute("SELECT 1 FROM printers WHERE id = 'prusa-core-one+'").fetchone() is None
+            assert db.execute("SELECT printer_id, state FROM dispatch_batches WHERE id = 'batch-active'").fetchone() == (
+                None,
+                "printing",
+            )
+
+
+def test_operator_edit_printer_settings_and_ip(operator_db, monkeypatch):
+    monkeypatch.setattr(printer_gateway, "refresh_printer", lambda *args, **kwargs: None)
+
+    with TestClient(create_app(), base_url="http://testserver") as client:
+        assert (
+            client.patch(
+                "/api/operator/printers/prusa-core-one+",
+                json={"display_name": "Updated"},
+            ).status_code
+            == 401
+        )
+        headers = _login(client)
+        assert (
+            client.patch(
+                "/api/operator/printers/missing-id",
+                headers=headers,
+                json={"display_name": "Missing"},
+            ).status_code
+            == 404
+        )
+
+        created = client.post(
+            "/api/operator/printers",
+            headers=headers,
+            json={
+                "id": "one",
+                "display_name": "Prusa Core ONE (one)",
+                "manufacturer": "Prusa Research",
+                "model_key": "prusa-core-one+",
+                "connection": {
+                    "provider": "prusa_link",
+                    "transport": "direct",
+                    "config": {"base_url": "http://172.20.10.9", "auth_type": "api_key"},
+                    "credentials": {"api_key": "keep-this-secret"},
+                    "enabled": True,
+                },
+            },
+        )
+        assert created.status_code == 201
+
+        patched = client.patch(
+            "/api/operator/printers/one",
+            headers=headers,
+            json={
+                "display_name": "Prusa Core ONE (Lab 2)",
+                "build_width_mm": 260,
+                "connection": {
+                    "provider": "prusa_link",
+                    "transport": "edge_tunnel",
+                    "config": {"base_url": "http://172.20.10.42", "auth_type": "api_key"},
+                    "credentials": {},
+                    "enabled": True,
+                    "preserve_credentials": True,
+                },
+            },
+        )
+        assert patched.status_code == 200, patched.text
+        updated_printer = patched.json()["printer"]
+        assert updated_printer["display_name"] == "Prusa Core ONE (Lab 2)"
+        assert updated_printer["build_width_mm"] == 260.0
+        assert updated_printer["connection"]["transport"] == "edge_tunnel"
+        assert updated_printer["connection"]["config"]["base_url"] == "http://172.20.10.42"
+
+        spec = printer_gateway.load_connection_spec("one", operator_db, include_disabled=True)
+        assert spec is not None
+        assert spec.config["base_url"] == "http://172.20.10.42"
+        assert spec.credentials["api_key"] == "keep-this-secret"
+
+
+def test_operator_cancel_active_print(operator_db, monkeypatch):
+    dispatched_commands: list[tuple[str, str, dict | None]] = []
+
+    def fake_dispatch_command(printer_id, command_type, payload, *args, **kwargs):
+        dispatched_commands.append((printer_id, command_type, payload))
+
+    monkeypatch.setattr(printer_gateway, "dispatch_command", fake_dispatch_command)
+
+    now_iso = _utc_iso()
+    sub_id = str(uuid4())
+    part_id = str(uuid4())
+    ready_part_id = str(uuid4())
+    batch_id = str(uuid4())
+    multi_sub_id = str(uuid4())
+    multi_batch_id = str(uuid4())
+
+    with open_db(operator_db) as db:
+        db.execute(
+            """INSERT INTO printer_connections (printer_id, provider, transport, config, credentials, enabled)
+               VALUES ('prusa-core-one+', 'klipper', 'direct', '{"base_url":"http://printer.test"}', '{}', 1)"""
+        )
+        db.execute(
+            """INSERT INTO print_submissions
+                   (id, title, email, notes, request_hash, status, approval_status, created_at, updated_at)
+               VALUES (?, 'Canceled Print', 'student@purdue.edu', '', 'hash-1', 'printing', 'approved', ?, ?)""",
+            (sub_id, now_iso, now_iso),
+        )
+        db.execute(
+            """INSERT INTO print_submission_parts
+                   (id, submission_id, position, filename, file_size_bytes, file_sha256, model,
+                    profile, material, color, supports, units, scale_percent, copies, mirror,
+                    rotation, lifecycle_status, created_at)
+               VALUES (?, ?, 0, 'part.stl', 3, 'sha', X'53544c', 'standard', 'PLA', 'black',
+                       'none', 'mm', 100, 1, 0, '[1,0,0,0,1,0,0,0,1]', 'printing', ?)""",
+            (part_id, sub_id, now_iso),
+        )
+        db.execute(
+            """INSERT INTO dispatch_batches
+                   (id, printer_id, printer_model_key, title, material, color, profile,
+                    state, submitted_at, started_at, created_at, updated_at)
+               VALUES (?, 'prusa-core-one+', 'prusa-core-one+', 'Canceled Print', 'PLA', 'black',
+                       'standard', 'printing', ?, ?, ?, ?)""",
+            (batch_id, now_iso, now_iso, now_iso, now_iso),
+        )
+        db.execute(
+            "INSERT INTO dispatch_batch_items (batch_id, part_id, copy_index) VALUES (?, ?, 0)",
+            (batch_id, part_id),
+        )
+        db.execute(
+            """UPDATE printers
+               SET status = 'printing', active_batch_id = ?, progress_pct = 45.0, updated_at = ?
+               WHERE id = 'prusa-core-one+'""",
+            (batch_id, now_iso),
+        )
+
+        # Multi-part submission on second printer where one part is already ready_for_pickup.
+        db.execute(
+            """INSERT INTO print_submissions
+                   (id, title, email, notes, request_hash, status, approval_status, created_at, updated_at)
+               VALUES (?, 'Multi Part', 'student2@purdue.edu', '', 'hash-2', 'printing', 'approved', ?, ?)""",
+            (multi_sub_id, now_iso, now_iso),
+        )
+        db.execute(
+            """INSERT INTO print_submission_parts
+                   (id, submission_id, position, filename, file_size_bytes, file_sha256, model,
+                    profile, material, color, supports, units, scale_percent, copies, mirror,
+                    rotation, lifecycle_status, current_cubby_code, created_at)
+               VALUES (?, ?, 0, 'done.stl', 3, 'sha2', X'53544c', 'standard', 'PLA', 'black',
+                       'none', 'mm', 100, 1, 0, '[1,0,0,0,1,0,0,0,1]', 'ready_for_pickup', 'A-01', ?)""",
+            (ready_part_id, multi_sub_id, now_iso),
+        )
+        multi_printing_part = str(uuid4())
+        db.execute(
+            """INSERT INTO print_submission_parts
+                   (id, submission_id, position, filename, file_size_bytes, file_sha256, model,
+                    profile, material, color, supports, units, scale_percent, copies, mirror,
+                    rotation, lifecycle_status, created_at)
+               VALUES (?, ?, 1, 'part2.stl', 3, 'sha3', X'53544c', 'standard', 'PLA', 'black',
+                       'none', 'mm', 100, 1, 0, '[1,0,0,0,1,0,0,0,1]', 'printing', ?)""",
+            (multi_printing_part, multi_sub_id, now_iso),
+        )
+        db.execute(
+            """INSERT INTO dispatch_batches
+                   (id, printer_id, printer_model_key, title, material, color, profile,
+                    state, submitted_at, started_at, created_at, updated_at)
+               VALUES (?, 'bambu-h2d-pro', 'bambu-h2d-pro', 'Multi Part', 'PLA', 'black',
+                       'standard', 'printing', ?, ?, ?, ?)""",
+            (multi_batch_id, now_iso, now_iso, now_iso, now_iso),
+        )
+        db.execute(
+            "INSERT INTO dispatch_batch_items (batch_id, part_id, copy_index) VALUES (?, ?, 0)",
+            (multi_batch_id, multi_printing_part),
+        )
+        db.execute(
+            """UPDATE printers
+               SET status = 'printing', active_batch_id = ?, progress_pct = 12.0, updated_at = ?
+               WHERE id = 'bambu-h2d-pro'""",
+            (multi_batch_id, now_iso),
+        )
+
+    with TestClient(create_app(), base_url="http://testserver") as client:
+        assert client.post("/api/operator/printers/prusa-core-one+/cancel").status_code == 401
+        headers = _login(client)
+        assert (
+            client.post("/api/operator/printers/does-not-exist/cancel", headers=headers).status_code
+            == 404
+        )
+
+        res = client.post(
+            "/api/operator/printers/prusa-core-one+/cancel",
+            headers=headers,
+            json={"reason": "Spaghetti detected"},
+        )
+        assert res.status_code == 200, res.text
+        body = res.json()
+        assert body["ok"] is True
+        assert body["canceled_batch_id"] == batch_id
+        assert body["printer"]["state"] == "available"
+        assert body["printer"]["current_plate_id"] is None
+
+        assert dispatched_commands == [
+            ("prusa-core-one+", "cancel", {"reason": "Spaghetti detected"})
+        ]
+
+        # Calling cancel again when idle returns 409.
+        assert (
+            client.post("/api/operator/printers/prusa-core-one+/cancel", headers=headers).status_code
+            == 409
+        )
+
+        # Canceling on second printer (without connection row) preserves ready submission state.
+        res2 = client.post("/api/operator/printers/bambu-h2d-pro/cancel", headers=headers)
+        assert res2.status_code == 200, res2.text
+
+    with open_db(operator_db) as db:
+        assert db.execute("SELECT state, failure_reason FROM dispatch_batches WHERE id = ?", (batch_id,)).fetchone() == (
+            "canceled",
+            "Spaghetti detected",
+        )
+        assert db.execute("SELECT lifecycle_status FROM print_submission_parts WHERE id = ?", (part_id,)).fetchone() == (
+            "canceled",
+        )
+        assert db.execute("SELECT status FROM print_submissions WHERE id = ?", (sub_id,)).fetchone() == (
+            "canceled",
+        )
+        assert db.execute("SELECT status FROM print_submissions WHERE id = ?", (multi_sub_id,)).fetchone() == (
+            "ready",
+        )
+        audit = db.execute(
+            "SELECT event_type FROM audit_events WHERE entity_type = 'printer' AND entity_id = 'prusa-core-one+' ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+        assert audit == ("print_canceled",)

@@ -9,7 +9,9 @@ import {
 	defaultPartSettings,
 	getDefaultMaterial,
 	getDefaultColor,
-	resolveColor,
+	materialColorsWithRandom,
+	formatColorLabel,
+	swatchStyle,
 } from "../scripts/print-settings";
 
 const materials = MATERIALS;
@@ -81,12 +83,12 @@ const defaultColorCode = defaultMaterial.colors.find((c) => c.name === defaultCo
 									<div class="part-color-field">
 										<label>Filament color
 											<select id="setting-color" aria-label="Default filament color">
-												{defaultMaterial.colors.map((color) => (
-													<option value={color.name} selected={color.name === defaults.color}>{color.name}</option>
+												{materialColorsWithRandom(defaultMaterial).map((color) => (
+													<option value={color.name} selected={color.name === defaults.color}>{formatColorLabel(color.name)}</option>
 												))}
 											</select>
 										</label>
-										<i class="swatch" id="color-swatch" aria-hidden="true" style={`background-color: ${resolveColor(defaultColor, defaultColorCode)}`}></i>
+										<i class="swatch" id="color-swatch" aria-hidden="true" style={swatchStyle(defaultColor, defaultColorCode)}></i>
 									</div>
 									<label>Supports
 										<select id="setting-supports" aria-label="Default supports">

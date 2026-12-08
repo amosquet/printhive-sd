@@ -2,7 +2,7 @@
 import BaseLayout from "./BaseLayout.astro";
 import "../styles/operator.css";
 
-interface Props { title: string; description: string; active?: "inbox" | "approvals" | "printers" | "completed" | "materials" | "hive-members"; }
+interface Props { title: string; description: string; active?: "inbox" | "queue" | "approvals" | "printers" | "completed" | "materials" | "hive-members"; }
 const { title, description, active } = Astro.props;
 const checkSession = Astro.url.pathname !== "/operators/sign-in";
 ---
@@ -10,6 +10,7 @@ const checkSession = Astro.url.pathname !== "/operators/sign-in";
 	<div class="operator-shell" data-require-session={checkSession ? "1" : undefined}>
 		{active && <nav class="operator-tabs" aria-label="Operator workspace">
 			<a class:list={[{ selected: active === "inbox" }]} href="/operators">Action inbox</a>
+			<a class:list={[{ selected: active === "queue" }]} href="/operators/queue">Queue</a>
 			<a class:list={[{ selected: active === "approvals" }]} href="/operators/approvals">Approvals <span id="approvals-badge" class="nav-badge" hidden>0</span></a>
 			<a class:list={[{ selected: active === "printers" }]} href="/operators/printers">Printers</a>
 			<a class:list={[{ selected: active === "completed" }]} href="/operators/completed">Completed prints</a>
