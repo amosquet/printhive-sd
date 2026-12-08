@@ -157,7 +157,8 @@ def dispatch_next_for_printer(
         for ch in Path(str(candidate["filename"])).stem
     ).strip("_") or "print"
     submission_id = str(candidate["submission_id"])
-    gcode_filename = f"{stem}_{submission_id[:8]}.gcode"
+    part_prefix = str(candidate["part_id"])[:8]
+    gcode_filename = f"{stem}_{part_prefix}.gcode"
     gcode_bytes = bytes(candidate["gcode"])
 
     try:

@@ -45,6 +45,16 @@ class PartModification(BaseModel):
     support_angle: int | None = Field(default=None, ge=0, le=90)
     copies: int | None = Field(default=None, ge=1, le=100)
 
+    @field_validator("material", "color")
+    @classmethod
+    def _strip_non_blank(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Value cannot be blank.")
+        return cleaned
+
     @field_validator("rotation")
     @classmethod
     def _validate_rotation(cls, value: list[float] | None) -> list[float] | None:

@@ -667,3 +667,17 @@ def test_dispatch_claim_blocks_second_concurrent_dispatch(approval_env, monkeypa
         # rejected by the dispatchable-status guard.
         second = client.post(url, json=body, headers=headers)
         assert second.status_code == 409
+
+
+def test_part_modification_rejects_blank_material_and_color():
+    from pydantic import ValidationError
+
+    from backend.operator_approvals import PartModification
+
+    with pytest.raises(ValidationError):
+        PartModification(part_id="p1", material="   ")
+    with pytest.raises(ValidationError):
+        PartModification(part_id="p1", color="  ")
+    mod = PartModification(part_id="p1", material="  PLA  ", color=" black ")
+    assert mod.material == "PLA"
+    assert mod.color == "black"

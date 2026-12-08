@@ -926,3 +926,27 @@ def test_dispatch_pending_commands_normalizes_command_type_case(
     assert sent and sent[0][0] == "  START  "
     assert sent[0][1].get("gcode") == gcode_blob
     assert sent[0][1].get("filename") == "batch-norm.gcode"
+
+
+def test_edge_tunnel_camera_snapshot_rejects_svg_content_type(tmp_path: Path, monkeypatch) -> None:
+    """EdgeTunnelAdapter must not relabel or pass through non-raster content types."""
+    from backend.printer_gateway import EdgeTunnelAdapter
+    from backend.printers.base import PrinterUnavailableError
+
+    monkeypatch.setenv("EDGE_RELAY_TOKEN", "relay-cam-secret")
+
+    def svg_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            content=b"<svg><script>alert(1)</script></svg>",
+            headers={"content-type": "image/svg+xml"},
+        )
+
+    with EdgeTunnelAdapter(
+        "cam-tunnel-svg",
+        "prusa_link",
+        base_url="http://relay.local",
+        token="t",
+        transport=httpx.MockTransport(svg_handler),
+    ) as adapter, pytest.raises(PrinterUnavailableError, match="Unexpected camera content-type"):
+        adapter.fetch_camera_snapshot()

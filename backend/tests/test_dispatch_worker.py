@@ -342,3 +342,56 @@ def test_dispatch_next_claims_part_lifecycle_atomically(dispatch_db, monkeypatch
         ).fetchone()
     assert row[0] == "submitted"
     assert printer[0] == "available" and printer[1] is None
+
+
+def test_dispatch_filename_includes_part_id_to_avoid_collisions(dispatch_db, monkeypatch):
+    """Two parts with the same stem must upload under distinct filenames."""
+    sub_id, part_a = _insert_submission_with_slice(
+        dispatch_db, title="Twin Parts", approval_status="approved"
+    )
+    # second part in the same submission, same filename stem
+    now = _utc_iso()
+    part_b = str(uuid4())
+    with open_db(dispatch_db) as db:
+        db.execute(
+            """INSERT INTO print_submission_parts
+               (id, submission_id, position, filename, file_size_bytes, file_sha256, model,
+                profile, material, color, supports, units, scale_percent, copies, mirror,
+                rotation, lifecycle_status, created_at)
+               VALUES (?, ?, 2, 'part.stl', 8, 'x', ?, 'standard', 'PLA', 'black', 'operator',
+                       'mm', 100, 1, 0, '[1,0,0,0,1,0,0,0,1]', 'submitted', ?)""",
+            (part_b, sub_id, "m", now),
+        )
+        db.execute(
+            """INSERT INTO part_slices
+               (id, part_id, printer_model_key, status, gcode, gcode_sha256,
+                duration_s, filament_mm, created_at, updated_at)
+               VALUES (?, ?, 'prusa-core-one+', 'completed', ?, ?, 1200.0, 2500.0, ?, ?)""",
+            (str(uuid4()), part_b, b"; G2", sha256(b"; G2").hexdigest(), now, now),
+        )
+
+    uploaded: list[str] = []
+
+    class FakeAdapter:
+        def upload_gcode(self, filename: str, gcode: bytes, *, start_print: bool = False):
+            uploaded.append(filename)
+            return UploadResult(remote_path=f"/usb/{filename}", started=start_print, raw={})
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(
+        printer_gateway,
+        "get_adapter_for_printer",
+        lambda _pid, _url, auth_token=None: FakeAdapter(),
+    )
+    first = dispatch_worker.dispatch_next_for_printer(dispatch_db, "one")
+    assert first is not None
+    with open_db(dispatch_db) as db:
+        db.execute("UPDATE dispatch_batches SET state = 'canceled'")
+        db.execute("UPDATE printers SET status = 'available', active_batch_id = NULL WHERE id = 'one'")
+    second = dispatch_worker.dispatch_next_for_printer(dispatch_db, "one")
+    assert second is not None
+    assert len(uploaded) == 2
+    assert uploaded[0] != uploaded[1]
+    assert part_a[:8] in uploaded[0] or part_b[:8] in uploaded[0]

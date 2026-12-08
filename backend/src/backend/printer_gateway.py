@@ -32,6 +32,7 @@ from .printers import (
     UploadResult,
     build_adapter,
     fetch_camera_url,
+    normalize_camera_content_type,
     redact_url_credentials,
     validate_connection_spec,
 )
@@ -173,12 +174,9 @@ class EdgeTunnelAdapter(BasePrinterAdapter):
         )
         if resp.status_code == 204 or not resp.content:
             return None
-        content_type = (
-            resp.headers.get("content-type") or "image/jpeg"
-        ).split(";", 1)[0].strip().lower()
         return CameraFrame(
             content=resp.content,
-            content_type=content_type if content_type.startswith("image/") else "image/jpeg",
+            content_type=normalize_camera_content_type(resp.headers.get("content-type")),
         )
 
     def send_command(
