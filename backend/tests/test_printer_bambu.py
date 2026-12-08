@@ -630,3 +630,17 @@ def test_bambu_cloud_adapter_config_telemetry_commands_and_errors() -> None:
         ]
         with pytest.raises(PrinterAuthError):
             cloud.login("user@example.com", "wrong")
+
+
+def test_bambu_cloud_login_without_token_or_login_type_raises_auth_error() -> None:
+    """A 200 login response with no accessToken and no loginType/tfaKey is an auth failure."""
+    import httpx
+
+    from backend.printers.bambu import BambuCloudClient
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"message": "weird payload"})
+
+    with BambuCloudClient(transport=httpx.MockTransport(handler)) as cloud:
+        with pytest.raises(PrinterAuthError, match="accessToken"):
+            cloud.login("user@example.com", "pw")

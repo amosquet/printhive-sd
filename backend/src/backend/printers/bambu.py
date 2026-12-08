@@ -174,9 +174,9 @@ class BambuCloudClient:
         data = self._request("POST", "/v1/user-service/user/login", json=payload)
         token = _non_empty_str(data.get("accessToken"))
         if not token:
-            login_type = _non_empty_str(data.get("loginType")) or "verifyCode"
+            login_type = _non_empty_str(data.get("loginType"))
             if login_type in ("verifyCode", "tfa") or data.get("tfaKey"):
-                return {"status": "verification_required", "login_type": login_type}
+                return {"status": "verification_required", "login_type": login_type or "verifyCode"}
             raise PrinterAuthError("Bambu Cloud login did not return an accessToken.")
 
         uid = data.get("uid")
