@@ -278,6 +278,23 @@ _ALLOWED_CAMERA_SCHEMES = ("http", "https", "rtsp", "rtsps")
 _MAX_CAMERA_FRAME_BYTES = 10 * 1024 * 1024
 
 
+def validate_http_url(value: str, label: str) -> str:
+    """Require an absolute HTTP(S) URL without embedded credentials."""
+    try:
+        parsed = urlparse(value)
+        if (
+            parsed.scheme.lower() in ("http", "https")
+            and parsed.hostname
+            and not any(char.isspace() for char in value)
+        ):
+            _ = parsed.port
+            if parsed.username is None and parsed.password is None:
+                return value
+    except ValueError:
+        pass
+    raise PrinterConfigError(f"{label} must be an absolute HTTP(S) URL without credentials.")
+
+
 def validate_camera_url(url: str) -> str:
     """Validate a camera snapshot/stream URL and return the trimmed value."""
     if not isinstance(url, str):
@@ -388,8 +405,8 @@ def fetch_http_snapshot(
             if not buf:
                 return None
             return CameraFrame(content=bytes(buf), content_type=content_type)
-    except httpx.TransportError as exc:
-        raise PrinterUnavailableError(f"Camera endpoint unreachable: {exc}") from exc
+    except (httpx.TransportError, httpx.InvalidURL):
+        raise PrinterUnavailableError("Camera endpoint unreachable.") from None
 
 
 def capture_rtsp_snapshot(url: str, *, timeout_s: float = 8.0) -> CameraFrame:
@@ -426,13 +443,10 @@ def capture_rtsp_snapshot(url: str, *, timeout_s: float = 8.0) -> CameraFrame:
             timeout=timeout_s,
             check=False,
         )
-    except subprocess.TimeoutExpired as exc:
-        raise PrinterUnavailableError("Timed out reading RTSP camera stream.") from exc
+    except subprocess.TimeoutExpired:
+        raise PrinterUnavailableError("Timed out reading RTSP camera stream.") from None
     if proc.returncode != 0 or not proc.stdout:
-        detail = proc.stderr.decode("utf-8", errors="replace").strip()
-        raise PrinterUnavailableError(
-            f"Failed to capture RTSP camera frame: {detail or 'no output'}"
-        )
+        raise PrinterUnavailableError("Failed to capture RTSP camera frame.")
     return CameraFrame(content=proc.stdout, content_type="image/jpeg")
 
 

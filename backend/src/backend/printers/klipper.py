@@ -30,6 +30,7 @@ from backend.printers.base import (
     require_str,
     sanitize_filename,
     validate_camera_url,
+    validate_http_url,
 )
 
 _PRINT_STATS_STATE_MAP: dict[str, PrinterState] = {
@@ -90,7 +91,10 @@ class KlipperAdapter(BasePrinterAdapter):
         config = spec.config
         credentials = spec.credentials
 
-        base_url = require_str(config, "base_url", "Klipper base_url").rstrip("/")
+        base_url = validate_http_url(
+            require_str(config, "base_url", "Klipper base_url").rstrip("/"),
+            "Klipper base_url",
+        )
         auth_type = str(config.get("auth_type") or "none").strip().lower()
         root = str(config.get("root") or "gcodes").strip() or "gcodes"
 

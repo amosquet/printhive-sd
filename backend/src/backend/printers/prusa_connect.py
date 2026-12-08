@@ -32,6 +32,7 @@ from backend.printers.base import (
     require_str,
     sanitize_filename,
     validate_camera_url,
+    validate_http_url,
 )
 
 _DEFAULT_BASE_URL = "https://connect.prusa3d.com"
@@ -138,9 +139,7 @@ class PrusaConnectAdapter(BasePrinterAdapter):
             raise PrinterConfigError(f"Unsupported auth_type: {auth_type!r}")
         self._auth_type = normalized_auth
 
-        self._base_url = base_url.strip().rstrip("/")
-        if not self._base_url:
-            raise PrinterConfigError("base_url must not be empty.")
+        self._base_url = validate_http_url(base_url.strip().rstrip("/"), "Prusa Connect base_url")
         self._token_url = token_url.strip() or _DEFAULT_TOKEN_URL
         self._api_prefix = _normalize_api_prefix(api_prefix)
         self._camera_url = camera_url

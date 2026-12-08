@@ -28,6 +28,7 @@ from backend.printers.base import (
     require_str,
     sanitize_filename,
     validate_camera_url,
+    validate_http_url,
 )
 
 _STATE_MAP: dict[str, PrinterState] = {
@@ -117,7 +118,10 @@ class PrusaLinkAdapter(BasePrinterAdapter):
         transport: httpx.BaseTransport | None = None,
     ) -> PrusaLinkAdapter:
         """Build a ``PrusaLinkAdapter`` from a ``PrinterConnectionSpec``."""
-        base_url = require_str(spec.config, "base_url", "PrusaLink base_url").rstrip("/")
+        base_url = validate_http_url(
+            require_str(spec.config, "base_url", "PrusaLink base_url").rstrip("/"),
+            "PrusaLink base_url",
+        )
 
         raw_auth = spec.config.get("auth_type", "api_key")
         if not isinstance(raw_auth, str):
