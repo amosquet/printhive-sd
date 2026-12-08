@@ -596,7 +596,7 @@ def dispatch_pending_commands(
     for cmd_id, batch_id, command_type, raw_payload in rows:
         payload = _parse_json_dict(raw_payload)
         if (
-            command_type in ("dispatch", "start", "start_next")
+            str(command_type or "").strip().lower() in ("dispatch", "start", "start_next")
             and batch_id
             and "gcode" not in payload
         ):

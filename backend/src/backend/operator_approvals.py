@@ -672,6 +672,23 @@ def dispatch_approved_submission(
             raise HTTPException(404, "Submission not found.")
         if sub["approval_status"] != "approved":
             raise HTTPException(409, "Submission must be approved before dispatching to a printer.")
+        if sub["status"] in ("queued", "printing", "ready", "picked_up", "canceled"):
+            raise HTTPException(
+                409, f"Submission cannot be dispatched in status '{sub['status']}'."
+            )
+        existing_batch = _dict_one(
+            db.execute(
+                """SELECT b.id
+                   FROM dispatch_batches b
+                   JOIN dispatch_batch_items dbi ON dbi.batch_id = b.id
+                   JOIN print_submission_parts p ON p.id = dbi.part_id
+                   WHERE p.submission_id = ? AND b.state NOT IN ('failed', 'canceled')
+                   LIMIT 1""",
+                (submission_id,),
+            )
+        )
+        if existing_batch is not None:
+            raise HTTPException(409, "Submission already has an active dispatch batch.")
 
         printer = _dict_one(
             db.execute(

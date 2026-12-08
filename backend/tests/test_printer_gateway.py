@@ -872,3 +872,57 @@ def test_gateway_and_edge_relay_camera_snapshot(tmp_path: Path, monkeypatch) -> 
     )
     assert tunneled is not None
     assert tunneled.content == b"\xff\xd8\xff\xe0RELAY"
+
+
+def test_dispatch_pending_commands_normalizes_command_type_case(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Uppercase/padded command_type (e.g. ' START ') must still attach batch G-code."""
+    from backend import printer_gateway
+
+    db_url = _setup_db(tmp_path)
+    _seed_printer(db_url, "p-norm")
+    gcode_blob = b"G28\nM104 S210\n"
+    _seed_batch(db_url, "batch-norm", "p-norm", state="ready", merged_gcode=gcode_blob)
+    upsert_connection_spec(
+        PrinterConnectionSpec(
+            printer_id="p-norm",
+            provider="prusa_link",
+            transport="direct",
+            config={"base_url": "http://prusa.local"},
+            credentials={"api_key": "k"},
+        ),
+        db_url,
+    )
+    with open_db(db_url) as db:
+        db.execute(
+            "INSERT INTO print_submissions (id, title, email, request_hash, approval_status) VALUES ('s-norm', 'T', 's@t.invalid', 's-norm', 'approved')"
+        )
+        db.execute(
+            """INSERT INTO print_submission_parts
+               (id, submission_id, position, filename, file_size_bytes, file_sha256, model,
+                profile, material, color, supports, units, scale_percent, copies, mirror, rotation)
+               VALUES ('part-norm', 's-norm', 0, 'part.stl', 1, 'test', X'00',
+                       'standard', 'PLA', 'black', 'operator', 'mm', 100, 1, 0, '[]')"""
+        )
+        db.execute(
+            "INSERT INTO dispatch_batch_items (batch_id, part_id, copy_index) VALUES ('batch-norm', 'part-norm', 0)"
+        )
+        db.execute(
+            """INSERT INTO printer_commands
+               (id, printer_id, batch_id, command_type, status, idempotency_key, payload, created_at)
+               VALUES ('cmd-norm', 'p-norm', 'batch-norm', '  START  ', 'pending', 'idem-norm', '{}', '2026-12-07T00:00:01Z')"""
+        )
+
+    sent: list[tuple[str, dict[str, Any]]] = []
+
+    def fake_dispatch_command(printer_id, command_type, payload, db_url, auth_token=None, **kwargs):
+        sent.append((command_type, payload))
+
+    monkeypatch.setattr(printer_gateway, "dispatch_command", fake_dispatch_command)
+    results = dispatch_pending_commands("p-norm", db_url)
+    assert len(results) == 1
+    assert results[0]["status"] == "acknowledged"
+    assert sent and sent[0][0] == "  START  "
+    assert sent[0][1].get("gcode") == gcode_blob
+    assert sent[0][1].get("filename") == "batch-norm.gcode"

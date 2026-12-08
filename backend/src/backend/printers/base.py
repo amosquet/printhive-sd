@@ -443,7 +443,13 @@ def capture_rtsp_snapshot(url: str, *, timeout_s: float = 8.0) -> CameraFrame:
     except subprocess.TimeoutExpired:
         raise PrinterUnavailableError("Timed out reading RTSP camera stream.") from None
     if proc.returncode != 0 or not proc.stdout:
-        raise PrinterUnavailableError("Failed to capture RTSP camera frame.")
+        raw_detail = proc.stderr.decode("utf-8", errors="replace").strip()
+        safe_url = redact_url_credentials(validated) or validated
+        detail = raw_detail.replace(validated, safe_url)
+        detail = re.sub(r"(?i)(rtsp[s]?://[^:/@\s]+:)[^@\s]+@", r"\1***@", detail)
+        raise PrinterUnavailableError(
+            f"Failed to capture RTSP camera frame: {detail or 'no output'}"
+        )
     return CameraFrame(content=proc.stdout, content_type="image/jpeg")
 
 

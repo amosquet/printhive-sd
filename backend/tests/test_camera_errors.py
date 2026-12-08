@@ -20,8 +20,12 @@ def test_rtsp_error_does_not_echo_camera_credentials(monkeypatch):
             args, 1, b"", f"Failed opening {url}".encode()
         ),
     )
-    with pytest.raises(PrinterUnavailableError, match=r"^Failed to capture RTSP camera frame\.$"):
+    with pytest.raises(PrinterUnavailableError) as exc_info:
         capture_rtsp_snapshot(url)
+    message = str(exc_info.value)
+    assert message.startswith("Failed to capture RTSP camera frame:")
+    assert "dummy-secret" not in message
+    assert "rtsps://test:***@camera.test/live" in message
 
 
 def test_http_camera_error_does_not_echo_camera_credentials():

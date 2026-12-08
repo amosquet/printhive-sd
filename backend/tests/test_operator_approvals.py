@@ -525,3 +525,69 @@ def test_dispatch_rejects_multipart_and_persists_gcode_on_ready_batch(approval_e
             assert state == "ready"
             assert bytes(merged_gcode) == b"; GCODE"
             assert digest == sha256(b"; GCODE").hexdigest()
+
+
+def test_dispatch_rejects_already_dispatched_or_active_submission(approval_env, monkeypatch):
+    """Duplicate dispatch guard: non-dispatchable status or existing active batch -> 409."""
+    from backend import printer_gateway
+
+    sub_id, part_id = _seed_submission(approval_env, with_completed_slice=True)
+
+    class FakeAdapter:
+        def upload_gcode(self, filename, gcode, *, start_print=False):
+            from backend.printers.base import UploadResult
+
+            return UploadResult(remote_path=f"/usb/{filename}", started=start_print, raw={})
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(
+        printer_gateway,
+        "get_adapter_for_printer",
+        lambda _pid, _db_url, auth_token=None: FakeAdapter(),
+    )
+
+    with TestClient(create_app()) as client:
+        headers = {"X-CSRF-Token": _login_operator(client), "Origin": "http://testserver"}
+        url = f"/api/operator/approvals/{sub_id}/dispatch"
+        body = {"printer_id": "prusa-core-one+", "start_print": True}
+
+        with open_db(approval_env) as db:
+            db.execute(
+                "UPDATE print_submissions SET approval_status = 'approved' WHERE id = ?",
+                (sub_id,),
+            )
+        # Status already 'printing' -> 409 duplicate dispatch risk guard.
+        with open_db(approval_env) as db:
+            db.execute(
+                "UPDATE print_submissions SET status = 'printing' WHERE id = ?",
+                (sub_id,),
+            )
+        resp = client.post(url, json=body, headers=headers)
+        assert resp.status_code == 409
+        assert "cannot be dispatched" in resp.json()["detail"]
+
+        # Existing active (non-failed) batch for the part -> 409.
+        with open_db(approval_env) as db:
+            db.execute(
+                "UPDATE print_submissions SET status = 'submitted' WHERE id = ?",
+                (sub_id,),
+            )
+            batch_id = str(uuid4())
+            now_iso = _utc_iso()
+            db.execute(
+                """INSERT INTO dispatch_batches
+                       (id, printer_id, printer_model_key, title, material, color, profile,
+                        state, initial_priority, submitted_at, created_at, updated_at)
+                   VALUES (?, 'prusa-core-one+', 'prusa-core-one+', 'Existing', 'PLA', 'black', 'standard',
+                           'ready', 0, ?, ?, ?)""",
+                (batch_id, now_iso, now_iso, now_iso),
+            )
+            db.execute(
+                "INSERT INTO dispatch_batch_items (batch_id, part_id, copy_index) VALUES (?, ?, 0)",
+                (batch_id, part_id),
+            )
+        resp = client.post(url, json=body, headers=headers)
+        assert resp.status_code == 409
+        assert "active dispatch batch" in resp.json()["detail"]
