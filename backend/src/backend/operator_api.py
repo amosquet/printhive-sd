@@ -517,23 +517,12 @@ def _printer_rows(db) -> list[dict[str, Any]]:
     return rows
 
 
-def _refresh_configured_printers(db_url: str, auth_token: str | None) -> None:
-    """Best-effort telemetry pull for printers with enabled printer_connections."""
-    from .printer_gateway import refresh_all_printers
-
-    try:
-        refresh_all_printers(db_url, auth_token=auth_token)
-    except Exception:
-        LOG.debug("configured printer refresh failed", exc_info=True)
-
-
 @router.get("/operator/dashboard")
 def dashboard(
     request: Request,
     operator: Annotated[dict[str, Any], Depends(current_operator)],
 ) -> dict[str, Any]:
     db_url, auth_token = _database_config(request)
-    _refresh_configured_printers(db_url, auth_token)
     now_iso = _utc_iso()
     with open_db(db_url, auth_token=auth_token) as db:
         shift = _dict_one(
@@ -613,7 +602,6 @@ def printers(
     _: Annotated[dict[str, Any], Depends(current_operator)],
 ) -> dict[str, Any]:
     db_url, auth_token = _database_config(request)
-    _refresh_configured_printers(db_url, auth_token)
     with open_db(db_url, auth_token=auth_token) as db:
         return {"printers": _printer_rows(db), "server_time": _utc_iso()}
 

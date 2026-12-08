@@ -630,3 +630,32 @@ def test_bambu_cloud_adapter_config_telemetry_commands_and_errors() -> None:
         ]
         with pytest.raises(PrinterAuthError):
             cloud.login("user@example.com", "wrong")
+
+
+def test_upload_dir_with_crlf_is_rejected_before_ftps() -> None:
+    """An upload_dir containing CR/LF must never reach the FTPS STOR command."""
+    from backend.printers.bambu import _normalize_remote_path
+
+    with pytest.raises(PrinterConfigError):
+        _normalize_remote_path("/cache\r\nSTOR other.gcode", "benchy.gcode")
+    with pytest.raises(PrinterConfigError):
+        _normalize_remote_path("/ca\x00che", "benchy.gcode")
+
+    with pytest.raises(PrinterConfigError):
+        _make_adapter(
+            config={
+                "host": "192.168.1.50",
+                "serial": "01S00A123456789",
+                "upload_dir": "/cache\r\nQUIT",
+            }
+        )
+
+    with pytest.raises(PrinterConfigError):
+        _normalize_remote_path("/ca\nche", "benchy.gcode")
+
+    adapter, _, ftps = _make_adapter(
+        config={"host": "192.168.1.50", "serial": "01S00A123456789"}
+    )
+    with pytest.raises(PrinterConfigError):
+        adapter.send_command("start", {"remote_path": "/cache\r\nDELE x"})
+    assert ftps.uploads == []
