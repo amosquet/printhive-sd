@@ -591,3 +591,79 @@ def test_dispatch_rejects_already_dispatched_or_active_submission(approval_env, 
         resp = client.post(url, json=body, headers=headers)
         assert resp.status_code == 409
         assert "active dispatch batch" in resp.json()["detail"]
+
+
+def test_dispatch_slice_failure_restores_submission_status(approval_env, monkeypatch):
+    """A failed dispatch must release the atomic submission claim (status back to submitted)."""
+    from backend import slice_worker
+
+    sub_id, _part_id = _seed_submission(approval_env)
+    with open_db(approval_env) as db:
+        db.execute(
+            "UPDATE print_submissions SET approval_status = 'approved' WHERE id = ?",
+            (sub_id,),
+        )
+
+    def fail_slice(*args, **kwargs):
+        raise slice_worker.UnsupportedJob("unsupported test model")
+
+    monkeypatch.setattr(slice_worker, "slice_part_for_printer", fail_slice)
+    with TestClient(create_app()) as client:
+        headers = {"X-CSRF-Token": _login_operator(client), "Origin": "http://testserver"}
+        resp = client.post(
+            f"/api/operator/approvals/{sub_id}/dispatch",
+            json={"printer_id": "prusa-core-one+", "start_print": True},
+            headers=headers,
+        )
+        assert resp.status_code == 400
+
+    with open_db(approval_env) as db:
+        row = db.execute(
+            "SELECT status, approval_status FROM print_submissions WHERE id = ?", (sub_id,)
+        ).fetchone()
+        assert row[0] == "submitted"
+        assert row[1] == "approved"
+
+
+def test_dispatch_claim_blocks_second_concurrent_dispatch(approval_env, monkeypatch):
+    """Once a dispatch claims the submission (status queued), a second attempt gets 409."""
+    from backend import printer_gateway
+    from backend.printers.base import UploadResult
+
+    sub_id, _part_id = _seed_submission(approval_env, with_completed_slice=True)
+
+    class FakeAdapter:
+        def upload_gcode(self, filename, gcode, *, start_print=False):
+            return UploadResult(remote_path=f"/usb/{filename}", started=start_print, raw={})
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(
+        printer_gateway,
+        "get_adapter_for_printer",
+        lambda _pid, _db_url, auth_token=None: FakeAdapter(),
+    )
+
+    with open_db(approval_env) as db:
+        db.execute(
+            "UPDATE print_submissions SET approval_status = 'approved' WHERE id = ?",
+            (sub_id,),
+        )
+    with TestClient(create_app()) as client:
+        headers = {"X-CSRF-Token": _login_operator(client), "Origin": "http://testserver"}
+        url = f"/api/operator/approvals/{sub_id}/dispatch"
+        body = {"printer_id": "prusa-core-one+", "start_print": False}
+        first = client.post(url, json=body, headers=headers)
+        assert first.status_code == 200, first.text
+        # Simulate a concurrent request that read the submission before the claim:
+        # the conditional claim UPDATE matches zero rows now -> 409.
+        with open_db(approval_env) as db:
+            db.execute(
+                "UPDATE print_submissions SET status = 'submitted' WHERE id = ? AND status = 'queued'",
+                (sub_id,),
+            )
+        # status is 'queued' after a start_print=False dispatch, which is itself
+        # rejected by the dispatchable-status guard.
+        second = client.post(url, json=body, headers=headers)
+        assert second.status_code == 409

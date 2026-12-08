@@ -734,6 +734,28 @@ def dispatch_approved_submission(
             )
         )
 
+        # Atomically claim the submission so a concurrent dispatch (API or
+        # queue worker) cannot slice and upload the same submission twice.
+        claimed_sub = db.execute(
+            """UPDATE print_submissions
+               SET status = 'queued', updated_at = ?
+               WHERE id = ? AND status = ? AND approval_status = 'approved'""",
+            (now_iso, submission_id, sub["status"]),
+        )
+        if claimed_sub.rowcount != 1:
+            raise HTTPException(409, "Submission was claimed by a concurrent dispatch.")
+        db.commit()
+
+    def _restore_submission_claim() -> None:
+        with open_db(db_url, auth_token=auth_token) as db:
+            db.execute(
+                """UPDATE print_submissions
+                   SET status = ?, updated_at = ?
+                   WHERE id = ? AND status = 'queued'""",
+                (sub["status"], _utc_iso(), submission_id),
+            )
+            db.commit()
+
     if slice_row is not None and slice_row["gcode"] is not None:
         slice_id: str | None = str(slice_row["id"])
         gcode_bytes = bytes(slice_row["gcode"])
@@ -744,8 +766,10 @@ def dispatch_approved_submission(
             try:
                 sliced = slice_part_for_printer(db, part_id, model_key)
             except UnsupportedJob as exc:
+                _restore_submission_claim()
                 raise HTTPException(400, str(exc)) from exc
             except Exception as exc:
+                _restore_submission_claim()
                 raise HTTPException(502, f"Slicing failed: {exc}") from exc
             gcode_bytes = bytes(sliced["gcode"])
             duration_s = float(sliced["duration_s"])
@@ -774,6 +798,7 @@ def dispatch_approved_submission(
                 (batch_id, now_iso, body.printer_id),
             )
             if claimed.rowcount != 1:
+                _restore_submission_claim()
                 raise HTTPException(409, "Target printer is unavailable for dispatch.")
             db.commit()
 
@@ -795,9 +820,11 @@ def dispatch_approved_submission(
         )
     except PrinterError as exc:
         _release_printer_claim()
+        _restore_submission_claim()
         raise HTTPException(400, str(exc)) from exc
     except Exception:
         _release_printer_claim()
+        _restore_submission_claim()
         raise
 
     try:
@@ -806,9 +833,11 @@ def dispatch_approved_submission(
         )
     except PrinterError as exc:
         _release_printer_claim()
+        _restore_submission_claim()
         raise HTTPException(502, f"Printer upload failed: {exc}") from exc
     except Exception:
         _release_printer_claim()
+        _restore_submission_claim()
         raise
     finally:
         close_fn = getattr(adapter, "close", None)
