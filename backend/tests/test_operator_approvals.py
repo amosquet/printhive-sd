@@ -362,3 +362,166 @@ def test_transformed_slice_failure_releases_claim_without_retry(approval_env, mo
             "SELECT status, claim_token, lease_until FROM part_slices WHERE part_id = ?",
             (part_id,),
         ).fetchone() == ("failed", None, None)
+
+
+def test_slice_part_for_printer_applies_supports_none_without_angle(approval_env):
+    import json
+    from pathlib import Path
+
+    from backend import slice_worker
+
+    _sub_id, part_id = _seed_submission(approval_env)
+    valid_stl = (
+        b"solid tri\n"
+        b"  facet normal 0 0 1\n"
+        b"    outer loop\n"
+        b"      vertex 0 0 0\n"
+        b"      vertex 10 0 0\n"
+        b"      vertex 0 10 10\n"
+        b"    endloop\n"
+        b"  endfacet\n"
+        b"endsolid tri\n"
+    )
+    with open_db(approval_env) as db:
+        db.execute(
+            "UPDATE print_submission_parts SET model = ?, supports = 'none', support_angle = NULL WHERE id = ?",
+            (valid_stl, part_id),
+        )
+        db.commit()
+
+    captured_proc: dict[str, object] = {}
+
+    def fake_slicer(stl_path, output_dir, *, settings, datadir, material, profile, printer, working_dir):
+        _machine, proc_path = settings.split(";", 1)
+        captured_proc.update(json.loads(Path(proc_path).read_text(encoding="utf-8")))
+        out = Path(output_dir) / "out.gcode"
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(
+            "; estimated printing time (normal mode) = 1m 0s\n"
+            "; filament used [mm] = 100.0\n"
+            "; total layer number: 1\n"
+            ";LAYER_CHANGE\n"
+            ";Z:0.2\n"
+            "G1 X10 Y10 E1.0\n"
+            "G1 X20 Y20 E2.0\n",
+            encoding="utf-8",
+        )
+        return out
+
+    with open_db(approval_env) as db:
+        slice_worker.slice_part_for_printer(
+            db, part_id, "prusa-core-one+", slicer=fake_slicer
+        )
+
+    assert captured_proc.get("enable_support") == "0"
+
+
+def test_dispatch_rejects_multipart_and_persists_gcode_on_ready_batch(approval_env, monkeypatch):
+    from hashlib import sha256
+    from uuid import uuid4
+
+    from backend import printer_gateway
+    from backend.printers.base import PrinterUnavailableError, UploadResult
+
+    sub_id, part1_id = _seed_submission(approval_env, with_completed_slice=True)
+
+    # 1) Multi-part submission is rejected with 400.
+    with open_db(approval_env) as db:
+        db.execute(
+            "UPDATE print_submissions SET approval_status = 'approved' WHERE id = ?",
+            (sub_id,),
+        )
+        part2_id = str(uuid4())
+        row = db.execute(
+            "SELECT model, file_size_bytes, file_sha256, created_at FROM print_submission_parts WHERE id = ?",
+            (part1_id,),
+        ).fetchone()
+        db.execute(
+            """INSERT INTO print_submission_parts
+                   (id, submission_id, position, filename, file_size_bytes, file_sha256, model,
+                    profile, material, color, supports, units, scale_percent, copies, mirror,
+                    rotation, lifecycle_status, created_at)
+               VALUES (?, ?, 2, 'gearbox2.stl', ?, ?, ?, 'standard', 'PLA', 'black', 'operator',
+                       'mm', 100, 1, 0, '[1,0,0,0,1,0,0,0,1]', 'submitted', ?)""",
+            (part2_id, sub_id, row[1], row[2], row[0], row[3]),
+        )
+        db.commit()
+
+    with TestClient(create_app()) as client:
+        headers = {"X-CSRF-Token": _login_operator(client), "Origin": "http://testserver"}
+        multi_resp = client.post(
+            f"/api/operator/approvals/{sub_id}/dispatch",
+            headers=headers,
+            json={"printer_id": "prusa-core-one+", "start_print": True},
+        )
+        assert multi_resp.status_code == 400
+        assert "single-part" in multi_resp.json()["detail"].lower()
+
+        # Remove second part and test upload failure releases printer claim.
+        with open_db(approval_env) as db:
+            db.execute("DELETE FROM print_submission_parts WHERE id = ?", (part2_id,))
+            db.commit()
+
+        class FailingAdapter:
+            def upload_gcode(self, filename: str, gcode: bytes, *, start_print: bool = False):
+                # While upload is running, the printer must already be claimed.
+                with open_db(approval_env) as check_db:
+                    status, active_batch = check_db.execute(
+                        "SELECT status, active_batch_id FROM printers WHERE id = 'prusa-core-one+'"
+                    ).fetchone()
+                    assert status == "printing"
+                    assert active_batch is not None
+                raise PrinterUnavailableError("printer offline")
+
+            def close(self):
+                pass
+
+        monkeypatch.setattr(
+            printer_gateway,
+            "get_adapter_for_printer",
+            lambda _pid, _url, auth_token=None: FailingAdapter(),
+        )
+        fail_resp = client.post(
+            f"/api/operator/approvals/{sub_id}/dispatch",
+            headers=headers,
+            json={"printer_id": "prusa-core-one+", "start_print": True},
+        )
+        assert fail_resp.status_code == 502
+        with open_db(approval_env) as db:
+            assert db.execute(
+                "SELECT status, active_batch_id FROM printers WHERE id = 'prusa-core-one+'"
+            ).fetchone() == ("available", None)
+
+        # Now test start_print=False persists merged_gcode on the ready batch.
+        class OkAdapter:
+            def upload_gcode(self, filename: str, gcode: bytes, *, start_print: bool = False):
+                return UploadResult(remote_path=f"/usb/{filename}", started=start_print, raw={})
+
+            def close(self):
+                pass
+
+        monkeypatch.setattr(
+            printer_gateway,
+            "get_adapter_for_printer",
+            lambda _pid, _url, auth_token=None: OkAdapter(),
+        )
+        monkeypatch.setattr(
+            printer_gateway,
+            "refresh_printer",
+            lambda _pid, _url, auth_token=None: None,
+        )
+        ready_resp = client.post(
+            f"/api/operator/approvals/{sub_id}/dispatch",
+            headers=headers,
+            json={"printer_id": "prusa-core-one+", "start_print": False},
+        )
+        assert ready_resp.status_code == 200, ready_resp.text
+        batch_id = ready_resp.json()["batch_id"]
+        with open_db(approval_env) as db:
+            state, merged_gcode, digest = db.execute(
+                "SELECT state, merged_gcode, merged_gcode_sha256 FROM dispatch_batches WHERE id = ?",
+                (batch_id,),
+            ).fetchone()
+            assert state == "ready"
+            assert bytes(merged_gcode) == b"; GCODE"
+            assert digest == sha256(b"; GCODE").hexdigest()

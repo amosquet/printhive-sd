@@ -686,19 +686,24 @@ def dispatch_approved_submission(
         if printer["status"] != "available" or printer["held"] or printer["active_batch_id"]:
             raise HTTPException(409, "Target printer is unavailable for dispatch.")
 
-
-        part = _dict_one(
+        parts = _dicts(
             db.execute(
                 """SELECT id, filename, material, color, profile
                    FROM print_submission_parts
                    WHERE submission_id = ?
-                   ORDER BY position ASC
-                   LIMIT 1""",
+                   ORDER BY position ASC""",
                 (submission_id,),
             )
         )
-        if part is None:
+        if not parts:
             raise HTTPException(400, "Submission has no parts to print.")
+        if len(parts) > 1:
+            raise HTTPException(
+                400,
+                "Direct single-printer dispatch only supports single-part submissions; "
+                "multi-part submissions are dispatched per part by the queue worker.",
+            )
+        part = parts[0]
 
         part_id = str(part["id"])
         model_key = str(printer["model_key"])
@@ -711,12 +716,14 @@ def dispatch_approved_submission(
                 (part_id, model_key),
             )
         )
-        if slice_row is not None and slice_row["gcode"] is not None:
-            slice_id = str(slice_row["id"])
-            gcode_bytes = bytes(slice_row["gcode"])
-            duration_s = float(slice_row["duration_s"] or 0.0)
-            filament_mm = float(slice_row["filament_mm"] or 0.0)
-        else:
+
+    if slice_row is not None and slice_row["gcode"] is not None:
+        slice_id: str | None = str(slice_row["id"])
+        gcode_bytes = bytes(slice_row["gcode"])
+        duration_s = float(slice_row["duration_s"] or 0.0)
+        filament_mm = float(slice_row["filament_mm"] or 0.0)
+    else:
+        with open_db(db_url, auth_token=auth_token) as db:
             try:
                 sliced = slice_part_for_printer(db, part_id, model_key)
             except UnsupportedJob as exc:
@@ -734,40 +741,73 @@ def dispatch_approved_submission(
             )
             slice_id = str(latest_slice["id"]) if latest_slice else None
 
-        stem = "".join(
-            ch if (ch.isalnum() or ch in ("-", "_")) else "_"
-            for ch in Path(str(part["filename"])).stem
-        ).strip("_") or "print"
-        gcode_filename = f"{stem}_{submission_id[:8]}.gcode"
+    stem = "".join(
+        ch if (ch.isalnum() or ch in ("-", "_")) else "_"
+        for ch in Path(str(part["filename"])).stem
+    ).strip("_") or "print"
+    gcode_filename = f"{stem}_{submission_id[:8]}.gcode"
 
-        try:
-            adapter = printer_gateway.get_adapter_for_printer(
-                body.printer_id, db_url, auth_token=auth_token
+    batch_id = str(uuid4())
+    if body.start_print:
+        with open_db(db_url, auth_token=auth_token) as db:
+            claimed = db.execute(
+                """UPDATE printers
+                   SET status = 'printing', active_batch_id = ?, updated_at = ?
+                   WHERE id = ? AND status = 'available' AND held = 0 AND active_batch_id IS NULL""",
+                (batch_id, now_iso, body.printer_id),
             )
-        except PrinterError as exc:
-            raise HTTPException(400, str(exc)) from exc
+            if claimed.rowcount != 1:
+                raise HTTPException(409, "Target printer is unavailable for dispatch.")
+            db.commit()
 
-        try:
-            upload_res = adapter.upload_gcode(
-                gcode_filename, gcode_bytes, start_print=body.start_print
+    def _release_printer_claim() -> None:
+        if not body.start_print:
+            return
+        with open_db(db_url, auth_token=auth_token) as db:
+            db.execute(
+                """UPDATE printers
+                   SET status = 'available', active_batch_id = NULL, updated_at = ?
+                   WHERE id = ? AND active_batch_id = ?""",
+                (_utc_iso(), body.printer_id, batch_id),
             )
-        except PrinterError as exc:
-            raise HTTPException(502, f"Printer upload failed: {exc}") from exc
-        finally:
-            close_fn = getattr(adapter, "close", None)
-            if callable(close_fn):
-                close_fn()
+            db.commit()
 
-        batch_id = str(uuid4())
-        batch_state = "printing" if body.start_print else "ready"
-        sub_status = "printing" if body.start_print else "queued"
-        part_status = "printing" if body.start_print else "queued"
+    try:
+        adapter = printer_gateway.get_adapter_for_printer(
+            body.printer_id, db_url, auth_token=auth_token
+        )
+    except PrinterError as exc:
+        _release_printer_claim()
+        raise HTTPException(400, str(exc)) from exc
+    except Exception:
+        _release_printer_claim()
+        raise
+
+    try:
+        upload_res = adapter.upload_gcode(
+            gcode_filename, gcode_bytes, start_print=body.start_print
+        )
+    except PrinterError as exc:
+        _release_printer_claim()
+        raise HTTPException(502, f"Printer upload failed: {exc}") from exc
+    except Exception:
+        _release_printer_claim()
+        raise
+    finally:
+        close_fn = getattr(adapter, "close", None)
+        if callable(close_fn):
+            close_fn()
+
+    batch_state = "printing" if body.start_print else "ready"
+    sub_status = "printing" if body.start_print else "queued"
+    part_status = "printing" if body.start_print else "queued"
+    with open_db(db_url, auth_token=auth_token) as db:
         db.execute(
             """INSERT INTO dispatch_batches (
                    id, printer_id, printer_model_key, title, material, color, profile,
-                   state, initial_priority, duration_s, merged_gcode_sha256,
+                   state, initial_priority, duration_s, merged_gcode, merged_gcode_sha256,
                    submitted_at, started_at, created_at, updated_at
-               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)""",
+               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 batch_id,
                 body.printer_id,
@@ -778,6 +818,7 @@ def dispatch_approved_submission(
                 part["profile"],
                 batch_state,
                 duration_s,
+                gcode_bytes,
                 sha256(gcode_bytes).hexdigest(),
                 sub["created_at"],
                 now_iso if body.start_print else None,
@@ -803,13 +844,6 @@ def dispatch_approved_submission(
                WHERE id = ?""",
             (part_status, now_iso, part_id),
         )
-        if body.start_print:
-            db.execute(
-                """UPDATE printers
-                   SET status = 'printing', active_batch_id = ?, updated_at = ?
-                   WHERE id = ?""",
-                (batch_id, now_iso, body.printer_id),
-            )
         db.execute(
             """INSERT INTO audit_events (
                    member_id, event_type, entity_type, entity_id, details, created_at
@@ -829,10 +863,11 @@ def dispatch_approved_submission(
             ),
         )
         db.commit()
-        try:
-            printer_gateway.refresh_printer(body.printer_id, db_url, auth_token=auth_token)
-        except PrinterError as exc:
-            logging.getLogger(__name__).warning("Post-dispatch refresh skipped: %s", exc)
+
+    try:
+        printer_gateway.refresh_printer(body.printer_id, db_url, auth_token=auth_token)
+    except PrinterError as exc:
+        logging.getLogger(__name__).warning("Post-dispatch refresh skipped: %s", exc)
 
     return {
         "batch_id": batch_id,

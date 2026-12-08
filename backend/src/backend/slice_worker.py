@@ -241,7 +241,7 @@ def slice_part_for_printer(
         profiles_dir = default_profiles_dir()
         machine_file = profiles_dir / machine_preset_for_printer(printer)
         process_file = profiles_dir / f"{profile}.process.json"
-        if supports in ("tree", "normal") or support_angle is not None:
+        if supports in ("none", "tree", "normal") or support_angle is not None:
             proc_data = json.loads(process_file.read_text(encoding="utf-8"))
             if supports in ("tree", "normal"):
                 proc_data["enable_support"] = "1"

@@ -150,3 +150,84 @@ def test_worker_does_not_dispatch_using_stale_available_telemetry(dispatch_db, m
 
     monkeypatch.setattr(printer_gateway, "get_adapter_for_printer", unexpected_adapter)
     assert dispatch_worker.tick_once(dispatch_db) == []
+
+
+def test_dispatch_worker_dispatches_all_parts_of_multipart_submission(dispatch_db, monkeypatch):
+    sub_id, part1_id = _insert_submission_with_slice(
+        dispatch_db, title="Two-Part Assembly", approval_status="approved"
+    )
+    part2_id = str(uuid4())
+    now = _utc_iso()
+    stl = b"solid y\nendsolid y\n"
+    with open_db(dispatch_db) as db:
+        db.execute(
+            """INSERT INTO print_submission_parts
+                   (id, submission_id, position, filename, file_size_bytes, file_sha256, model,
+                    profile, material, color, supports, units, scale_percent, copies, mirror,
+                    rotation, lifecycle_status, created_at)
+               VALUES (?, ?, 2, 'part2.stl', ?, ?, ?, 'standard', 'PLA', 'black', 'operator',
+                       'mm', 100, 1, 0, '[1,0,0,0,1,0,0,0,1]', 'submitted', ?)""",
+            (part2_id, sub_id, len(stl), sha256(stl).hexdigest(), stl, now),
+        )
+        db.execute(
+            """INSERT INTO part_slices
+                   (id, part_id, printer_model_key, status, gcode, gcode_sha256,
+                    duration_s, filament_mm, created_at, updated_at)
+               VALUES (?, ?, 'prusa-core-one+', 'completed', ?, ?, 900.0, 1800.0, ?, ?)""",
+            (
+                str(uuid4()),
+                part2_id,
+                b"; GCODE 2",
+                sha256(b"; GCODE 2").hexdigest(),
+                now,
+                now,
+            ),
+        )
+        db.commit()
+
+    uploaded: list[str] = []
+
+    class FakeAdapter:
+        def upload_gcode(self, filename: str, gcode: bytes, *, start_print: bool = False):
+            uploaded.append(filename)
+            return UploadResult(remote_path=f"/usb/{filename}", started=start_print, raw={})
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(
+        printer_gateway,
+        "get_adapter_for_printer",
+        lambda _pid, _url, auth_token=None: FakeAdapter(),
+    )
+
+    first = dispatch_worker.dispatch_next_for_printer(dispatch_db, "one")
+    assert first is not None
+    assert len(uploaded) == 1
+    with open_db(dispatch_db) as db:
+        assert (
+            db.execute("SELECT status FROM print_submissions WHERE id = ?", (sub_id,)).fetchone()[0]
+            == "queued"
+        )
+        # Simulate printer finishing first part and becoming available again.
+        db.execute("UPDATE printers SET status = 'available', active_batch_id = NULL WHERE id = 'one'")
+        db.commit()
+
+    second = dispatch_worker.dispatch_next_for_printer(dispatch_db, "one")
+    assert second is not None
+    assert len(uploaded) == 2
+    assert uploaded[0].startswith("part_")
+    assert uploaded[1].startswith("part2_")
+    with open_db(dispatch_db) as db:
+        assert (
+            db.execute("SELECT status FROM print_submissions WHERE id = ?", (sub_id,)).fetchone()[0]
+            == "printing"
+        )
+        dispatched_parts = {
+            r[0]
+            for r in db.execute(
+                "SELECT part_id FROM dispatch_batch_items WHERE part_id IN (?, ?)",
+                (part1_id, part2_id),
+            ).fetchall()
+        }
+        assert dispatched_parts == {part1_id, part2_id}

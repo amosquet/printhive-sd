@@ -68,7 +68,7 @@ def dispatch_next_for_printer(
                    JOIN print_submission_parts p ON p.submission_id = s.id
                    JOIN part_slices ps ON ps.part_id = p.id AND ps.printer_model_key = ?
                    WHERE s.approval_status = 'approved'
-                     AND s.status IN ('submitted', 'slicing', 'queued')
+                     AND s.status IN ('submitted', 'slicing', 'queued', 'printing')
                      AND ps.status = 'completed'
                      AND ps.gcode IS NOT NULL
                      AND NOT EXISTS (
@@ -86,9 +86,39 @@ def dispatch_next_for_printer(
         if candidate is None:
             return None
 
-    adapter = printer_gateway.get_adapter_for_printer(
-        printer_id, database_url, auth_token=auth_token
-    )
+    batch_id = str(uuid4())
+    if start_print:
+        with open_db(database_url, auth_token=auth_token) as db:
+            claimed = db.execute(
+                """UPDATE printers
+                   SET status = 'printing', active_batch_id = ?, updated_at = ?
+                   WHERE id = ? AND status = 'available' AND held = 0 AND active_batch_id IS NULL""",
+                (batch_id, now_iso, printer_id),
+            )
+            if claimed.rowcount != 1:
+                return None
+            db.commit()
+
+    def _release_printer_claim() -> None:
+        if not start_print:
+            return
+        with open_db(database_url, auth_token=auth_token) as db:
+            db.execute(
+                """UPDATE printers
+                   SET status = 'available', active_batch_id = NULL, updated_at = ?
+                   WHERE id = ? AND active_batch_id = ?""",
+                (_utc_iso(), printer_id, batch_id),
+            )
+            db.commit()
+
+    try:
+        adapter = printer_gateway.get_adapter_for_printer(
+            printer_id, database_url, auth_token=auth_token
+        )
+    except Exception:
+        _release_printer_claim()
+        raise
+
     stem = "".join(
         ch if (ch.isalnum() or ch in ("-", "_")) else "_"
         for ch in Path(str(candidate["filename"])).stem
@@ -101,14 +131,15 @@ def dispatch_next_for_printer(
         upload_res = adapter.upload_gcode(
             gcode_filename, gcode_bytes, start_print=start_print
         )
+    except Exception:
+        _release_printer_claim()
+        raise
     finally:
         close_fn = getattr(adapter, "close", None)
         if callable(close_fn):
             close_fn()
 
-    batch_id = str(uuid4())
     batch_state = "printing" if start_print else "ready"
-    sub_status = "printing" if start_print else "queued"
     part_status = "printing" if start_print else "queued"
     part_id = str(candidate["part_id"])
 
@@ -116,9 +147,9 @@ def dispatch_next_for_printer(
         db.execute(
             """INSERT INTO dispatch_batches (
                    id, printer_id, printer_model_key, title, material, color, profile,
-                   state, initial_priority, duration_s, merged_gcode_sha256,
+                   state, initial_priority, duration_s, merged_gcode, merged_gcode_sha256,
                    submitted_at, started_at, created_at, updated_at
-               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)""",
+               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 batch_id,
                 printer_id,
@@ -129,6 +160,7 @@ def dispatch_next_for_printer(
                 candidate["profile"],
                 batch_state,
                 float(candidate["duration_s"] or 0.0),
+                gcode_bytes,
                 sha256(gcode_bytes).hexdigest(),
                 candidate["created_at"],
                 now_iso if start_print else None,
@@ -142,6 +174,21 @@ def dispatch_next_for_printer(
                ) VALUES (?, ?, 0, ?, 0, 0, 0)""",
             (batch_id, part_id, candidate["slice_id"]),
         )
+        remaining_parts_row = db.execute(
+            """SELECT count(*)
+               FROM print_submission_parts p
+               WHERE p.submission_id = ?
+                 AND NOT EXISTS (
+                     SELECT 1
+                     FROM dispatch_batch_items dbi
+                     JOIN dispatch_batches b ON b.id = dbi.batch_id
+                     WHERE dbi.part_id = p.id
+                       AND b.state NOT IN ('failed', 'canceled')
+                 )""",
+            (submission_id,),
+        ).fetchone()
+        remaining_parts = int(remaining_parts_row[0]) if remaining_parts_row else 0
+        sub_status = "printing" if (start_print and remaining_parts == 0) else "queued"
         db.execute(
             "UPDATE print_submissions SET status = ?, updated_at = ? WHERE id = ?",
             (sub_status, now_iso, submission_id),
@@ -152,13 +199,6 @@ def dispatch_next_for_printer(
                WHERE id = ?""",
             (part_status, now_iso, part_id),
         )
-        if start_print:
-            db.execute(
-                """UPDATE printers
-                   SET status = 'printing', active_batch_id = ?, updated_at = ?
-                   WHERE id = ?""",
-                (batch_id, now_iso, printer_id),
-            )
         db.execute(
             """INSERT INTO audit_events (
                    member_id, event_type, entity_type, entity_id, details, created_at
