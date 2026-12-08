@@ -68,7 +68,11 @@ describe("operator printer API and setup page", () => {
 		expect(source).toContain("edit-printer");
 		expect(source).toContain('method: "PATCH"');
 		expect(source).toContain("buildPrinterUpdatePayload");
+		expect(source).toContain("add-printer-dialog");
 		expect(source).toContain("edit-printer-dialog");
+		expect(source).toContain("printer-config-popover");
+		expect(source).toContain('id="state-legend" popover="auto"');
+		expect(source).not.toContain("set-camera");
 		expect(source).toContain("cancel-print");
 		expect(source).toContain("/cancel");
 	});

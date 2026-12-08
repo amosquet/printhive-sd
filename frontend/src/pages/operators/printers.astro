@@ -3,10 +3,25 @@ import OperatorLayout from "../../layouts/OperatorLayout.astro";
 ---
 <OperatorLayout title="Printers · PrintHive" description="Live PrintHive printer status and controls." active="printers">
 	<main>
-		<div class="operator-heading"><h1 class="operator-title">Printers</h1><span class="status-pill" id="relay-status">Checking edge relay…</span></div>
-		<details class="operator-panel add-printer-panel" id="add-printer-panel">
-			<summary><strong>+ Add / connect a printer</strong></summary>
+		<div class="operator-heading">
+			<h1 class="operator-title">Printers</h1>
+			<div class="printers-heading-actions">
+				<span class="status-pill" id="relay-status">Checking edge relay…</span>
+				<button type="button" class="button secondary queue-refresh-btn" popovertarget="state-legend">Printer states</button>
+				<div id="state-legend" popover="auto" class="printer-config-popover state-legend-popover" aria-label="Printer states">
+					<p class="state-legend-title">Printer states</p>
+					<p class="operator-muted state-legend-text">Available · Printing · Finished — needs clearing · Error · Offline / maintenance</p>
+				</div>
+				<button type="button" class="button secondary queue-refresh-btn" id="open-add-printer">+ Add / connect a printer</button>
+			</div>
+		</div>
+		<div class="operator-grid" id="printer-list"><p class="loading">Loading printers…</p></div>
+
+		<dialog id="add-printer-dialog" class="edit-printer-dialog" aria-labelledby="add-printer-title" closedby="any">
 			<form class="add-printer-form" id="add-printer-form">
+				<div class="edit-printer-header full-span">
+					<h2 id="add-printer-title">Add / connect a printer</h2>
+				</div>
 				<label class="field">Display name<input name="display_name" required placeholder="Prusa Core ONE (one)" /></label>
 				<label class="field">Printer ID (optional)<input name="id" placeholder="one" /></label>
 				<label class="field">Manufacturer<input name="manufacturer" required value="Prusa Research" /></label>
@@ -45,13 +60,14 @@ import OperatorLayout from "../../layouts/OperatorLayout.astro";
 				<label class="field" data-provider-field="bambu_cloud" hidden>Cloud Access Token<input name="cloud_access_token" type="password" placeholder="Bambu Cloud accessToken" /></label>
 				<label class="field full-span">Camera stream / snapshot URL (optional)<input name="camera_stream_url" placeholder="http://.../snap.jpg, /stream.mjpg, or rtsp://..." /></label>
 				<p class="error-message full-span" id="add-printer-error"></p>
-				<div class="inline-actions full-span"><button class="button primary" type="submit" id="add-printer-submit">Add &amp; connect printer</button></div>
+				<div class="inline-actions full-span">
+					<button class="button secondary" type="button" id="add-printer-cancel">Cancel</button>
+					<button class="button primary" type="submit" id="add-printer-submit">Add &amp; connect printer</button>
+				</div>
 			</form>
-		</details>
-		<div class="operator-grid" id="printer-list"><p class="loading">Loading printers…</p></div>
-		<section class="operator-panel" id="state-legend"><h2>Printer states</h2><p class="operator-muted">Available · Printing · Finished — needs clearing · Error · Offline / maintenance</p></section>
+		</dialog>
 
-		<dialog id="edit-printer-dialog" class="edit-printer-dialog" aria-labelledby="edit-printer-title">
+		<dialog id="edit-printer-dialog" class="edit-printer-dialog" aria-labelledby="edit-printer-title" closedby="any">
 			<form class="add-printer-form" id="edit-printer-form">
 				<div class="edit-printer-header full-span">
 					<h2 id="edit-printer-title">Edit printer settings</h2>
@@ -101,9 +117,10 @@ import OperatorLayout from "../../layouts/OperatorLayout.astro";
 					<span>Connection enabled</span>
 				</label>
 				<p class="error-message full-span" id="edit-printer-error"></p>
-				<div class="inline-actions full-span">
-					<button class="button primary" type="submit" id="edit-printer-submit">Save settings</button>
+				<div class="inline-actions edit-printer-actions full-span">
+					<button class="button danger remove-printer" type="button" id="edit-printer-remove">Remove printer</button>
 					<button class="button secondary" type="button" id="edit-printer-cancel">Cancel</button>
+					<button class="button primary" type="submit" id="edit-printer-submit">Save settings</button>
 				</div>
 			</form>
 		</dialog>
@@ -121,6 +138,9 @@ import OperatorLayout from "../../layouts/OperatorLayout.astro";
 			bambu: "Bambu Lab",
 		};
 
+		const addDialog = document.querySelector<HTMLDialogElement>("#add-printer-dialog");
+		const openAddBtn = document.querySelector<HTMLButtonElement>("#open-add-printer");
+		const addCancelBtn = document.querySelector<HTMLButtonElement>("#add-printer-cancel");
 		const form = document.querySelector<HTMLFormElement>("#add-printer-form");
 		const providerSelect = document.querySelector<HTMLSelectElement>("#add-provider");
 		const addError = document.querySelector<HTMLElement>("#add-printer-error");
@@ -131,6 +151,41 @@ import OperatorLayout from "../../layouts/OperatorLayout.astro";
 				el.hidden = !providers.includes(selected);
 			});
 		};
+		const wireBackdropDismiss = (dialog: HTMLDialogElement | null) => {
+			dialog?.addEventListener("click", (event) => {
+				if (event.target === dialog) dialog.close();
+			});
+		};
+		const wireAnchoredPopovers = (scope: ParentNode | null) => {
+			if (!scope || CSS.supports("position-area: block-end")) return;
+			scope.querySelectorAll<HTMLElement>(".printer-config-popover").forEach((popover) => {
+				popover.addEventListener("toggle", (event) => {
+					if ((event as ToggleEvent).newState !== "open") return;
+					const trigger = popover.previousElementSibling as HTMLElement | null;
+					if (!trigger) return;
+					const tr = trigger.getBoundingClientRect();
+					const pr = popover.getBoundingClientRect();
+					const gap = 4;
+					const margin = 8;
+					const left = Math.max(margin, Math.min(tr.right - pr.width, window.innerWidth - pr.width - margin));
+					let top = tr.bottom + gap;
+					if (top + pr.height + margin > window.innerHeight && tr.top - gap - pr.height >= margin) {
+						top = tr.top - gap - pr.height;
+					}
+					popover.style.left = `${left}px`;
+					popover.style.top = `${top}px`;
+				});
+			});
+		};
+		wireAnchoredPopovers(document.querySelector(".printers-heading-actions"));
+		wireBackdropDismiss(addDialog);
+		openAddBtn?.addEventListener("click", () => {
+			if (addError) addError.textContent = "";
+			form?.reset();
+			syncProviderFields(form, providerSelect?.value ?? "prusa_link");
+			addDialog?.showModal();
+		});
+		addCancelBtn?.addEventListener("click", () => addDialog?.close());
 		providerSelect?.addEventListener("change", () => syncProviderFields(form, providerSelect.value));
 		syncProviderFields(form, providerSelect?.value ?? "prusa_link");
 
@@ -215,7 +270,7 @@ import OperatorLayout from "../../layouts/OperatorLayout.astro";
 				? `${allConnected ? "Edge relay connected" : "Some relays offline"}${ago ? ` · updated ${ago}` : ""}`
 				: "No printers connected";
 			root.innerHTML = printers.length
-				? printers.map((p: any) => {
+				? printers.map((p: any, index: number) => {
 				const t = p.telemetry ?? {};
 				const progress = printerProgressPercent(p);
 				const ready = estReadyLabel(p.current_job_started_at, p.current_job_duration_s);
@@ -223,7 +278,13 @@ import OperatorLayout from "../../layouts/OperatorLayout.astro";
 					? ` · ${PROVIDER_LABELS[p.connection.provider] ?? p.connection.provider} (${p.connection.transport === "edge_tunnel" ? "edge tunnel" : "direct"})`
 					: "";
 				const endpoint = describePrinterEndpoint(p.connection);
-				return `<article class="operator-panel printer-operator-card"><div class="printer-header"><div><p class="printer-lab">${escape(p.manufacturer)}${escape(connLabel)}${endpoint ? ` · ${escape(endpoint)}` : ""}</p><h2>${escape(p.display_name)}</h2></div><span class="status-pill ${p.state.includes("finished") ? "amber" : ""}">${escape(printerStateLabel(p))}</span></div><div class="camera" data-camera-id="${escape(p.id)}"><img class="camera-feed" hidden alt="Live camera · ${escape(p.display_name)}" /><span class="camera-label">Camera · ${escape(p.display_name)}</span><span class="camera-live offline" data-camera-badge>CHECKING</span><span class="camera-empty" data-camera-empty>Checking camera…</span></div>${progress !== null ? `<div class="printer-progress-row"><div class="printer-progress-meta"><span>Print progress</span><strong>${progress}%</strong></div><progress class="printer-progress" max="100" value="${progress}" aria-label="${escape(p.display_name)} print progress"></progress></div>` : ""}<div class="telemetry"><div class="tele-card"><span>Nozzle</span><strong>${escape(t.nozzle_c ?? "—")}°C</strong></div><div class="tele-card"><span>Bed</span><strong>${escape(t.bed_c ?? "—")}°C</strong></div><div class="tele-card"><span>Build volume</span><strong>${p.build_width_mm} × ${p.build_depth_mm} × ${p.build_height_mm}</strong></div></div>${p.current_job_title ? `<p>Now: ${escape(p.current_job_title)} · ${escape(p.current_job_material)} ${escape(p.current_job_color)}${ready ? ` · est. done ${escape(ready)}` : ""}</p>` : ""}${p.last_job_title ? `<p class="operator-muted">Last job: ${escape(p.last_job_title)}${p.last_job_finished_at ? ` · finished ${formatTime(p.last_job_finished_at)}` : ""}</p>` : ""}${p.held ? `<p class="operator-muted">Locked — the next job is held until the bed is cleared (FR-14).</p>` : ""}<div class="inline-actions">${p.connection ? `<button class="button secondary refresh-printer" data-id="${escape(p.id)}">Refresh</button>` : ""}<button class="button secondary edit-printer" data-id="${escape(p.id)}">Edit settings</button><button class="button secondary set-camera" data-id="${escape(p.id)}" data-url="${escape(p.camera_stream_url ?? "")}">Set camera URL</button>${p.state === "finished_needs_clearing" && p.current_plate_id ? `<a class="button primary" href="/operators/clearance?id=${encodeURIComponent(p.current_plate_id)}">Clear plate →</a>` : ""}${p.state === "printing" || p.state === "dispatch_pending" ? `<button class="button danger cancel-print" data-id="${escape(p.id)}" data-name="${escape(p.display_name)}" data-job="${escape(p.current_job_title ?? "")}">Cancel print</button>` : ""}${p.state === "printing" ? `<button class="button secondary report" data-id="${escape(p.id)}" data-name="${escape(p.display_name)}">Report a problem</button>` : ""}<button class="button danger maintenance" data-id="${escape(p.id)}">Take offline for maintenance</button><button class="button danger remove-printer" data-id="${escape(p.id)}" data-name="${escape(p.display_name)}" data-printing="${p.state === "printing" ? "1" : "0"}">Remove printer</button></div></article>`;
+				const menuId = `printer-menu-${index}`;
+				const primaryActions = [
+					p.state === "finished_needs_clearing" && p.current_plate_id ? `<a class="button primary" href="/operators/clearance?id=${encodeURIComponent(p.current_plate_id)}">Clear plate →</a>` : "",
+					p.state === "printing" || p.state === "dispatch_pending" ? `<button class="button danger cancel-print" data-id="${escape(p.id)}" data-name="${escape(p.display_name)}" data-job="${escape(p.current_job_title ?? "")}">Cancel print</button>` : "",
+					p.state === "printing" ? `<button class="button secondary report" data-id="${escape(p.id)}" data-name="${escape(p.display_name)}">Report a problem</button>` : "",
+				].filter(Boolean).join("");
+				return `<article class="operator-panel printer-operator-card"><div class="printer-header"><div><p class="printer-lab">${escape(p.manufacturer)}${escape(connLabel)}${endpoint ? ` · ${escape(endpoint)}` : ""}</p><h2>${escape(p.display_name)}</h2></div><div class="printer-header-actions"><span class="status-pill ${p.state.includes("finished") ? "amber" : ""}">${escape(printerStateLabel(p))}</span><button type="button" class="printer-config-trigger" popovertarget="${menuId}" aria-label="Configure ${escape(p.display_name)}"><span aria-hidden="true">⋯</span></button><div id="${menuId}" popover="auto" class="printer-config-popover">${p.connection ? `<button type="button" class="printer-menu-item refresh-printer" data-id="${escape(p.id)}">Refresh status</button>` : ""}<button type="button" class="printer-menu-item edit-printer" data-id="${escape(p.id)}">Edit settings</button><button type="button" class="printer-menu-item danger maintenance" data-id="${escape(p.id)}">Take offline for maintenance</button></div></div></div><div class="camera" data-camera-id="${escape(p.id)}"><img class="camera-feed" hidden alt="Live camera · ${escape(p.display_name)}" /><span class="camera-label">Camera · ${escape(p.display_name)}</span><span class="camera-live offline" data-camera-badge>CHECKING</span><span class="camera-empty" data-camera-empty>Checking camera…</span></div>${progress !== null ? `<div class="printer-progress-row"><div class="printer-progress-meta"><span>Print progress</span><strong>${progress}%</strong></div><progress class="printer-progress" max="100" value="${progress}" aria-label="${escape(p.display_name)} print progress"></progress></div>` : ""}<div class="telemetry"><div class="tele-card"><span>Nozzle</span><strong>${escape(t.nozzle_c ?? "—")}°C</strong></div><div class="tele-card"><span>Bed</span><strong>${escape(t.bed_c ?? "—")}°C</strong></div><div class="tele-card"><span>Build volume</span><strong>${p.build_width_mm} × ${p.build_depth_mm} × ${p.build_height_mm}</strong></div></div>${p.current_job_title ? `<p>Now: ${escape(p.current_job_title)} · ${escape(p.current_job_material)} ${escape(p.current_job_color)}${ready ? ` · est. done ${escape(ready)}` : ""}</p>` : ""}${p.last_job_title ? `<p class="operator-muted">Last job: ${escape(p.last_job_title)}${p.last_job_finished_at ? ` · finished ${formatTime(p.last_job_finished_at)}` : ""}</p>` : ""}${p.held ? `<p class="operator-muted">Locked — the next job is held until the bed is cleared (FR-14).</p>` : ""}${primaryActions ? `<div class="inline-actions">${primaryActions}</div>` : ""}</article>`;
 			}).join("")
 				: `<p class="operator-muted">No printers connected yet. Use “+ Add / connect a printer” above to add one.</p>`;
 
@@ -235,6 +296,11 @@ import OperatorLayout from "../../layouts/OperatorLayout.astro";
 				cameraTimers.push(timer);
 			});
 
+			wireAnchoredPopovers(root);
+
+			const closeMenuFor = (el: HTMLElement) => {
+				el.closest<HTMLElement>("[popover]")?.hidePopover?.();
+			};
 			const report = async (button: HTMLButtonElement) => {
 				const detail = prompt(`What's wrong with ${button.dataset.name}?`);
 				if (!detail) return;
@@ -243,30 +309,13 @@ import OperatorLayout from "../../layouts/OperatorLayout.astro";
 				catch (error) { alert(error instanceof Error ? error.message : "Could not report the problem."); button.disabled = false; }
 			};
 			root.querySelectorAll<HTMLButtonElement>(".refresh-printer").forEach((button) => button.addEventListener("click", async () => {
+				closeMenuFor(button);
 				button.disabled = true;
 				try { await api(`/api/operator/printers/${encodeURIComponent(button.dataset.id!)}/refresh`, { method: "POST" }); location.reload(); }
 				catch (error) { alert(error instanceof Error ? error.message : "Could not refresh printer."); button.disabled = false; }
 			}));
-			root.querySelectorAll<HTMLButtonElement>(".set-camera").forEach((button) => button.addEventListener("click", async () => {
-				const current = button.dataset.url ?? "";
-				const nextUrl = prompt("Enter camera snapshot, MJPEG, or RTSP(S) URL (leave blank to clear):", current);
-				if (nextUrl === null) return;
-				button.disabled = true;
-				try {
-					const updated = await api(`/api/operator/printers/${encodeURIComponent(button.dataset.id!)}/camera`, {
-						method: "PATCH",
-						body: JSON.stringify({ camera_stream_url: nextUrl.trim() || null }),
-					});
-					button.dataset.url = updated.camera_stream_url ?? "";
-					const box = button.closest("article")?.querySelector<HTMLElement>("[data-camera-id]");
-					if (box) await refreshCamera(box);
-				} catch (error) {
-					alert(error instanceof Error ? error.message : "Could not update camera URL.");
-				} finally {
-					button.disabled = false;
-				}
-			}));
 			root.querySelectorAll<HTMLButtonElement>(".maintenance").forEach((button) => button.addEventListener("click", async () => {
+				closeMenuFor(button);
 				const reason = prompt("Why is this printer being taken offline?"); if (!reason) return;
 				button.disabled = true;
 				try { await api(`/api/operator/printers/${encodeURIComponent(button.dataset.id!)}/maintenance`, { method: "POST", body: JSON.stringify({ reason, idempotency_key: idempotencyKey("maintenance") }) }); location.reload(); }
@@ -277,8 +326,12 @@ import OperatorLayout from "../../layouts/OperatorLayout.astro";
 			const editProviderSelect = document.querySelector<HTMLSelectElement>("#edit-provider");
 			const editError = document.querySelector<HTMLElement>("#edit-printer-error");
 			const editIdLabel = document.querySelector<HTMLElement>("#edit-printer-id-label");
+			const editRemoveBtn = document.querySelector<HTMLButtonElement>("#edit-printer-remove");
 			let editingPrinterId = "";
+			let editingPrinterName = "";
+			let editingPrinterPrinting = false;
 
+			wireBackdropDismiss(editDialog);
 			editProviderSelect?.addEventListener("change", () => syncProviderFields(editForm, editProviderSelect.value));
 			document.querySelector("#edit-printer-cancel")?.addEventListener("click", () => editDialog?.close());
 
@@ -304,9 +357,12 @@ import OperatorLayout from "../../layouts/OperatorLayout.astro";
 			});
 
 			root.querySelectorAll<HTMLButtonElement>(".edit-printer").forEach((button) => button.addEventListener("click", () => {
+				closeMenuFor(button);
 				const printer = printers.find((item: any) => item.id === button.dataset.id);
 				if (!printer || !editForm || !editDialog) return;
 				editingPrinterId = printer.id;
+				editingPrinterName = printer.display_name || printer.id;
+				editingPrinterPrinting = printer.state === "printing";
 				if (editIdLabel) editIdLabel.textContent = `ID: ${printer.id}`;
 				if (editError) editError.textContent = "";
 				editForm.reset();
@@ -342,21 +398,24 @@ import OperatorLayout from "../../layouts/OperatorLayout.astro";
 				editDialog.showModal();
 			}));
 
-			root.querySelectorAll<HTMLButtonElement>(".remove-printer").forEach((button) => button.addEventListener("click", async () => {
-				const name = button.dataset.name || button.dataset.id || "this printer";
-				const note = button.dataset.printing === "1"
+			editRemoveBtn?.addEventListener("click", async () => {
+				if (!editingPrinterId) return;
+				const name = editingPrinterName || editingPrinterId || "this printer";
+				const note = editingPrinterPrinting
 					? " Any active print on the physical printer itself will not be affected."
 					: "";
 				if (!window.confirm(`Remove printer “${name}”? This deletes its configuration and connection from PrintHive.${note}`)) return;
-				button.disabled = true;
+				if (editError) editError.textContent = "";
+				editRemoveBtn.disabled = true;
 				try {
-					await api(`/api/operator/printers/${encodeURIComponent(button.dataset.id!)}`, { method: "DELETE" });
+					await api(`/api/operator/printers/${encodeURIComponent(editingPrinterId)}`, { method: "DELETE" });
+					editDialog?.close();
 					location.reload();
 				} catch (error) {
-					alert(error instanceof Error ? error.message : "Could not remove printer.");
-					button.disabled = false;
+					if (editError) editError.textContent = error instanceof Error ? error.message : "Could not remove printer.";
+					editRemoveBtn.disabled = false;
 				}
-			}));
+			});
 			root.querySelectorAll<HTMLButtonElement>(".cancel-print").forEach((button) => button.addEventListener("click", async () => {
 				const name = button.dataset.name || button.dataset.id || "this printer";
 				const job = button.dataset.job ? ` (“${button.dataset.job}”)` : "";
