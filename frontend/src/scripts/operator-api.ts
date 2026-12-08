@@ -33,6 +33,19 @@ export async function apiBlob(path: string): Promise<{ status: number; blob: Blo
 	return { status: 200, blob: await response.blob() };
 }
 
+export async function apiRequiredBlob(path: string): Promise<Blob> {
+	const response = await fetch(`${API_BASE}${path}`, { credentials: "include" });
+	if (response.status === 401 && shouldRedirectUnauthorized(path)) {
+		location.assign("/operators/sign-in");
+		throw new Error("Operator sign-in required.");
+	}
+	if (!response.ok) {
+		const detail = await response.json().catch(() => ({}));
+		throw new Error(detail.detail ?? "The model file could not be loaded.");
+	}
+	return response.blob();
+}
+
 export async function requireSession() {
 	return api("/api/auth/session");
 }

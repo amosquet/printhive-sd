@@ -75,6 +75,11 @@ export interface PreviewInputs {
 export interface PreviewHooks {
   onRotationChange: (rotation: number[]) => void;
   onUseMeters: () => void;
+  onStateChange?: (state: {
+    model: PreviewModel | null;
+    preview: FastSupportPreview | null;
+    calculating: boolean;
+  }) => void;
 }
 
 const FACE_BUTTONS: Array<{ name: string; normal: number[] }> = [
@@ -266,6 +271,33 @@ export class PrintPreview {
         this.sync();
       }
     }
+  }
+
+  get currentModel(): PreviewModel | null {
+    return this.model;
+  }
+
+  get currentPreview(): FastSupportPreview | null {
+    return this.preview;
+  }
+
+  /** Apply an incremental rotation (in degrees) around the world X, Y, or Z axis. */
+  rotateByAxis(axis: 'x' | 'y' | 'z', degrees: number) {
+    if (!this.inputs || this.inputs.disabled) return;
+    const rad = (degrees * Math.PI) / 180;
+    const c = Math.cos(rad);
+    const s = Math.sin(rad);
+    let stepMatrix: number[];
+    if (axis === 'x') {
+      stepMatrix = [1, 0, 0, 0, c, -s, 0, s, c];
+    } else if (axis === 'y') {
+      stepMatrix = [c, 0, s, 0, 1, 0, -s, 0, c];
+    } else {
+      stepMatrix = [c, -s, 0, s, c, 0, 0, 0, 1];
+    }
+    this.faceMode = false;
+    this.hooks.onRotationChange(multiplyRotations(stepMatrix, this.inputs.rotation));
+    this.sync();
   }
 
   /** Called by the submission flow whenever any preview-relevant input changes. */
@@ -978,5 +1010,10 @@ export class PrintPreview {
       this.el('preview-retry').hidden = !(profile && !this.calculating && !this.orienting && fits);
     }
     this.el('preview-dimensions').textContent = model ? `${dimensions.map((v) => Number(v.toFixed(1))).join(' × ')} mm` : '';
+    this.hooks.onStateChange?.({
+      model: this.model,
+      preview: this.preview,
+      calculating: this.calculating,
+    });
   }
 }

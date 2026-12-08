@@ -49,6 +49,10 @@ export interface MyPrint {
 	sliceError?: string | null;
 	partCount?: number;
 	totalCopies?: number;
+	approvalStatus?: 'pending' | 'approved' | 'rejected';
+	rejectionMessage?: string | null;
+	operatorNote?: string | null;
+	reviewedAt?: string | null;
 }
 
 export const PRINT_STATUS_STEPS = ['Confirmed', 'Sliced', 'Queued', 'Printing', 'Ready'] as const;
@@ -159,6 +163,12 @@ function $(id: string): HTMLElement {
 type BadgeTone = 'green' | 'yellow' | 'amber' | 'gray' | 'red';
 
 function myPrintBadges(print: MyPrint): { text: string; tone: BadgeTone }[] {
+	if (print.approvalStatus === 'rejected') {
+		return [{ text: 'Rejected', tone: 'red' }];
+	}
+	if (print.status === 'submitted' && print.approvalStatus === 'pending') {
+		return [{ text: 'Awaiting approval', tone: 'amber' }];
+	}
 	switch (print.status) {
 		case 'submitted':
 			return [{ text: 'Confirmed', tone: 'green' }];
@@ -188,7 +198,9 @@ function myPrintBadges(print: MyPrint): { text: string; tone: BadgeTone }[] {
 function myPrintMeta(print: MyPrint): string {
 	switch (print.status) {
 		case 'submitted':
-			return `${print.material} ${print.color} · ${print.profileName} · Waiting for slicer`;
+			return print.approvalStatus === 'pending'
+				? `${print.material} ${print.color} · ${print.profileName} · Pending operator screening`
+				: `${print.material} ${print.color} · ${print.profileName} · Waiting for slicer`;
 		case 'slicing':
 			return `${print.material} ${print.color} · ${print.profileName} · Slicing on server`;
 		case 'ready':
@@ -200,7 +212,9 @@ function myPrintMeta(print: MyPrint): string {
 		case 'failed':
 			return `${print.material} ${print.color} · ${print.sliceError ? print.sliceError : 'Print could not finish'}`;
 		case 'canceled':
-			return `${print.printer} · ${print.material} ${print.color} · Request canceled`;
+			return print.approvalStatus === 'rejected'
+				? `${print.material} ${print.color} · Rejected by operator`
+				: `${print.printer} · ${print.material} ${print.color} · Request canceled`;
 		default:
 			return `${print.printer} · ${print.material} ${print.color}${print.estReady ? ` · Est. ready ${print.estReady}` : ''}`;
 	}
@@ -254,7 +268,9 @@ function renderMyPrintsSection(prints: MyPrint[], selectedId: string | null): st
 function renderBanner(print: MyPrint): string {
 	switch (print.status) {
 		case 'submitted':
-			return `<div class="banner banner-green" role="status">✓ Confirmed — “${esc(print.title)}” is queued for server slicing.${print.email ? ` Updates will go to ${esc(print.email)}.` : ''}</div>`;
+			return print.approvalStatus === 'pending'
+				? `<div class="banner banner-neutral" role="status">Submitted — “${esc(print.title)}” is awaiting operator screening before entering the queue.${print.email ? ` Updates will go to ${esc(print.email)}.` : ''}</div>`
+				: `<div class="banner banner-green" role="status">✓ Confirmed — “${esc(print.title)}” is queued for server slicing.${print.email ? ` Updates will go to ${esc(print.email)}.` : ''}</div>`;
 		case 'slicing':
 			return `<div class="banner banner-neutral" role="status">Slicing “${esc(print.title)}” on the server with Orca Slicer.</div>`;
 		case 'printing':
@@ -266,13 +282,21 @@ function renderBanner(print: MyPrint): string {
 		case 'failed':
 			return `<div class="banner banner-red" role="status">“${esc(print.title)}” failed.${print.sliceError ? ` ${esc(print.sliceError)}` : ' Please review settings and submit again.'}</div>`;
 		case 'canceled':
-			return `<div class="banner banner-red" role="status">Your print request for “${esc(print.title)}” was canceled. You can submit it again any time.</div>`;
+			return print.approvalStatus === 'rejected'
+				? `<div class="banner banner-red" role="status">“${esc(print.title)}” was rejected by an operator.${print.rejectionMessage ? ` Reason: ${esc(print.rejectionMessage)}` : ''}</div>`
+				: `<div class="banner banner-red" role="status">Your print request for “${esc(print.title)}” was canceled. You can submit it again any time.</div>`;
 		default:
 			return `<div class="banner banner-green" role="status">✓ Sliced &amp; queued — “${esc(print.title)}” was added to the queue.${print.email ? ` Updates will be emailed to ${esc(print.email)}.` : ''}</div>`;
 	}
 }
 
 function statusBadge(print: MyPrint): string {
+	if (print.approvalStatus === 'rejected') {
+		return '<span class="badge badge-red">Rejected</span>';
+	}
+	if (print.status === 'submitted' && print.approvalStatus === 'pending') {
+		return '<span class="badge badge-amber">Awaiting approval</span>';
+	}
 	switch (print.status) {
 		case 'submitted':
 			return '<span class="badge badge-green">Confirmed</span>';
@@ -296,16 +320,28 @@ function statusBadge(print: MyPrint): string {
 function renderPanelBody(print: MyPrint): string {
 	const statusBar = renderStatusBar(print);
 	if (print.status === 'submitted' || print.status === 'slicing') {
-		const heading = print.status === 'slicing' ? 'Slicing on server with Orca Slicer' : 'Confirmed — waiting for server slicer';
+		const isPendingApproval = print.status === 'submitted' && print.approvalStatus === 'pending';
+		const heading =
+			print.status === 'slicing'
+				? 'Slicing on server with Orca Slicer'
+				: isPendingApproval
+					? 'Awaiting operator approval'
+					: 'Confirmed — waiting for server slicer';
 		const detail =
 			print.status === 'slicing'
 				? 'Generating machine G-code and print duration estimate for printer scheduling.'
-				: 'Your model files and settings are saved. The slicing worker will prepare your G-code next.';
+				: isPendingApproval
+					? 'An operator will inspect your 3D model, orientation, supports, and material before adding it to the print queue.'
+					: 'Your model files and settings are saved. The slicing worker will prepare your G-code next.';
+		const noteLine = print.operatorNote
+			? `<p class="panel-note">Operator note: ${esc(print.operatorNote)}</p>`
+			: '';
 		return `${statusBar}
 <div class="slice-box">
   <p class="box-title">${heading}</p>
   <p>${detail}</p>
   <p>${esc(print.profileName)} profile · ${esc(print.material)} ${esc(print.color)}${print.estTime && print.estTime !== '—' ? ` · Est. ${esc(print.estTime)}` : ''}</p>
+  ${noteLine}
 </div>
 <div class="panel-actions">
   <a class="button primary" href="/submit">Submit another print</a>
@@ -354,10 +390,11 @@ function renderPanelBody(print: MyPrint): string {
 </div>`;
 	}
 	if (print.status === 'canceled') {
+		const isRejected = print.approvalStatus === 'rejected';
 		return `${statusBar}
 <div class="slice-box">
-  <p class="box-title">Print request canceled</p>
-  <p>“${esc(print.title)}” ${esc(print.ref)} was removed from the queue. Nothing was printed and no charge applies.</p>
+  <p class="box-title">${isRejected ? 'Rejected during operator screening' : 'Print request canceled'}</p>
+  <p>${isRejected && print.rejectionMessage ? `Operator message: ${esc(print.rejectionMessage)}` : `“${esc(print.title)}” ${esc(print.ref)} was removed from the queue. Nothing was printed and no charge applies.`}</p>
 </div>
 <div class="panel-actions">
   <a class="button primary" href="/submit">Submit another print</a>
@@ -466,6 +503,10 @@ interface ServerPrintRecord {
 	total_copies: number;
 	started_at: string | null;
 	finished_at: string | null;
+	approval_status?: 'pending' | 'approved' | 'rejected';
+	rejection_message?: string | null;
+	operator_note?: string | null;
+	reviewed_at?: string | null;
 	created_at: string;
 }
 
@@ -504,6 +545,10 @@ function mergeServerPrints(local: MyPrint[], server: ServerPrintRecord[]): MyPri
 			sliceError: srv.slice_error,
 			partCount: srv.part_count,
 			totalCopies: srv.total_copies,
+			approvalStatus: srv.approval_status,
+			rejectionMessage: srv.rejection_message,
+			operatorNote: srv.operator_note,
+			reviewedAt: srv.reviewed_at,
 		});
 	}
 

@@ -582,6 +582,27 @@ def dashboard(
                 task_parts.setdefault(str(row["batch_id"]), []).append(row)
         for task in tasks:
             task["parts"] = task_parts.get(str(task["id"]), [])
+        pending_approvals = _dicts(
+            db.execute(
+                """SELECT s.id,
+                          s.title,
+                          s.email,
+                          s.created_at,
+                          count(p.id) AS part_count,
+                          coalesce(sum(p.copies), 0) AS total_copies
+                   FROM print_submissions s
+                   LEFT JOIN print_submission_parts p ON p.submission_id = s.id
+                   WHERE s.approval_status = 'pending'
+                   GROUP BY s.id, s.title, s.email, s.created_at
+                   ORDER BY s.created_at ASC
+                   LIMIT 20"""
+            )
+        )
+        pending_count_row = _dict_one(
+            db.execute(
+                "SELECT count(*) AS total FROM print_submissions WHERE approval_status = 'pending'"
+            )
+        )
     return {
         "operator": {
             "id": operator["id"],
@@ -592,6 +613,8 @@ def dashboard(
         "tasks": tasks,
         "upcoming": upcoming,
         "printers": printers,
+        "pending_approvals": pending_approvals,
+        "pending_approval_count": int(pending_count_row["total"]) if pending_count_row else 0,
         "server_time": now_iso,
     }
 

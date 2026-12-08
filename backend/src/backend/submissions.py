@@ -31,6 +31,7 @@ from .member_auth import router as auth_router
 from .my_prints_api import router as my_prints_router
 from .operator_api import SESSION_COOKIE, seed_operator_defaults
 from .operator_api import router as operator_router
+from .operator_approvals import router as operator_approvals_router
 from .operator_settings import router as settings_router
 from .operator_settings import seed_material_defaults
 
@@ -215,6 +216,7 @@ def create_app() -> FastAPI:
         allow_headers=["Content-Type", "X-CSRF-Token"],
     )
     app.include_router(operator_router)
+    app.include_router(operator_approvals_router)
     app.include_router(auth_router)
     app.include_router(settings_router)
     app.include_router(my_prints_router)

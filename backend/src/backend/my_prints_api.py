@@ -227,8 +227,11 @@ def _build_print_record(db, sub: dict[str, Any]) -> dict[str, Any]:
         )
 
     raw_status = sub["status"]
+    approval_status = sub.get("approval_status") or "pending"
     effective_status = raw_status
-    if raw_status not in {"picked_up", "ready", "printing", "failed", "canceled"}:
+    if approval_status == "rejected":
+        effective_status = "canceled"
+    elif raw_status not in {"picked_up", "ready", "printing", "failed", "canceled"}:
         if any(b["batch_state"] == "printing" for b in batch_rows):
             effective_status = "printing"
         elif any(
@@ -284,6 +287,10 @@ def _build_print_record(db, sub: dict[str, Any]) -> dict[str, Any]:
         "total_copies": sum(int(p.get("copies") or 1) for p in parts),
         "started_at": latest_batch["started_at"] if latest_batch else None,
         "finished_at": latest_batch["finished_at"] if latest_batch else None,
+        "approval_status": approval_status,
+        "rejection_message": sub.get("rejection_message"),
+        "operator_note": sub.get("operator_note"),
+        "reviewed_at": sub.get("reviewed_at"),
         "created_at": sub["created_at"],
         "updated_at": sub["updated_at"],
     }
@@ -322,7 +329,9 @@ def list_my_prints(
         where_sql = " OR ".join(clauses)
         submissions = _dicts(
             db.execute(
-                f"""SELECT id, member_id, title, email, status, cubby, created_at, updated_at
+                f"""SELECT id, member_id, title, email, status, cubby,
+                           approval_status, reviewed_at, rejection_message, operator_note,
+                           created_at, updated_at
                     FROM print_submissions
                     WHERE {where_sql}
                     ORDER BY created_at DESC
