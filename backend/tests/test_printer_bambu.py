@@ -659,3 +659,17 @@ def test_upload_dir_with_crlf_is_rejected_before_ftps() -> None:
     with pytest.raises(PrinterConfigError):
         adapter.send_command("start", {"remote_path": "/cache\r\nDELE x"})
     assert ftps.uploads == []
+
+
+def test_bambu_cloud_login_without_token_or_login_type_raises_auth_error() -> None:
+    """A 200 login response with no accessToken and no loginType/tfaKey is an auth failure."""
+    import httpx
+
+    from backend.printers.bambu import BambuCloudClient
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"message": "weird payload"})
+
+    with BambuCloudClient(transport=httpx.MockTransport(handler)) as cloud:
+        with pytest.raises(PrinterAuthError, match="accessToken"):
+            cloud.login("user@example.com", "pw")
