@@ -6,7 +6,9 @@ import base64
 import hashlib
 import hmac
 import json
+import logging
 import os
+import re
 import secrets
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any, Literal
@@ -20,6 +22,7 @@ from .db import open_db
 SESSION_COOKIE = "printhive_operator"
 CSRF_COOKIE = "printhive_csrf"
 SESSION_HOURS = 8
+LOG = logging.getLogger(__name__)
 
 PRINTER_SEEDS = (
     (
@@ -181,6 +184,71 @@ class MaintenanceRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     reason: str = Field(min_length=1, max_length=1000)
     idempotency_key: Annotated[str, StringConstraints(min_length=8, max_length=200)]
+
+
+class PrinterConnectionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    provider: Literal["prusa_link", "prusa_connect", "klipper", "bambu"]
+    transport: Literal["direct", "edge_tunnel"] = "direct"
+    config: dict[str, Any] = Field(default_factory=dict)
+    credentials: dict[str, Any] = Field(default_factory=dict)
+    enabled: bool = True
+    preserve_credentials: bool = False
+
+
+class CreatePrinterRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    id: str | None = Field(default=None, max_length=64)
+    display_name: Annotated[
+        str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)
+    ]
+    model_key: Annotated[
+        str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)
+    ] = "custom"
+    manufacturer: Annotated[
+        str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)
+    ]
+    build_width_mm: float = Field(default=250.0, gt=0, le=2000)
+    build_depth_mm: float = Field(default=220.0, gt=0, le=2000)
+    build_height_mm: float = Field(default=270.0, gt=0, le=2000)
+    camera_stream_url: str | None = Field(default=None, max_length=500)
+    connection: PrinterConnectionRequest | None = None
+
+
+class PrinterCameraRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    camera_stream_url: str | None = Field(default=None, max_length=500)
+
+
+class BambuCloudLoginRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    email: Annotated[str, StringConstraints(min_length=3, max_length=254)]
+    password: str | None = Field(default=None, max_length=500)
+    code: str | None = Field(default=None, max_length=32)
+    region: Literal["us", "global", "cn"] = "us"
+    request_code: bool = False
+
+
+class BambuCloudDevicesRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    access_token: Annotated[str, StringConstraints(min_length=1, max_length=4000)]
+    region: Literal["us", "global", "cn"] = "us"
+
+
+_PRINTER_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._+-]{0,63}$")
+
+
+def _resolve_printer_id(raw_id: str | None, display_name: str) -> str:
+    if raw_id is not None and raw_id.strip():
+        candidate = raw_id.strip().lower()
+    else:
+        candidate = re.sub(r"[^a-z0-9]+", "-", display_name.lower()).strip("-")
+    if not candidate or not _PRINTER_ID_RE.match(candidate):
+        raise HTTPException(
+            422,
+            "Printer ID must start with a letter or digit and use only a-z, 0-9, ., _, +, or -.",
+        )
+    return candidate
 
 
 class EdgeTelemetryRequest(BaseModel):
@@ -385,21 +453,25 @@ def logout(
 def _printer_rows(db) -> list[dict[str, Any]]:
     rows = _dicts(
         db.execute(
-            """SELECT id,
-                      name AS display_name,
-                      manufacturer,
-                      bed_x_mm AS build_width_mm,
-                      bed_y_mm AS build_depth_mm,
-                      bed_z_mm AS build_height_mm,
-                      status AS state,
-                      held,
-                      bed_clear AS bed_cleared,
-                      active_batch_id AS current_plate_id,
-                      relay_connected,
-                      progress_pct,
-                      telemetry,
-                      last_telemetry_at,
-                      version,
+            """SELECT printers.id,
+                      printers.name AS display_name,
+                      printers.manufacturer,
+                      printers.bed_x_mm AS build_width_mm,
+                      printers.bed_y_mm AS build_depth_mm,
+                      printers.bed_z_mm AS build_height_mm,
+                      printers.status AS state,
+                      printers.held,
+                      printers.bed_clear AS bed_cleared,
+                      printers.active_batch_id AS current_plate_id,
+                      printers.relay_connected,
+                      printers.progress_pct,
+                      printers.telemetry,
+                      printers.last_telemetry_at,
+                      printers.camera_stream_url,
+                      printers.version,
+                      pc.provider AS connection_provider,
+                      pc.transport AS connection_transport,
+                      pc.enabled AS connection_enabled,
                       (SELECT cb.title FROM dispatch_batches cb
                         WHERE cb.id = printers.active_batch_id) AS current_job_title,
                       (SELECT cb.material FROM dispatch_batches cb
@@ -417,14 +489,31 @@ def _printer_rows(db) -> list[dict[str, Any]]:
                         WHERE lb.printer_id = printers.id AND lb.state = 'completed'
                         ORDER BY lb.finished_at DESC LIMIT 1) AS last_job_finished_at
                FROM printers
-               ORDER BY name"""
+               LEFT JOIN printer_connections pc ON pc.printer_id = printers.id
+               ORDER BY printers.name"""
         )
     )
+    from .printers import redact_url_credentials
+
     for row in rows:
         row["held"] = bool(row["held"])
         row["bed_cleared"] = bool(row["bed_cleared"])
         row["relay_connected"] = bool(row["relay_connected"])
         row["telemetry"] = _json_load(row["telemetry"], {})
+        row["camera_stream_url"] = redact_url_credentials(row.get("camera_stream_url"))
+        row["camera_snapshot_url"] = f"/api/operator/printers/{row['id']}/camera/snapshot"
+        provider = row.pop("connection_provider")
+        transport = row.pop("connection_transport")
+        enabled = row.pop("connection_enabled")
+        row["connection"] = (
+            {
+                "provider": provider,
+                "transport": transport,
+                "enabled": bool(enabled),
+            }
+            if provider
+            else None
+        )
     return rows
 
 
@@ -515,6 +604,99 @@ def printers(
     db_url, auth_token = _database_config(request)
     with open_db(db_url, auth_token=auth_token) as db:
         return {"printers": _printer_rows(db), "server_time": _utc_iso()}
+
+
+@router.post("/operator/printers", status_code=201)
+def create_printer(
+    payload: CreatePrinterRequest,
+    request: Request,
+    operator: Annotated[dict[str, Any], Depends(mutation_operator)],
+) -> dict[str, Any]:
+    from .printer_gateway import refresh_printer, upsert_connection_spec
+    from .printers import (
+        PrinterConfigError,
+        PrinterConnectionSpec,
+        validate_camera_url,
+        validate_connection_spec,
+    )
+
+    printer_id = _resolve_printer_id(payload.id, payload.display_name)
+    camera_url: str | None = None
+    if isinstance(payload.camera_stream_url, str) and payload.camera_stream_url.strip():
+        try:
+            camera_url = validate_camera_url(payload.camera_stream_url)
+        except PrinterConfigError as error:
+            raise HTTPException(422, str(error)) from error
+    spec: PrinterConnectionSpec | None = None
+    if payload.connection is not None:
+        spec = PrinterConnectionSpec(
+            printer_id=printer_id,
+            provider=payload.connection.provider,
+            transport=payload.connection.transport,
+            config=payload.connection.config,
+            credentials=payload.connection.credentials,
+            enabled=payload.connection.enabled,
+        )
+        try:
+            validate_connection_spec(spec)
+        except PrinterConfigError as error:
+            raise HTTPException(422, str(error)) from error
+
+    db_url, auth_token = _database_config(request)
+    now_iso = _utc_iso()
+    with open_db(db_url, auth_token=auth_token) as db:
+        existing = db.execute(
+            "SELECT 1 FROM printers WHERE id = ?", (printer_id,)
+        ).fetchone()
+        if existing is not None:
+            raise HTTPException(409, "A printer with this ID already exists.")
+        db.execute(
+            """INSERT INTO printers
+                   (id, name, model_key, manufacturer, bed_x_mm, bed_y_mm, bed_z_mm,
+                    camera_stream_url, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                printer_id,
+                payload.display_name,
+                payload.model_key,
+                payload.manufacturer,
+                payload.build_width_mm,
+                payload.build_depth_mm,
+                payload.build_height_mm,
+                camera_url,
+                now_iso,
+            ),
+        )
+        db.execute(
+            """INSERT INTO audit_events
+                   (member_id, event_type, entity_type, entity_id, details, created_at)
+               VALUES (?, 'printer_created', 'printer', ?, ?, ?)""",
+            (
+                operator["id"],
+                printer_id,
+                json.dumps(
+                    {
+                        "display_name": payload.display_name,
+                        "provider": spec.provider if spec else None,
+                    }
+                ),
+                now_iso,
+            ),
+        )
+
+    if spec is not None:
+        upsert_connection_spec(spec, db_url, auth_token=auth_token)
+        try:
+            refresh_printer(printer_id, db_url, auth_token=auth_token)
+        except Exception:
+            LOG.debug("initial refresh failed for %s", printer_id, exc_info=True)
+
+    with open_db(db_url, auth_token=auth_token) as db:
+        printer = next(
+            (row for row in _printer_rows(db) if row["id"] == printer_id),
+            None,
+        )
+    return {"printer": printer}
 
 
 @router.get("/operator/clearance-tasks/{plate_id}")
@@ -1150,6 +1332,286 @@ def take_offline(
             ),
         )
     return {**printer, "command": command}
+
+
+def _require_printer(db, printer_id: str) -> None:
+    if not db.execute("SELECT 1 FROM printers WHERE id = ?", (printer_id,)).fetchone():
+        raise HTTPException(404, "Printer not found.")
+
+
+@router.get("/operator/printers/{printer_id}/connection")
+def get_printer_connection(
+    printer_id: str,
+    request: Request,
+    _: Annotated[dict[str, Any], Depends(current_operator)],
+) -> dict[str, Any]:
+    from .printer_gateway import load_connection_spec, redact_connection_spec
+
+    db_url, auth_token = _database_config(request)
+    with open_db(db_url, auth_token=auth_token) as db:
+        _require_printer(db, printer_id)
+    spec = load_connection_spec(
+        printer_id, db_url, auth_token=auth_token, include_disabled=True
+    )
+    if spec is None:
+        return {"configured": False, "printer_id": printer_id}
+    return {"configured": True, **redact_connection_spec(spec)}
+
+
+@router.put("/operator/printers/{printer_id}/connection")
+def put_printer_connection(
+    printer_id: str,
+    payload: PrinterConnectionRequest,
+    request: Request,
+    operator: Annotated[dict[str, Any], Depends(mutation_operator)],
+) -> dict[str, Any]:
+    from .printer_gateway import redact_connection_spec, upsert_connection_spec
+    from .printers.base import PrinterConfigError, PrinterConnectionSpec
+
+    db_url, auth_token = _database_config(request)
+    with open_db(db_url, auth_token=auth_token) as db:
+        _require_printer(db, printer_id)
+    spec = PrinterConnectionSpec(
+        printer_id=printer_id,
+        provider=payload.provider,
+        transport=payload.transport,
+        config=payload.config,
+        credentials=payload.credentials,
+        enabled=payload.enabled,
+    )
+    try:
+        saved = upsert_connection_spec(
+            spec,
+            db_url,
+            auth_token=auth_token,
+            preserve_credentials=payload.preserve_credentials,
+        )
+    except PrinterConfigError as error:
+        raise HTTPException(422, str(error)) from error
+
+    now_iso = _utc_iso()
+    with open_db(db_url, auth_token=auth_token) as db:
+        db.execute(
+            """INSERT INTO audit_events
+                   (member_id, event_type, entity_type, entity_id, details, created_at)
+               VALUES (?, 'printer_connection_updated', 'printer', ?, ?, ?)""",
+            (
+                operator["id"],
+                printer_id,
+                json.dumps(
+                    {
+                        "provider": saved.provider,
+                        "transport": saved.transport,
+                        "enabled": saved.enabled,
+                    }
+                ),
+                now_iso,
+            ),
+        )
+    return {"configured": True, **redact_connection_spec(saved)}
+
+
+@router.delete("/operator/printers/{printer_id}/connection")
+def delete_printer_connection(
+    printer_id: str,
+    request: Request,
+    operator: Annotated[dict[str, Any], Depends(mutation_operator)],
+) -> dict[str, Any]:
+    from .printer_gateway import delete_connection_spec
+
+    db_url, auth_token = _database_config(request)
+    with open_db(db_url, auth_token=auth_token) as db:
+        _require_printer(db, printer_id)
+    deleted = delete_connection_spec(printer_id, db_url, auth_token=auth_token)
+    if deleted:
+        now_iso = _utc_iso()
+        with open_db(db_url, auth_token=auth_token) as db:
+            db.execute(
+                """INSERT INTO audit_events
+                       (member_id, event_type, entity_type, entity_id, details, created_at)
+                   VALUES (?, 'printer_connection_deleted', 'printer', ?, ?, ?)""",
+                (operator["id"], printer_id, json.dumps({}), now_iso),
+            )
+    return {"ok": True, "deleted": deleted}
+
+
+@router.post("/operator/printers/{printer_id}/refresh")
+def refresh_printer_endpoint(
+    printer_id: str,
+    request: Request,
+    _: Annotated[dict[str, Any], Depends(mutation_operator)],
+) -> dict[str, Any]:
+    from .printer_gateway import refresh_printer
+
+    db_url, auth_token = _database_config(request)
+    with open_db(db_url, auth_token=auth_token) as db:
+        _require_printer(db, printer_id)
+    telemetry = refresh_printer(printer_id, db_url, auth_token=auth_token)
+    with open_db(db_url, auth_token=auth_token) as db:
+        printer = next(
+            (row for row in _printer_rows(db) if row["id"] == printer_id),
+            None,
+        )
+    return {"refreshed": telemetry is not None, "printer": printer}
+
+
+@router.post("/operator/printers/{printer_id}/dispatch-pending")
+def dispatch_pending_endpoint(
+    printer_id: str,
+    request: Request,
+    _: Annotated[dict[str, Any], Depends(mutation_operator)],
+) -> dict[str, Any]:
+    from .printer_gateway import dispatch_pending_commands
+
+    db_url, auth_token = _database_config(request)
+    with open_db(db_url, auth_token=auth_token) as db:
+        _require_printer(db, printer_id)
+    results = dispatch_pending_commands(printer_id, db_url, auth_token=auth_token)
+    return {"printer_id": printer_id, "results": results}
+
+
+@router.patch("/operator/printers/{printer_id}/camera")
+def update_printer_camera(
+    printer_id: str,
+    payload: PrinterCameraRequest,
+    request: Request,
+    operator: Annotated[dict[str, Any], Depends(mutation_operator)],
+) -> dict[str, Any]:
+    from .printers import (
+        PrinterConfigError,
+        redact_url_credentials,
+        validate_camera_url,
+    )
+
+    camera_url: str | None = None
+    if isinstance(payload.camera_stream_url, str) and payload.camera_stream_url.strip():
+        try:
+            camera_url = validate_camera_url(payload.camera_stream_url)
+        except PrinterConfigError as error:
+            raise HTTPException(422, str(error)) from error
+
+    db_url, auth_token = _database_config(request)
+    now_iso = _utc_iso()
+    with open_db(db_url, auth_token=auth_token) as db:
+        _require_printer(db, printer_id)
+        row = db.execute(
+            "SELECT camera_stream_url FROM printers WHERE id = ?",
+            (printer_id,),
+        ).fetchone()
+        existing_url = row[0] if row is not None and isinstance(row[0], str) else None
+        if existing_url and camera_url is not None and camera_url == redact_url_credentials(existing_url):
+            # The UI pre-fills the redacted URL; keep the stored credentials.
+            camera_url = existing_url
+        redacted = redact_url_credentials(camera_url)
+        db.execute(
+            """UPDATE printers
+               SET camera_stream_url = ?, version = version + 1, updated_at = ?
+               WHERE id = ?""",
+            (camera_url, now_iso, printer_id),
+        )
+        db.execute(
+            """INSERT INTO audit_events
+                   (member_id, event_type, entity_type, entity_id, details, created_at)
+               VALUES (?, 'printer_camera_updated', 'printer', ?, ?, ?)""",
+            (
+                operator["id"],
+                printer_id,
+                json.dumps({"camera_stream_url": redacted}),
+                now_iso,
+            ),
+        )
+    return {"printer_id": printer_id, "camera_stream_url": redacted}
+
+
+@router.get("/operator/printers/{printer_id}/camera/snapshot")
+def printer_camera_snapshot(
+    printer_id: str,
+    request: Request,
+    _: Annotated[dict[str, Any], Depends(current_operator)],
+) -> Response:
+    from .printer_gateway import fetch_printer_camera_snapshot
+    from .printers import (
+        PrinterAuthError,
+        PrinterCommandError,
+        PrinterConfigError,
+        PrinterUnavailableError,
+    )
+
+    db_url, auth_token = _database_config(request)
+    with open_db(db_url, auth_token=auth_token) as db:
+        _require_printer(db, printer_id)
+    try:
+        frame = fetch_printer_camera_snapshot(printer_id, db_url, auth_token=auth_token)
+    except PrinterConfigError as error:
+        raise HTTPException(422, str(error)) from error
+    except (PrinterAuthError, PrinterUnavailableError, PrinterCommandError) as error:
+        raise HTTPException(502, str(error)) from error
+    if frame is None:
+        return Response(status_code=204)
+    return Response(
+        content=frame.content,
+        media_type=frame.content_type,
+        headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
+    )
+
+
+@router.post("/operator/bambu-cloud/login")
+def bambu_cloud_login(
+    payload: BambuCloudLoginRequest,
+    _: Annotated[dict[str, Any], Depends(mutation_operator)],
+) -> dict[str, Any]:
+    from .printers import (
+        BambuCloudClient,
+        PrinterAuthError,
+        PrinterConfigError,
+        PrinterUnavailableError,
+    )
+
+    try:
+        with BambuCloudClient(region=payload.region) as client:
+            if payload.request_code:
+                client.request_email_code(payload.email)
+                return {"status": "code_sent"}
+            res = client.login(
+                payload.email,
+                payload.password or "",
+                code=payload.code,
+            )
+            if res.get("status") == "authenticated":
+                devices = client.list_bind_devices(res["access_token"])
+                return {**res, "devices": devices}
+            return res
+    except PrinterConfigError as error:
+        raise HTTPException(422, str(error)) from error
+    except PrinterAuthError as error:
+        raise HTTPException(401, str(error)) from error
+    except PrinterUnavailableError as error:
+        raise HTTPException(502, str(error)) from error
+
+
+@router.post("/operator/bambu-cloud/devices")
+def bambu_cloud_devices(
+    payload: BambuCloudDevicesRequest,
+    _: Annotated[dict[str, Any], Depends(mutation_operator)],
+) -> dict[str, Any]:
+    from .printers import (
+        BambuCloudClient,
+        PrinterAuthError,
+        PrinterConfigError,
+        PrinterUnavailableError,
+    )
+
+    try:
+        with BambuCloudClient(region=payload.region) as client:
+            uid = client.get_uid(payload.access_token)
+            devices = client.list_bind_devices(payload.access_token)
+            return {"uid": uid, "devices": devices}
+    except PrinterConfigError as error:
+        raise HTTPException(422, str(error)) from error
+    except PrinterAuthError as error:
+        raise HTTPException(401, str(error)) from error
+    except PrinterUnavailableError as error:
+        raise HTTPException(502, str(error)) from error
 
 
 @router.post("/edge/printers/{printer_id}/telemetry")
