@@ -137,3 +137,16 @@ def test_tick_once_dispatches_only_approved_and_avoids_double_dispatch(dispatch_
         ).fetchone()
         assert printer_row[0] == "printing"
         assert printer_row[1] == first[0]["batch_id"]
+
+
+def test_worker_does_not_dispatch_using_stale_available_telemetry(dispatch_db, monkeypatch):
+    _insert_submission_with_slice(
+        dispatch_db, title="Approved job", approval_status="approved"
+    )
+    monkeypatch.setattr(printer_gateway, "refresh_printer", lambda *args, **kwargs: None)
+
+    def unexpected_adapter(*args, **kwargs):
+        pytest.fail("Opened a printer adapter after telemetry refresh failed")
+
+    monkeypatch.setattr(printer_gateway, "get_adapter_for_printer", unexpected_adapter)
+    assert dispatch_worker.tick_once(dispatch_db) == []

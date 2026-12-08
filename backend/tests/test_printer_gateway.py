@@ -700,8 +700,9 @@ def test_refresh_all_printers(
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("second_status", ["approved", "pending", "rejected"])
 def test_dispatch_pending_commands_attaches_gcode_and_records_status(
-    tmp_path: Path,
+    tmp_path: Path, second_status: str,
 ) -> None:
     db_url = _setup_db(tmp_path)
     _seed_printer(db_url, "p-cmd")
@@ -719,6 +720,24 @@ def test_dispatch_pending_commands_attaches_gcode_and_records_status(
     )
 
     with open_db(db_url) as db:
+        for part_id, approval in (("approved", "approved"), ("second", second_status)):
+            db.execute(
+                """INSERT INTO print_submissions (id, title, email, request_hash, approval_status)
+                   VALUES (?, 'Test', 'student@test.invalid', ?, ?)""",
+                (part_id, part_id, approval),
+            )
+            db.execute(
+                """INSERT INTO print_submission_parts
+                   (id, submission_id, position, filename, file_size_bytes, file_sha256, model,
+                    profile, material, color, supports, units, scale_percent, copies, mirror, rotation)
+                   VALUES (?, ?, 0, 'part.stl', 1, 'test', X'00',
+                           'standard', 'PLA', 'black', 'operator', 'mm', 100, 1, 0, '[]')""",
+                (part_id, part_id),
+            )
+            db.execute(
+                "INSERT INTO dispatch_batch_items (batch_id, part_id, copy_index) VALUES ('batch-cmd', ?, 0)",
+                (part_id,),
+            )
         db.execute(
             """
             INSERT INTO printer_commands (
@@ -742,6 +761,11 @@ def test_dispatch_pending_commands_attaches_gcode_and_records_status(
 
     transport = httpx.MockTransport(handler)
     results = dispatch_pending_commands("p-cmd", db_url, http_transport=transport)
+
+    if second_status != "approved":
+        assert [result["id"] for result in results] == ["cmd-2"]
+        assert not any(method == "PUT" for method, _, _ in seen_requests)
+        return
 
     assert len(results) == 2
     assert results[0] == {

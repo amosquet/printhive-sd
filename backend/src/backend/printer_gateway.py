@@ -12,7 +12,7 @@ from typing import Any
 
 import httpx
 
-from .db import open_db
+from .db import APPROVED_BATCHES_CTE, open_db
 from .printers import (
     BambuCameraTransport,
     BambuFtpsTransport,
@@ -32,6 +32,7 @@ from .printers import (
     UploadResult,
     build_adapter,
     fetch_camera_url,
+    redact_url_credentials,
     validate_connection_spec,
 )
 
@@ -245,7 +246,11 @@ def redact_connection_spec(spec: PrinterConnectionSpec) -> dict[str, Any]:
         "printer_id": spec.printer_id,
         "provider": spec.provider,
         "transport": spec.transport,
-        "config": spec.config,
+        "config": {
+            key: redact_url_credentials(value)
+            if key == "camera_url" and isinstance(value, str) else value
+            for key, value in spec.config.items()
+        },
         "enabled": spec.enabled,
         "has_credentials": bool(spec.credentials),
         "credential_keys": sorted(spec.credentials.keys()),
@@ -269,11 +274,15 @@ def upsert_connection_spec(
             include_disabled=True,
         )
         if existing is not None and existing.provider == spec.provider:
+            config = dict(spec.config)
+            old_camera = existing.config.get("camera_url")
+            if isinstance(old_camera, str) and config.get("camera_url") == redact_url_credentials(old_camera):
+                config["camera_url"] = old_camera
             merged = PrinterConnectionSpec(
                 printer_id=spec.printer_id,
                 provider=spec.provider,
                 transport=spec.transport,
-                config=dict(spec.config),
+                config=config,
                 credentials=dict(existing.credentials),
                 enabled=spec.enabled,
             )
@@ -443,7 +452,8 @@ def refresh_printer(
         db.execute(
             """
             UPDATE printers
-            SET status = ?,
+            SET status = CASE WHEN status = 'maintenance' OR (status = 'held' AND held = 1)
+                              THEN status ELSE ? END,
                 relay_connected = 1,
                 last_telemetry_at = ?,
                 telemetry = ?,
@@ -570,10 +580,12 @@ def dispatch_pending_commands(
     """Flush pending ``printer_commands`` rows for ``printer_id`` to its adapter."""
     with open_db(db_url, auth_token=auth_token) as db:
         rows = db.execute(
-            """
+            APPROVED_BATCHES_CTE + """
             SELECT id, batch_id, command_type, payload
             FROM printer_commands
             WHERE printer_id = ? AND status = 'pending'
+              AND (lower(trim(command_type)) NOT IN ('dispatch', 'start', 'start_next')
+                   OR batch_id IN (SELECT batch_id FROM approved_batch_items))
             ORDER BY created_at
             LIMIT 20
             """,

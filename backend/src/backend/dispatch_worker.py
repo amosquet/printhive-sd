@@ -215,7 +215,9 @@ def tick_once(
     for row in conns:
         printer_id = str(row["printer_id"])
         try:
-            printer_gateway.refresh_printer(printer_id, database_url, auth_token=auth_token)
+            telemetry = printer_gateway.refresh_printer(printer_id, database_url, auth_token=auth_token)
+            if telemetry is None:
+                continue
         except PrinterError as exc:
             LOG.warning("Telemetry refresh failed for %s: %s", printer_id, exc)
             continue

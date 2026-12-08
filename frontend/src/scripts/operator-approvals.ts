@@ -83,7 +83,8 @@ export async function initApprovalsPage() {
   let printers: PrinterOption[] = [];
   let selectedId: string | null = new URLSearchParams(window.location.search).get("id");
   let selectedPartIndex = 0;
-  let drafts = new Map<string, PartDraft>();
+  const drafts = new Map<string, PartDraft>();
+  const noteDrafts = new Map<string, string>();
   const fileCache = new Map<string, File>();
   let preview: PrintPreview | null = null;
   let busy = false;
@@ -337,6 +338,14 @@ export async function initApprovalsPage() {
     return preview;
   }
 
+  function syncActionButtons() {
+    const sub = activeSubmission();
+    const isApproved = sub?.approval_status === "approved";
+    approveBtn.disabled = !sub || isApproved || busy;
+    rejectOpenBtn.disabled = approveBtn.disabled;
+    dispatchBtn.disabled = !isApproved || busy || printers.length === 0;
+  }
+
   async function loadPartIntoWorkbench(sub: ApprovalSubmission, part: ApprovalPart) {
     let draft = drafts.get(part.id);
     if (!draft) {
@@ -365,10 +374,8 @@ export async function initApprovalsPage() {
     ]) {
       ctrl.disabled = isApproved;
     }
-    approveBtn.disabled = isApproved || busy;
-    rejectOpenBtn.disabled = isApproved || busy;
+    syncActionButtons();
     dispatchBox.hidden = !isApproved;
-    dispatchBtn.disabled = !isApproved || busy || printers.length === 0;
     dispatchWatchLink.hidden = sub.status !== "printing";
 
     ensurePreview();
@@ -422,7 +429,7 @@ export async function initApprovalsPage() {
       notesEl.hidden = true;
     }
 
-    modNote.value = sub.operator_note ?? "";
+    modNote.value = noteDrafts.get(sub.id) ?? sub.operator_note ?? "";
 
     if (sub.parts.length > 1) {
       partSelectorEl.hidden = false;
@@ -490,6 +497,12 @@ export async function initApprovalsPage() {
       api("/api/operator/printers").catch(() => ({ printers: [] })),
     ]);
     submissions = data.submissions ?? [];
+    for (const sub of submissions) {
+      if (sub.approval_status === "approved") {
+        noteDrafts.delete(sub.id);
+        for (const part of sub.parts) drafts.delete(part.id);
+      }
+    }
     materials = data.materials ?? [];
     printers = printerData?.printers ?? [];
     populatePrintersSelect();
@@ -502,7 +515,6 @@ export async function initApprovalsPage() {
       selectedId = submissions[0]?.id ?? null;
       selectedPartIndex = 0;
     }
-    drafts = new Map();
     renderList();
     await renderSelectedSubmission();
   }
@@ -515,6 +527,11 @@ export async function initApprovalsPage() {
     mutator(draft);
     syncPreviewFromDraft(part, draft);
   }
+
+  modNote.addEventListener("input", () => {
+    const sub = activeSubmission();
+    if (sub) noteDrafts.set(sub.id, modNote.value);
+  });
 
   modMaterial.addEventListener("change", () => {
     const matName = modMaterial.value;
@@ -635,31 +652,7 @@ export async function initApprovalsPage() {
       feedbackEl.textContent = err instanceof Error ? err.message : "Approval failed.";
     } finally {
       busy = false;
-    }
-  });
-
-  dispatchBtn.addEventListener("click", async () => {
-    const sub = activeSubmission();
-    const printerId = dispatchPrinter.value;
-    if (!sub || !printerId || busy) return;
-    busy = true;
-    dispatchBtn.disabled = true;
-    feedbackEl.textContent = "Slicing with OrcaSlicer & uploading to printer…";
-    try {
-      const res = await api(`/api/operator/approvals/${encodeURIComponent(sub.id)}/dispatch`, {
-        method: "POST",
-        body: JSON.stringify({
-          printer_id: printerId,
-          start_print: dispatchStart.checked,
-        }),
-      });
-      dispatchWatchLink.hidden = false;
-      feedbackEl.textContent = `Sent to ${res.printer_name} (${res.remote_path})${res.started ? " — printing started!" : " — uploaded."}`;
-    } catch (err) {
-      feedbackEl.textContent = err instanceof Error ? err.message : "Dispatch failed.";
-    } finally {
-      busy = false;
-      dispatchBtn.disabled = false;
+      syncActionButtons();
     }
   });
 
@@ -706,6 +699,7 @@ export async function initApprovalsPage() {
       rejectError.hidden = false;
     } finally {
       busy = false;
+      syncActionButtons();
     }
   });
 
@@ -730,7 +724,7 @@ export async function initApprovalsPage() {
       feedbackEl.textContent = err instanceof Error ? err.message : "Dispatch failed.";
     } finally {
       busy = false;
-      dispatchBtn.disabled = false;
+      syncActionButtons();
     }
   });
 

@@ -675,7 +675,7 @@ def dispatch_approved_submission(
 
         printer = _dict_one(
             db.execute(
-                """SELECT id, name, model_key, status
+                """SELECT id, name, model_key, status, held, active_batch_id
                    FROM printers
                    WHERE id = ?""",
                 (body.printer_id,),
@@ -683,6 +683,9 @@ def dispatch_approved_submission(
         )
         if printer is None:
             raise HTTPException(404, "Target printer not found.")
+        if printer["status"] != "available" or printer["held"] or printer["active_batch_id"]:
+            raise HTTPException(409, "Target printer is unavailable for dispatch.")
+
 
         part = _dict_one(
             db.execute(
@@ -696,13 +699,6 @@ def dispatch_approved_submission(
         )
         if part is None:
             raise HTTPException(400, "Submission has no parts to print.")
-
-        try:
-            adapter = printer_gateway.get_adapter_for_printer(
-                body.printer_id, db_url, auth_token=auth_token
-            )
-        except PrinterError as exc:
-            raise HTTPException(400, str(exc)) from exc
 
         part_id = str(part["id"])
         model_key = str(printer["model_key"])
@@ -743,6 +739,13 @@ def dispatch_approved_submission(
             for ch in Path(str(part["filename"])).stem
         ).strip("_") or "print"
         gcode_filename = f"{stem}_{submission_id[:8]}.gcode"
+
+        try:
+            adapter = printer_gateway.get_adapter_for_printer(
+                body.printer_id, db_url, auth_token=auth_token
+            )
+        except PrinterError as exc:
+            raise HTTPException(400, str(exc)) from exc
 
         try:
             upload_res = adapter.upload_gcode(

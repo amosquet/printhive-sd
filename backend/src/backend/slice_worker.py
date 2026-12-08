@@ -576,11 +576,6 @@ def process_one(
                 "inspect worker configuration and model."
             )
         fail_iso = _utc_iso()
-        if apply_transforms:
-            with open_db(database_url, auth_token=auth_token) as db:
-                slice_part_for_printer(db, str(part_id), printer, slicer=slicer)
-            return UUID(submission_id)
-
         with open_db(database_url, auth_token=auth_token) as db:
             updated = db.execute(
                 """UPDATE part_slices
@@ -624,7 +619,7 @@ def eligibility(
                JOIN print_submissions s ON s.id = p.submission_id
                WHERE ps.status = 'completed'
                  AND ps.printer_model_key = ?
-                 AND s.approval_status != 'rejected'
+                 AND s.approval_status = 'approved'
                  AND (
                      SELECT count(*)
                      FROM print_submission_parts p2
