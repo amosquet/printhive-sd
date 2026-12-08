@@ -147,14 +147,18 @@ import OperatorLayout from "../../layouts/OperatorLayout.astro";
 		const root = document.querySelector<HTMLElement>("#printer-list")!;
 		try {
 			const data = await api("/api/operator/printers");
-			const allConnected = data.printers.every((p: any) => p.relay_connected);
-			const lastUpdate = data.printers.reduce((latest: string | null, p: any) => {
+			const printers = data.printers.filter((p: any) => p.connection || p.state === "printing" || p.camera_stream_url);
+			const allConnected = printers.length > 0 && printers.every((p: any) => p.relay_connected);
+			const lastUpdate = printers.reduce((latest: string | null, p: any) => {
 				if (!p.last_telemetry_at) return latest;
 				return !latest || p.last_telemetry_at > latest ? p.last_telemetry_at : latest;
 			}, null);
 			const ago = secondsAgo(lastUpdate, data.server_time);
-			document.querySelector<HTMLElement>("#relay-status")!.textContent = `${allConnected ? "Edge relay connected" : "Some relays offline"}${ago ? ` · updated ${ago}` : ""}`;
-			root.innerHTML = data.printers.map((p: any) => {
+			document.querySelector<HTMLElement>("#relay-status")!.textContent = printers.length
+				? `${allConnected ? "Edge relay connected" : "Some relays offline"}${ago ? ` · updated ${ago}` : ""}`
+				: "No printers connected";
+			root.innerHTML = printers.length
+				? printers.map((p: any) => {
 				const t = p.telemetry ?? {};
 				const progress = printerProgressPercent(p);
 				const ready = estReadyLabel(p.current_job_started_at, p.current_job_duration_s);
@@ -162,7 +166,8 @@ import OperatorLayout from "../../layouts/OperatorLayout.astro";
 					? ` · ${PROVIDER_LABELS[p.connection.provider] ?? p.connection.provider} (${p.connection.transport === "edge_tunnel" ? "edge tunnel" : "direct"})`
 					: "";
 				return `<article class="operator-panel printer-operator-card"><div class="printer-header"><div><p class="printer-lab">${escape(p.manufacturer)}${escape(connLabel)}</p><h2>${escape(p.display_name)}</h2></div><span class="status-pill ${p.state.includes("finished") ? "amber" : ""}">${escape(printerStateLabel(p))}</span></div><div class="camera" data-camera-id="${escape(p.id)}"><img class="camera-feed" hidden alt="Live camera · ${escape(p.display_name)}" /><span class="camera-label">Camera · ${escape(p.display_name)}</span><span class="camera-live offline" data-camera-badge>CHECKING</span><span class="camera-empty" data-camera-empty>Checking camera…</span></div>${progress !== null ? `<div class="printer-progress-row"><div class="printer-progress-meta"><span>Print progress</span><strong>${progress}%</strong></div><progress class="printer-progress" max="100" value="${progress}" aria-label="${escape(p.display_name)} print progress"></progress></div>` : ""}<div class="telemetry"><div class="tele-card"><span>Nozzle</span><strong>${escape(t.nozzle_c ?? "—")}°C</strong></div><div class="tele-card"><span>Bed</span><strong>${escape(t.bed_c ?? "—")}°C</strong></div><div class="tele-card"><span>Build volume</span><strong>${p.build_width_mm} × ${p.build_depth_mm} × ${p.build_height_mm}</strong></div></div>${p.current_job_title ? `<p>Now: ${escape(p.current_job_title)} · ${escape(p.current_job_material)} ${escape(p.current_job_color)}${ready ? ` · est. done ${escape(ready)}` : ""}</p>` : ""}${p.last_job_title ? `<p class="operator-muted">Last job: ${escape(p.last_job_title)}${p.last_job_finished_at ? ` · finished ${formatTime(p.last_job_finished_at)}` : ""}</p>` : ""}${p.held ? `<p class="operator-muted">Locked — the next job is held until the bed is cleared (FR-14).</p>` : ""}<div class="inline-actions">${p.connection ? `<button class="button secondary refresh-printer" data-id="${escape(p.id)}">Refresh</button>` : ""}<button class="button secondary set-camera" data-id="${escape(p.id)}" data-url="${escape(p.camera_stream_url ?? "")}">Set camera URL</button>${p.state === "finished_needs_clearing" && p.current_plate_id ? `<a class="button primary" href="/operators/clearance?id=${encodeURIComponent(p.current_plate_id)}">Clear plate →</a>` : ""}${p.state === "printing" ? `<button class="button secondary report" data-id="${escape(p.id)}" data-name="${escape(p.display_name)}">Report a problem</button>` : ""}<button class="button danger maintenance" data-id="${escape(p.id)}">Take offline for maintenance</button></div></article>`;
-			}).join("");
+			}).join("")
+				: `<p class="operator-muted">No printers connected yet. Use “+ Add / connect a printer” above to add one.</p>`;
 
 			root.querySelectorAll<HTMLElement>("[data-camera-id]").forEach((box) => {
 				void refreshCamera(box);

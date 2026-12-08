@@ -82,3 +82,15 @@ def apply_drizzle_migrations(
                 stmt = statement.strip()
                 if stmt:
                     conn.execute(stmt)
+
+
+# A start command must refer to a nonempty plate whose every part is approved.
+APPROVED_BATCHES_CTE = """WITH approved_batch_items AS (
+    SELECT items.batch_id
+    FROM dispatch_batch_items items
+    LEFT JOIN print_submission_parts parts ON parts.id = items.part_id
+    LEFT JOIN print_submissions submissions ON submissions.id = parts.submission_id
+    GROUP BY items.batch_id
+    HAVING COUNT(*) = SUM(CASE WHEN submissions.approval_status = 'approved' THEN 1 ELSE 0 END)
+)
+"""

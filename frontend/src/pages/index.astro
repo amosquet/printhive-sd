@@ -2,31 +2,6 @@
 import BaseLayout from "../layouts/BaseLayout.astro";
 import QueueSections from "../components/QueueSections.astro";
 
-const printers = [
-	{
-		lab: "Bambu Lab",
-		name: "Bambu H2D Pro",
-		status: "available",
-		specs: [
-			["Build volume", "350 × 320 × 325 mm"],
-			["Kinematics", "Dual-Nozzle CoreXY"],
-			["Chamber", "Active heating (up to 65°C)"],
-			["Max hotend temp", "350°C"],
-		],
-	},
-	{
-		lab: "Prusa Research",
-		name: "Prusa Core ONE+",
-		status: "printing",
-		specs: [
-			["Build volume", "250 × 220 × 270 mm"],
-			["Kinematics", "Fully Enclosed CoreXY"],
-			["Chamber", "Active temperature regulation"],
-			["Max hotend temp", "300°C"],
-		],
-	},
-];
-
 const hexPoints = (cx: number, cy: number) =>
 	`${cx},${cy - 34} ${cx + 29.4},${cy - 17} ${cx + 29.4},${cy + 17} ${cx},${cy + 34} ${cx - 29.4},${cy + 17} ${cx - 29.4},${cy - 17}`;
 const hexCenters = [[120, 40], [61, 91], [120, 91], [179, 91], [90, 142], [149, 142]];
@@ -52,25 +27,12 @@ const hexCenters = [[120, 40], [61, 91], [120, 91], [179, 91], [90, 142], [149, 
 		<section class="printers" id="printers" aria-labelledby="printers-title">
 			<h2 id="printers-title">Available printers</h2>
 			<div class="printer-grid">
-				{printers.map((printer) => (
-					<article class="printer-card">
-						<div class="printer-top">
-							<div>
-								<p class="printer-lab">{printer.lab}</p>
-								<h3 class="printer-name">{printer.name}</h3>
-							</div>
-							<span class:list={["badge", printer.status === "available" ? "badge-green" : "badge-amber"]}>
-								● {printer.status === "available" ? "Available" : "Printing"}
-							</span>
-						</div>
-						<dl class="printer-specs">
-							{printer.specs.map(([label, value]) => (
-								<div><dt>{label}</dt><dd>{value}</dd></div>
-							))}
-						</dl>
-					</article>
-				))}
+				<article class="printer-card">
+					<p class="job-title">Loading printers…</p>
+					<p class="job-meta">Checking connected printers.</p>
+				</article>
 			</div>
 		</section>
 	</main>
+	<script>import "../scripts/public-queue";</script>
 </BaseLayout>

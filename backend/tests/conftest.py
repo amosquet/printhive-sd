@@ -80,3 +80,18 @@ def stl_files() -> list[Path]:
     if not paths:
         pytest.skip(f"no .stl files in {STL_DIR}")
     return paths
+
+@pytest.fixture
+def seed_test_printers():
+    """Provision simulated printers explicitly, matching production's empty fleet."""
+    def seed(db):
+        db.executemany(
+            """INSERT INTO printers
+               (id, name, model_key, manufacturer, bed_x_mm, bed_y_mm, bed_z_mm, status)
+               VALUES (?, ?, ?, ?, ?, ?, ?, 'available')""",
+            [
+                ("bambu-h2d-pro", "Bambu H2D Pro", "bambu-h2d-pro", "Bambu Lab", 350, 320, 325),
+                ("prusa-core-one+", "Prusa Core ONE+", "prusa-core-one+", "Prusa Research", 250, 220, 270),
+            ],
+        )
+    return seed

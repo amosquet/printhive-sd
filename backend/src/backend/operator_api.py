@@ -17,33 +17,14 @@ from uuid import UUID, uuid4
 from fastapi import APIRouter, Cookie, Depends, Header, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
-from .db import open_db
+from .db import APPROVED_BATCHES_CTE, open_db
 
 SESSION_COOKIE = "printhive_operator"
 CSRF_COOKIE = "printhive_csrf"
 SESSION_HOURS = 8
 LOG = logging.getLogger(__name__)
 
-PRINTER_SEEDS = (
-    (
-        "bambu-h2d-pro",
-        "Bambu H2D Pro",
-        "bambu-h2d-pro",
-        "Bambu Lab",
-        350.0,
-        320.0,
-        325.0,
-    ),
-    (
-        "prusa-core-one+",
-        "Prusa Core ONE+",
-        "prusa-core-one+",
-        "Prusa Research",
-        250.0,
-        220.0,
-        270.0,
-    ),
-)
+PRINTER_SEEDS: tuple[tuple[Any, ...], ...] = ()
 
 router = APIRouter(prefix="/api", tags=["operator"])
 
@@ -812,10 +793,11 @@ def clearance_task(
             }
         next_plate = _dict_one(
             db.execute(
-                """SELECT id, title, duration_s, material, color
+                APPROVED_BATCHES_CTE + """SELECT id, title, duration_s, material, color
                    FROM dispatch_batches
                    WHERE (printer_id = ? OR (printer_id IS NULL AND printer_model_key = ?))
                      AND state = 'ready'
+                     AND id IN (SELECT batch_id FROM approved_batch_items)
                    ORDER BY created_at, id
                    LIMIT 1""",
                 (plate["printer_id"], plate["printer_model_key"]),
@@ -1061,10 +1043,11 @@ def complete_clearance(
                 ).total_seconds()
                 next_plate = _dict_one(
                     db.execute(
-                        """SELECT id, title, duration_s, material, color
+                        APPROVED_BATCHES_CTE + """SELECT id, title, duration_s, material, color
                            FROM dispatch_batches
                            WHERE (printer_id = ? OR (printer_id IS NULL AND printer_model_key = ?))
                              AND state = 'ready'
+                             AND id IN (SELECT batch_id FROM approved_batch_items)
                              AND duration_s IS NOT NULL
                              AND duration_s < ?
                            ORDER BY initial_priority DESC, submitted_at, id
@@ -1571,9 +1554,16 @@ def printer_camera_snapshot(
         raise HTTPException(502, str(error)) from error
     if frame is None:
         return Response(status_code=204)
+    from .printers.base import ALLOWED_CAMERA_CONTENT_TYPES
+
+    safe_type = (
+        frame.content_type
+        if frame.content_type in ALLOWED_CAMERA_CONTENT_TYPES
+        else "application/octet-stream"
+    )
     return Response(
         content=frame.content,
-        media_type=frame.content_type,
+        media_type=safe_type,
         headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
     )
 
@@ -1682,7 +1672,8 @@ def update_telemetry(
         printer = _dict_one(
             db.execute(
                 """UPDATE printers
-                   SET status = ?,
+                   SET status = CASE WHEN status = 'maintenance' OR (status = 'held' AND held = 1)
+                                     THEN status ELSE ? END,
                        active_batch_id = ?,
                        relay_connected = 1,
                        telemetry = ?,
@@ -1749,9 +1740,11 @@ def pending_commands(
     with open_db(db_url, auth_token=auth_token) as db:
         commands = _dicts(
             db.execute(
-                """SELECT id, batch_id AS plate_id, command_type, payload, created_at
+                APPROVED_BATCHES_CTE + """SELECT id, batch_id AS plate_id, command_type, payload, created_at
                    FROM printer_commands
                    WHERE printer_id = ? AND status = 'pending'
+                     AND (lower(trim(command_type)) NOT IN ('dispatch', 'start', 'start_next')
+                          OR batch_id IN (SELECT batch_id FROM approved_batch_items))
                    ORDER BY created_at
                    LIMIT 20""",
                 (printer_id,),

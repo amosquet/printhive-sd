@@ -5,8 +5,7 @@
  *
  * Reads live print status from GET /api/my-prints (by signed-in session or
  * locally stored submission UUIDs) and falls back to `localStorage` under
- * `printhive:myPrints` so receipts appear immediately after submitting and can
- * still be stepped through with the demo buttons.
+ * `printhive:myPrints` so receipts appear immediately after submitting.
  */
 
 import { resolveApiBase } from './operator-api-base';
@@ -350,11 +349,11 @@ function renderPanelBody(print: MyPrint): string {
 	}
 	if (print.status === 'printing') {
 		return `${statusBar}
-<div class="camera" aria-label="Live camera placeholder">
-  <span class="camera-label">Live camera · ${esc(print.printer)}</span>
-  <span class="camera-live">● LIVE</span>
-  <span class="camera-rect-a" aria-hidden="true"></span>
-  <span class="camera-rect-b" aria-hidden="true"></span>
+<div class="camera" data-camera-ref="${esc(print.ref)}">
+  <img class="camera-feed" hidden alt="Live camera · ${esc(print.printer)}" />
+  <span class="camera-label">Camera · ${esc(print.printer)}</span>
+  <span class="camera-live offline" data-camera-badge>CHECKING</span>
+  <span class="camera-empty" data-camera-empty>Checking camera…</span>
 </div>
 <div class="telemetry">
   <div class="tele-card"><span>Progress</span><strong>${print.progress}%</strong></div>
@@ -362,9 +361,7 @@ function renderPanelBody(print: MyPrint): string {
   <div class="tele-card"><span>Bed</span><strong>65°C</strong></div>
   <div class="tele-card"><span>Est. ready</span><strong>${esc(print.estReady || '—')}</strong></div>
 </div>
-<p class="panel-note">Printer status updates every 15 seconds. You’ll get an email when your print is ready.</p>
-<button type="button" class="button demo" disabled title="Use the Operator Dashboard to clear finished plates">Demo: print finishes → see the attendant’s screen</button>
-<button type="button" class="button demo" data-action="demo-ready">Demo: skip to “ready for pickup”</button>`;
+<p class="panel-note">Printer status updates every 15 seconds. You’ll get an email when your print is ready.</p>`;
 	}
 	if (print.status === 'ready' || print.status === 'picked_up') {
 		return `${statusBar}
@@ -402,22 +399,15 @@ function renderPanelBody(print: MyPrint): string {
 </div>`;
 	}
 	return `${statusBar}
-<div class="why-box">
-  <p class="box-title">Why your print is in this spot</p>
-  <p>• Batches with compatible ${esc(print.material)} ${esc(print.color)} parts share a build plate when bed space allows (FR-11).</p>
-  <p>• Scheduled inside staffed HIVE shifts so an attendant can clear the bed when finished (FR-10).</p>
-  <p>• Order uses submission priority plus time waiting in the queue (FR-17).</p>
-</div>
 <div class="slice-box">
   <p class="box-title">Slicing result</p>
   <p>Sliced on the server with Orca Slicer · ${esc(print.profileName)} profile</p>
-  <p>Est. print time ${esc(print.estTime)} · ${esc(print.material)} ${esc(print.color)} (FR-07, FR-08)</p>
+  <p>Est. print time ${esc(print.estTime)} · ${esc(print.material)} ${esc(print.color)}</p>
 </div>
 <div class="panel-actions">
   <button type="button" class="button danger" data-action="cancel-print">Cancel print request</button>
   <a class="button secondary" href="/">Back to queue</a>
-</div>
-<button type="button" class="button demo" data-action="demo-printing">Demo: print starts →</button>`;
+</div>`;
 }
 
 function renderMyPrintPanel(print: MyPrint): string {
@@ -446,6 +436,100 @@ function renderEmptyPanel(): string {
 
 let selectedRef: string | null = null;
 const demoTouched = new Set<string>();
+let cameraTimer: number | null = null;
+let cameraObjectUrl: string | null = null;
+let activeCameraRef: string | null = null;
+
+function stopCameraFeed(revoke = true): void {
+	if (cameraTimer !== null) {
+		window.clearInterval(cameraTimer);
+		cameraTimer = null;
+	}
+	if (revoke && cameraObjectUrl) {
+		URL.revokeObjectURL(cameraObjectUrl);
+		cameraObjectUrl = null;
+		activeCameraRef = null;
+	}
+}
+
+async function refreshCameraSnapshot(box: HTMLElement, submissionRef: string): Promise<void> {
+	const img = box.querySelector<HTMLImageElement>('.camera-feed');
+	const badge = box.querySelector<HTMLElement>('[data-camera-badge]');
+	const empty = box.querySelector<HTMLElement>('[data-camera-empty]');
+	if (!img || !badge || !empty) return;
+	try {
+		const res = await fetch(
+			`${apiBaseUrl()}/api/my-prints/${encodeURIComponent(submissionRef)}/camera/snapshot?t=${Date.now()}`,
+			{ credentials: 'include', cache: 'no-store' },
+		);
+		if (!box.isConnected) return;
+		if (res.status === 200) {
+			const blob = await res.blob();
+			if (!box.isConnected) return;
+			if (blob.size > 0) {
+				const prev = cameraObjectUrl;
+				const nextUrl = URL.createObjectURL(blob);
+				cameraObjectUrl = nextUrl;
+				activeCameraRef = submissionRef;
+				img.src = nextUrl;
+				img.hidden = false;
+				empty.hidden = true;
+				badge.textContent = '● LIVE';
+				badge.classList.remove('offline');
+				if (prev && prev !== nextUrl) URL.revokeObjectURL(prev);
+				return;
+			}
+		}
+		if (res.status === 204) {
+			img.hidden = true;
+			empty.hidden = false;
+			empty.textContent = 'No camera feed configured';
+			badge.textContent = 'NO FEED';
+			badge.classList.add('offline');
+			return;
+		}
+		badge.textContent = 'OFFLINE';
+		badge.classList.add('offline');
+		if (img.hidden) {
+			empty.hidden = false;
+			empty.textContent = 'Camera unreachable';
+		}
+	} catch {
+		if (!box.isConnected) return;
+		badge.textContent = 'OFFLINE';
+		badge.classList.add('offline');
+		if (img.hidden) {
+			empty.hidden = false;
+			empty.textContent = 'Camera unreachable';
+		}
+	}
+}
+
+function startCameraFeed(panel: HTMLElement, submissionRef: string | null): void {
+	const box = submissionRef ? panel.querySelector<HTMLElement>('.camera[data-camera-ref]') : null;
+	if (!box || !submissionRef) {
+		stopCameraFeed(true);
+		return;
+	}
+	const sameRef = activeCameraRef === submissionRef;
+	stopCameraFeed(!sameRef);
+	if (sameRef && cameraObjectUrl) {
+		const img = box.querySelector<HTMLImageElement>('.camera-feed');
+		const badge = box.querySelector<HTMLElement>('[data-camera-badge]');
+		const empty = box.querySelector<HTMLElement>('[data-camera-empty]');
+		if (img && badge && empty) {
+			img.src = cameraObjectUrl;
+			img.hidden = false;
+			empty.hidden = true;
+			badge.textContent = '● LIVE';
+			badge.classList.remove('offline');
+		}
+	}
+	void refreshCameraSnapshot(box, submissionRef);
+	cameraTimer = window.setInterval(() => {
+		void refreshCameraSnapshot(box, submissionRef);
+	}, 5000);
+}
 
 function formatDurationSeconds(seconds: number | null | undefined): string {
 	if (typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds <= 0) return '—';
@@ -461,6 +545,19 @@ function formatTimeLabel(iso: string | null | undefined): string {
 	const date = new Date(iso);
 	if (Number.isNaN(date.getTime())) return '';
 	return new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' }).format(date);
+}
+
+function formatEstReady(
+	startedAt: string | null | undefined,
+	durationSeconds: number | null | undefined,
+): string {
+	if (!startedAt || typeof durationSeconds !== 'number' || !Number.isFinite(durationSeconds) || durationSeconds <= 0) {
+		return '';
+	}
+	const startMs = Date.parse(startedAt);
+	if (!Number.isFinite(startMs)) return '';
+	const label = formatTimeLabel(new Date(startMs + durationSeconds * 1000).toISOString());
+	return label ? `~${label}` : '';
 }
 
 function isLoopbackHost(host: string): boolean {
@@ -536,7 +633,7 @@ function mergeServerPrints(local: MyPrint[], server: ServerPrintRecord[]): MyPri
 			progress: srv.progress,
 			queuePosition: existing?.queuePosition ?? 0,
 			startedAt: formatTimeLabel(srv.started_at) || existing?.startedAt || '',
-			estReady: existing?.estReady ?? '',
+			estReady: formatEstReady(srv.started_at, srv.est_duration_seconds) || existing?.estReady || '',
 			finishedAt: formatTimeLabel(srv.finished_at) || existing?.finishedAt || '',
 			cubby: srv.cubby || existing?.cubby || '',
 			submittedAt: Number.isFinite(createdMs) ? createdMs : existing?.submittedAt ?? Date.now(),
@@ -634,14 +731,9 @@ function render(prints: MyPrint[], fromClick = false): void {
 		});
 	});
 	if (selected) {
-		panel.querySelector('[data-action="demo-printing"]')?.addEventListener('click', () =>
-			advance(prints, selected.ref, { status: 'printing', progress: 45, startedAt: '2:31 PM', estReady: estReadyFromNow(selected) }),
-		);
-		panel.querySelector('[data-action="demo-ready"]')?.addEventListener('click', () =>
-			advance(prints, selected.ref, { status: 'ready', progress: 100, finishedAt: '4:43 PM', cubby: 'Cubby B-04' }),
-		);
 		panel.querySelector('[data-action="cancel-print"]')?.addEventListener('click', () => advance(prints, selected.ref, { status: 'canceled' }));
 	}
+	startCameraFeed(panel, selected?.status === 'printing' ? selected.ref : null);
 }
 
 /** Parse a `formatEstTime` string ("45 min", "2 h", "2 h 15 m") into minutes; null when unrecognized. */
@@ -653,18 +745,9 @@ export function parseEstMinutes(estTime: string): number | null {
 	return null;
 }
 
-function estReadyFromNow(print: MyPrint): string {
-	// ~est. print time from now, formatted like the queue ETAs (e.g. ~4:45 PM)
-	const minutes = parseEstMinutes(print.estTime) ?? 2 * 60 + 15; // fallback: 2 h 15 m
-	const ready = new Date(Date.now() + minutes * 60_000);
-	let h = ready.getHours() % 12;
-	if (h === 0) h = 12;
-	const ampm = ready.getHours() >= 12 ? 'PM' : 'AM';
-	return `~${h}:${String(ready.getMinutes()).padStart(2, '0')} ${ampm}`;
-}
-
 function init(): void {
 	if (typeof document === 'undefined' || !document.getElementById('my-print')) return; // not the my-prints page (e.g. imported by /submit)
+	window.addEventListener('pagehide', () => stopCameraFeed(true));
 	render(loadMyPrints());
 	void refreshFromBackend();
 	window.setInterval(() => {

@@ -101,14 +101,6 @@ h1, h2, h3, .wordmark { font-family: 'Space Grotesk', 'DM Sans', sans-serif; }
 .button.secondary { background: transparent; }
 .button.secondary:hover, .button.secondary:focus-visible { background: var(--gray-soft); }
 .button.danger { background: var(--red-soft); border-color: var(--red); color: var(--red); }
-.button.demo {
-	width: 100%;
-	background: var(--purple-soft);
-	border: 1px dashed var(--purple);
-	color: var(--purple);
-}
-.button.demo:hover, .button.demo:focus-visible { background: #e2dbf9; }
-.button.demo[disabled] { opacity: .55; cursor: not-allowed; }
 .button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible, .drop-zone:focus-within {
 	outline: 3px solid rgb(91 69 194 / 30%);
 	outline-offset: 2px;
@@ -212,25 +204,21 @@ h1, h2, h3, .wordmark { font-family: 'Space Grotesk', 'DM Sans', sans-serif; }
 .steps-compact .step-circle { width: 18px; height: 18px; font-size: 10px; }
 .steps-compact .step-connector { min-width: 8px; margin-top: 0; }
 .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; }
-.why-box { background: var(--purple-soft); border: 1px solid var(--purple-line); border-radius: 8px; padding: 14px 16px; display: flex; flex-direction: column; gap: 6px; }
 .slice-box { background: var(--gray-soft); border: 1px solid var(--line); border-radius: 8px; padding: 14px 16px; display: flex; flex-direction: column; gap: 6px; }
 .pickup-box { background: var(--green-soft); border: 1px solid var(--green-line); border-radius: 8px; padding: 14px 16px; display: flex; flex-direction: column; gap: 6px; }
 .box-title { margin: 0; font-size: 14px; font-weight: 600; }
-.why-box .box-title, .why-box p:not(.box-title) { color: var(--purple-ink); }
 .slice-box .box-title, .slice-box p:not(.box-title) { color: var(--ink); }
 .pickup-box .box-title, .pickup-box p { color: var(--green); }
-.why-box p:not(.box-title), .slice-box p:not(.box-title), .pickup-box p:not(.box-title) { margin: 0; font-size: 12px; line-height: 17px; }
+.slice-box p:not(.box-title), .pickup-box p:not(.box-title) { margin: 0; font-size: 12px; line-height: 17px; }
 .panel-actions { display: flex; gap: 10px; align-items: flex-start; flex-wrap: wrap; }
 .panel-note { margin: 0; font-size: 12px; color: var(--muted); }
-.camera { position: relative; width: 100%; max-width: 426px; height: 200px; background: var(--dark); border-radius: 6px; overflow: hidden; }
-.camera-feed { width: 100%; height: 100%; object-fit: cover; display: block; }
+.camera { position: relative; width: 100%; max-width: 426px; aspect-ratio: 16 / 9; background: var(--dark); border-radius: 6px; overflow: hidden; }
+.camera-feed { width: 100%; height: 100%; object-fit: contain; display: block; }
 .camera-label { position: absolute; left: 10px; top: 10px; z-index: 1; padding: 3px 8px; border-radius: 4px; background: rgb(26 28 24 / 72%); font-size: 12px; font-weight: 600; color: var(--surface); }
 .camera-live { position: absolute; right: 10px; top: 10px; z-index: 1; padding: 3px 8px; border-radius: 4px; background: rgb(26 28 24 / 72%); font-size: 11px; font-weight: 700; color: var(--live); }
 .camera-live.offline { color: #b9bdb0; }
 .camera-empty { position: absolute; inset: 0; display: grid; place-items: center; color: #b9bdb0; font-size: 13px; padding: 16px; text-align: center; }
 .camera-empty[hidden] { display: none; }
-.camera-rect-a { position: absolute; left: 93px; top: 110px; width: 240px; height: 70px; background: #3b3e34; }
-.camera-rect-b { position: absolute; left: 150px; top: 82px; width: 40px; height: 30px; background: #2b2d26; border: 1px solid var(--yellow); }
 .telemetry { display: flex; gap: 10px; }
 .tele-card { flex: 1 1 0; min-width: 0; background: var(--gray-soft); border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; display: flex; flex-direction: column; gap: 2px; }
 .tele-card span { font-size: 11px; color: var(--muted); }
@@ -239,8 +227,8 @@ h1, h2, h3, .wordmark { font-family: 'Space Grotesk', 'DM Sans', sans-serif; }
 /* Available printers (S0) */
 .printers { margin-top: 14px; display: flex; flex-direction: column; gap: 12px; }
 .printers h2 { margin: 0; font-size: 19px; font-weight: 500; color: var(--ink); }
-.printer-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 16px; }
-.printer-card { background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 24px; }
+.printer-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 16px; }
+.printer-card { width: 100%; max-width: 460px; background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 24px; }
 .printer-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; margin-bottom: 18px; }
 .printer-lab { margin: 0 0 6px; font-size: 11px; font-weight: 600; letter-spacing: .08em; color: var(--muted); text-transform: uppercase; }
 .printer-name { margin: 0; font-size: 20px; font-weight: 500; color: var(--ink); }

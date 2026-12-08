@@ -35,6 +35,14 @@ MACHINE_PRESETS: dict[str, str] = {
     "bambu-h2d": "printhive_h2d_pro.machine.json",
     "bambu-h2d-pro": "printhive_h2d_pro.machine.json",
 }
+FILAMENT_PRESETS: dict[str, str] = {
+    "pla": "pla.filament.json",
+    "petg": "petg.filament.json",
+    "abs": "abs.filament.json",
+    "asa": "asa.filament.json",
+    "tpu": "tpu.filament.json",
+    "flex": "tpu.filament.json",
+}
 
 
 def normalize_printer_name(printer: str) -> str:
@@ -57,6 +65,14 @@ def default_profiles_dir() -> Path:
     """The pinned Orca preset bundle committed at backend/profiles/."""
 
     return Path(__file__).resolve().parents[3] / "profiles"
+
+
+def filament_preset_for_material(material: str = "PLA") -> Path:
+    """Resolved filament preset path under ``backend/profiles/filaments/``."""
+
+    key = material.strip().lower()
+    filename = FILAMENT_PRESETS.get(key, FILAMENT_PRESETS["pla"])
+    return default_profiles_dir() / "filaments" / filename
 
 
 def default_settings(profile: str = "standard", printer: str = "prusa-mk4") -> tuple[str, str]:
@@ -100,6 +116,8 @@ def slice_stl(
     binary: str | None = None,
     settings: str | Path | None = None,
     datadir: str | Path | None = None,
+    filaments: str | Path | None = None,
+    material: str | None = None,
     profile: str = "standard",
     printer: str = "prusa-mk4",
     timeout_s: float = 600.0,
@@ -130,10 +148,13 @@ def slice_stl(
         output_dir = output_dir.resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    if settings is None and datadir is None:
+    auto_defaults = settings is None and datadir is None
+    if auto_defaults:
         datadir, settings = default_settings(profile, printer=printer)
     datadir = datadir or os.environ.get("PRINTHIVE_ORCA_DATADIR")
     settings = settings or os.environ.get("PRINTHIVE_ORCA_SETTINGS")
+    if filaments is None and (material is not None or auto_defaults):
+        filaments = filament_preset_for_material(material or "PLA")
     if working_dir is not None:
         if datadir:
             datadir = str(Path(datadir).resolve())
@@ -141,12 +162,18 @@ def slice_stl(
             settings = ";".join(
                 str(Path(part).resolve()) for part in str(settings).split(";") if part
             )
+        if filaments:
+            filaments = ";".join(
+                str(Path(part).resolve()) for part in str(filaments).split(";") if part
+            )
 
     cmd = [binary, "--allow-rotations", "--slice", "0", "--outputdir", str(output_dir)]
     if datadir:
         cmd += ["--datadir", str(datadir)]
     if settings:
         cmd += ["--load-settings", str(settings)]
+    if filaments:
+        cmd += ["--load-filaments", str(filaments)]
     cmd.append(str(stl_path))
 
     try:
@@ -159,6 +186,8 @@ def slice_stl(
                 rot_cmd += ["--datadir", str(datadir)]
             if settings:
                 rot_cmd += ["--load-settings", str(settings)]
+            if filaments:
+                rot_cmd += ["--load-filaments", str(filaments)]
             rot_cmd.append(str(stl_path))
             proc = subprocess.run(rot_cmd, capture_output=True, text=True, timeout=timeout_s, check=False, cwd=working_dir)
     except subprocess.TimeoutExpired as exc:

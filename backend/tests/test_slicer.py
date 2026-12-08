@@ -109,3 +109,30 @@ def test_slice_stl_rotates_on_exit_206_with_working_dir(tmp_path, monkeypatch):
         (caller_dir / "out").resolve()
     )
     assert second_cmd[-1] == str(stl_path.resolve())
+
+
+def test_slice_stl_loads_filament_preset_for_material(tmp_path, monkeypatch):
+    stl_path = tmp_path / "model.stl"
+    stl_path.write_text("solid test\nendsolid test\n")
+    calls: list[list[str]] = []
+
+    def fake_run(cmd, *, capture_output, text, timeout, check, cwd=None):
+        calls.append(list(cmd))
+        out_dir = Path(cmd[cmd.index("--outputdir") + 1])
+        (out_dir / "plate_1.gcode").write_text("; ok\n")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    slicer.slice_stl(
+        stl_path,
+        tmp_path / "out",
+        binary="orca-slicer",
+        material="PETG",
+        printer="prusa-core-one+",
+    )
+    assert len(calls) == 1
+    cmd = calls[0]
+    assert "--load-filaments" in cmd
+    fil_arg = cmd[cmd.index("--load-filaments") + 1]
+    assert fil_arg.endswith("petg.filament.json")

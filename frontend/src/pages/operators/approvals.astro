@@ -205,6 +205,21 @@ import OperatorLayout from "../../layouts/OperatorLayout.astro";
 							</label>
 						</div>
 
+						<div id="dispatch-box" class="dispatch-box" hidden>
+							<div class="modification-header">
+								<h3>Send to printer</h3>
+								<a id="dispatch-watch-link" href="/operators/printers" class="dispatch-watch-link" hidden>Watch on Printers →</a>
+							</div>
+							<div class="dispatch-controls">
+								<select id="dispatch-printer" aria-label="Target printer"></select>
+								<label class="dispatch-start-check">
+									<input type="checkbox" id="dispatch-start" checked />
+									<span>Start now</span>
+								</label>
+								<button type="button" id="dispatch-btn" class="button primary">Slice &amp; send</button>
+							</div>
+						</div>
+
 						<div class="screening-actions">
 							<button type="button" id="approve-btn" class="button primary">Add to queue</button>
 							<button type="button" id="reject-open-btn" class="button danger">Reject…</button>

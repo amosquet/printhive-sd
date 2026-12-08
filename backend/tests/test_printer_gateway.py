@@ -700,8 +700,9 @@ def test_refresh_all_printers(
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("second_status", ["approved", "pending", "rejected"])
 def test_dispatch_pending_commands_attaches_gcode_and_records_status(
-    tmp_path: Path,
+    tmp_path: Path, second_status: str,
 ) -> None:
     db_url = _setup_db(tmp_path)
     _seed_printer(db_url, "p-cmd")
@@ -719,6 +720,24 @@ def test_dispatch_pending_commands_attaches_gcode_and_records_status(
     )
 
     with open_db(db_url) as db:
+        for part_id, approval in (("approved", "approved"), ("second", second_status)):
+            db.execute(
+                """INSERT INTO print_submissions (id, title, email, request_hash, approval_status)
+                   VALUES (?, 'Test', 'student@test.invalid', ?, ?)""",
+                (part_id, part_id, approval),
+            )
+            db.execute(
+                """INSERT INTO print_submission_parts
+                   (id, submission_id, position, filename, file_size_bytes, file_sha256, model,
+                    profile, material, color, supports, units, scale_percent, copies, mirror, rotation)
+                   VALUES (?, ?, 0, 'part.stl', 1, 'test', X'00',
+                           'standard', 'PLA', 'black', 'operator', 'mm', 100, 1, 0, '[]')""",
+                (part_id, part_id),
+            )
+            db.execute(
+                "INSERT INTO dispatch_batch_items (batch_id, part_id, copy_index) VALUES ('batch-cmd', ?, 0)",
+                (part_id,),
+            )
         db.execute(
             """
             INSERT INTO printer_commands (
@@ -742,6 +761,11 @@ def test_dispatch_pending_commands_attaches_gcode_and_records_status(
 
     transport = httpx.MockTransport(handler)
     results = dispatch_pending_commands("p-cmd", db_url, http_transport=transport)
+
+    if second_status != "approved":
+        assert [result["id"] for result in results] == ["cmd-2"]
+        assert not any(method == "PUT" for method, _, _ in seen_requests)
+        return
 
     assert len(results) == 2
     assert results[0] == {
@@ -1038,3 +1062,81 @@ def test_upsert_connection_spec_preserves_redacted_camera_url_when_rotating_cred
     )
     assert updated_cam.credentials == {"api_key": "new-key"}
     assert updated_cam.config["camera_url"] == "rtsp://cam:updated-secret@192.168.1.50:554/stream"
+
+
+def test_dispatch_pending_commands_normalizes_command_type_case(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Uppercase/padded command_type (e.g. ' START ') must still attach batch G-code."""
+    from backend import printer_gateway
+
+    db_url = _setup_db(tmp_path)
+    _seed_printer(db_url, "p-norm")
+    gcode_blob = b"G28\nM104 S210\n"
+    _seed_batch(db_url, "batch-norm", "p-norm", state="ready", merged_gcode=gcode_blob)
+    upsert_connection_spec(
+        PrinterConnectionSpec(
+            printer_id="p-norm",
+            provider="prusa_link",
+            transport="direct",
+            config={"base_url": "http://prusa.local"},
+            credentials={"api_key": "k"},
+        ),
+        db_url,
+    )
+    with open_db(db_url) as db:
+        db.execute(
+            "INSERT INTO print_submissions (id, title, email, request_hash, approval_status) VALUES ('s-norm', 'T', 's@t.invalid', 's-norm', 'approved')"
+        )
+        db.execute(
+            """INSERT INTO print_submission_parts
+               (id, submission_id, position, filename, file_size_bytes, file_sha256, model,
+                profile, material, color, supports, units, scale_percent, copies, mirror, rotation)
+               VALUES ('part-norm', 's-norm', 0, 'part.stl', 1, 'test', X'00',
+                       'standard', 'PLA', 'black', 'operator', 'mm', 100, 1, 0, '[]')"""
+        )
+        db.execute(
+            "INSERT INTO dispatch_batch_items (batch_id, part_id, copy_index) VALUES ('batch-norm', 'part-norm', 0)"
+        )
+        db.execute(
+            """INSERT INTO printer_commands
+               (id, printer_id, batch_id, command_type, status, idempotency_key, payload, created_at)
+               VALUES ('cmd-norm', 'p-norm', 'batch-norm', '  START  ', 'pending', 'idem-norm', '{}', '2026-12-07T00:00:01Z')"""
+        )
+
+    sent: list[tuple[str, dict[str, Any]]] = []
+
+    def fake_dispatch_command(printer_id, command_type, payload, db_url, auth_token=None, **kwargs):
+        sent.append((command_type, payload))
+
+    monkeypatch.setattr(printer_gateway, "dispatch_command", fake_dispatch_command)
+    results = dispatch_pending_commands("p-norm", db_url)
+    assert len(results) == 1
+    assert results[0]["status"] == "acknowledged"
+    assert sent and sent[0][0] == "  START  "
+    assert sent[0][1].get("gcode") == gcode_blob
+    assert sent[0][1].get("filename") == "batch-norm.gcode"
+
+
+def test_edge_tunnel_camera_snapshot_rejects_svg_content_type(tmp_path: Path, monkeypatch) -> None:
+    """EdgeTunnelAdapter must not relabel or pass through non-raster content types."""
+    from backend.printer_gateway import EdgeTunnelAdapter
+    from backend.printers.base import PrinterUnavailableError
+
+    monkeypatch.setenv("EDGE_RELAY_TOKEN", "relay-cam-secret")
+
+    def svg_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            content=b"<svg><script>alert(1)</script></svg>",
+            headers={"content-type": "image/svg+xml"},
+        )
+
+    with EdgeTunnelAdapter(
+        "cam-tunnel-svg",
+        "prusa_link",
+        base_url="http://relay.local",
+        token="t",
+        transport=httpx.MockTransport(svg_handler),
+    ) as adapter, pytest.raises(PrinterUnavailableError, match="Unexpected camera content-type"):
+        adapter.fetch_camera_snapshot()

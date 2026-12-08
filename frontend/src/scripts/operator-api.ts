@@ -33,7 +33,7 @@ export async function apiBlob(path: string): Promise<{ status: number; blob: Blo
 	return { status: 200, blob: await response.blob() };
 }
 
-export async function apiRequiredBlob(path: string): Promise<Blob> {
+export async function apiModelBlob(path: string): Promise<Blob> {
 	const response = await fetch(`${API_BASE}${path}`, { credentials: "include" });
 	if (response.status === 401 && shouldRedirectUnauthorized(path)) {
 		location.assign("/operators/sign-in");

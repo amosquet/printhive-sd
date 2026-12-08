@@ -16,7 +16,7 @@ from backend.submissions import create_app
 
 
 @pytest.fixture
-def operator_db(tmp_path, monkeypatch):
+def operator_db(tmp_path, monkeypatch, seed_test_printers):
     db_path = tmp_path / "operator_conn_test.db"
     url = f"file:{db_path}"
     apply_drizzle_migrations(url)
@@ -29,6 +29,7 @@ def operator_db(tmp_path, monkeypatch):
     now_iso = _utc_iso()
     with open_db(url) as db:
         seed_operator_defaults(db)
+        seed_test_printers(db)
         db.execute(
             "INSERT INTO members (id, created_at, updated_at) VALUES (?, ?, ?)",
             (member_id, now_iso, now_iso),
@@ -550,3 +551,61 @@ def test_operator_bambu_cloud_connection_and_login_endpoints(operator_db, monkey
         assert saved.status_code == 200
         assert saved.json()["credential_keys"] == ["access_token", "uid"]
         assert "bambu-tok" not in json.dumps(saved.json())
+
+
+def test_dashboard_reads_cached_telemetry_and_refresh_preserves_maintenance(operator_db, monkeypatch):
+    class MockAdapter:
+        def fetch_telemetry(self):
+            return Telemetry(state="available", bed_c=35)
+
+        def close(self):
+            pass
+
+    def unexpected_poll(*args, **kwargs):
+        pytest.fail("Dashboard initiated a synchronous hardware poll")
+
+    monkeypatch.setattr(printer_gateway, "_adapter_from_spec", lambda *a, **k: MockAdapter())
+    monkeypatch.setattr(printer_gateway, "refresh_all_printers", unexpected_poll)
+    with open_db(operator_db) as db:
+        db.execute(
+            """INSERT INTO printer_connections (printer_id, provider, transport, config, credentials, enabled)
+               VALUES ('prusa-core-one+', 'klipper', 'direct', '{"base_url":"http://printer.test"}', '{}', 1)"""
+        )
+        db.execute("UPDATE printers SET status = 'maintenance', held = 1 WHERE id = 'prusa-core-one+'")
+    with TestClient(create_app()) as client:
+        headers = _login(client)
+        for route in ("/api/operator/dashboard", "/api/operator/printers"):
+            response = client.get(route)
+            assert response.status_code == 200
+            printers = response.json()["printers"]
+            assert next(p for p in printers if p["id"] == "prusa-core-one+")["state"] == "maintenance"
+        response = client.post("/api/operator/printers/prusa-core-one+/refresh", headers=headers)
+        assert response.json()["printer"]["state"] == "maintenance"
+        with open_db(operator_db) as db:
+            assert db.execute("SELECT bed_temp_c FROM printers WHERE id = 'prusa-core-one+'").fetchone() == (35.0,)
+
+
+def test_connection_url_redaction_survives_round_trip(operator_db):
+    url = "/api/operator/printers/prusa-core-one+/connection"
+    payload = {
+        "provider": "klipper",
+        "config": {
+            "base_url": "not-an-absolute-url",
+            "camera_url": "rtsp://user:dummy-camera-secret@camera.test/snapshot",
+        },
+    }
+    with TestClient(create_app()) as client:
+        headers = _login(client)
+        assert client.put(url, headers=headers, json=payload).status_code == 422
+        payload["config"]["base_url"] = "http://printer.test"
+        save = client.put(url, headers=headers, json=payload)
+        assert save.status_code == 200, save.text
+        read = client.get(url)
+        for response in (save, read):
+            assert "dummy-camera-secret" not in response.text
+            assert "rtsp://user:***@camera.test/snapshot" in response.text
+        payload["config"]["camera_url"] = "rtsp://user:***@camera.test/snapshot"
+        payload["preserve_credentials"] = True
+        assert client.put(url, headers=headers, json=payload).status_code == 200
+    spec = printer_gateway.load_connection_spec("prusa-core-one+", operator_db)
+    assert spec.config["camera_url"] == "rtsp://user:dummy-camera-secret@camera.test/snapshot"

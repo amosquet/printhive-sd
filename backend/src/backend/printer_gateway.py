@@ -12,7 +12,7 @@ from typing import Any
 
 import httpx
 
-from .db import open_db
+from .db import APPROVED_BATCHES_CTE, open_db
 from .printers import (
     BambuCameraTransport,
     BambuFtpsTransport,
@@ -591,10 +591,13 @@ def dispatch_pending_commands(
     """Flush pending ``printer_commands`` rows for ``printer_id`` to its adapter."""
     with open_db(db_url, auth_token=auth_token) as db:
         rows = db.execute(
-            """
+            APPROVED_BATCHES_CTE
+            + """
             SELECT id, batch_id, command_type, payload
             FROM printer_commands
             WHERE printer_id = ? AND status = 'pending'
+              AND (lower(trim(command_type)) NOT IN ('dispatch', 'start', 'start_next')
+                   OR batch_id IN (SELECT batch_id FROM approved_batch_items))
             ORDER BY created_at
             LIMIT 20
             """,
@@ -614,7 +617,7 @@ def dispatch_pending_commands(
                 continue
         payload = _parse_json_dict(raw_payload)
         if (
-            command_type in ("dispatch", "start", "start_next")
+            str(command_type or "").strip().lower() in ("dispatch", "start", "start_next")
             and batch_id
             and "gcode" not in payload
         ):

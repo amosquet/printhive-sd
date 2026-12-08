@@ -18,7 +18,7 @@ from backend.submissions import create_app
 
 
 @pytest.fixture
-def approval_env(tmp_path, monkeypatch):
+def approval_env(tmp_path, monkeypatch, seed_test_printers):
     db_path = tmp_path / "approval_test.db"
     url = f"file:{db_path}"
     apply_drizzle_migrations(url)
@@ -31,6 +31,7 @@ def approval_env(tmp_path, monkeypatch):
     now_iso = _utc_iso()
     with open_db(url) as db:
         seed_operator_defaults(db)
+        seed_test_printers(db)
         db.execute(
             "INSERT INTO members (id, created_at, updated_at) VALUES (?, ?, ?)",
             (op_member_id, now_iso, now_iso),
@@ -249,3 +250,434 @@ def test_reject_requires_message_blocks_eligibility_and_surfaces_in_my_prints(ap
         policy=PriorityPolicy(1.0),
     )
     assert all(str(row.submission_id) != sub_id for row in eligible)
+
+
+def test_dispatch_approved_submission_uploads_gcode_and_creates_batch(approval_env, monkeypatch):
+    from backend import printer_gateway
+    from backend.printers.base import UploadResult
+
+    sub_id, part_id = _seed_submission(approval_env, with_completed_slice=True)
+
+    uploaded_calls: list[tuple[str, bytes, bool]] = []
+
+    class FakeAdapter:
+        def upload_gcode(self, filename: str, gcode: bytes, *, start_print: bool = False):
+            uploaded_calls.append((filename, gcode, start_print))
+            return UploadResult(remote_path=f"/usb/{filename}", started=start_print, raw={})
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(
+        printer_gateway,
+        "get_adapter_for_printer",
+        lambda _pid, _db_url, auth_token=None: FakeAdapter(),
+    )
+    monkeypatch.setattr(
+        printer_gateway,
+        "refresh_printer",
+        lambda _pid, _db_url, auth_token=None: None,
+    )
+
+    with TestClient(create_app()) as client:
+        csrf = _login_operator(client)
+        app_resp = client.post(
+            f"/api/operator/approvals/{sub_id}/approve",
+            headers={"X-CSRF-Token": csrf, "Origin": "http://testserver"},
+            json={"parts": []},
+        )
+        assert app_resp.status_code == 200
+
+        disp_resp = client.post(
+            f"/api/operator/approvals/{sub_id}/dispatch",
+            headers={"X-CSRF-Token": csrf, "Origin": "http://testserver"},
+            json={"printer_id": "prusa-core-one+", "start_print": True},
+        )
+        assert disp_resp.status_code == 200, disp_resp.text
+        data = disp_resp.json()
+        assert data["printer_id"] == "prusa-core-one+"
+        assert data["started"] is True
+        assert data["remote_path"].startswith("/usb/gearbox_")
+        assert len(uploaded_calls) == 1
+        assert uploaded_calls[0][1] == b"; GCODE"
+        assert uploaded_calls[0][2] is True
+
+    with open_db(approval_env) as db:
+        sub_status = db.execute(
+            "SELECT status FROM print_submissions WHERE id = ?", (sub_id,)
+        ).fetchone()[0]
+        assert sub_status == "printing"
+        part_status = db.execute(
+            "SELECT lifecycle_status FROM print_submission_parts WHERE id = ?", (part_id,)
+        ).fetchone()[0]
+        assert part_status == "printing"
+
+
+def test_dispatch_rejects_pending_and_does_not_open_adapter_on_slice_failure(
+    approval_env, monkeypatch
+):
+    from backend import printer_gateway, slice_worker
+
+    sub_id, _ = _seed_submission(approval_env)
+
+    def unexpected_adapter(*args, **kwargs):
+        pytest.fail("Opened a printer adapter before dispatch prerequisites passed")
+
+    def fail_slice(*args, **kwargs):
+        raise slice_worker.UnsupportedJob("unsupported test model")
+
+    monkeypatch.setattr(printer_gateway, "get_adapter_for_printer", unexpected_adapter)
+    monkeypatch.setattr(slice_worker, "slice_part_for_printer", fail_slice)
+    with TestClient(create_app()) as client:
+        headers = {"X-CSRF-Token": _login_operator(client), "Origin": "http://testserver"}
+        url = f"/api/operator/approvals/{sub_id}/dispatch"
+        body = {"printer_id": "prusa-core-one+", "start_print": True}
+        assert client.post(url, json=body, headers=headers).status_code == 409
+        with open_db(approval_env) as db:
+            db.execute("UPDATE print_submissions SET approval_status = 'approved' WHERE id = ?", (sub_id,))
+        response = client.post(url, json=body, headers=headers)
+        assert response.status_code == 400
+        assert response.json()["detail"] == "unsupported test model"
+        with open_db(approval_env) as db:
+            db.execute("UPDATE printers SET status = 'maintenance', held = 1 WHERE id = 'prusa-core-one+'")
+        assert client.post(url, json=body, headers=headers).status_code == 409
+
+
+def test_transformed_slice_failure_releases_claim_without_retry(approval_env, monkeypatch):
+    from backend import slice_worker
+
+    sub_id, part_id = _seed_submission(approval_env)
+    calls = []
+
+    def fail_slice(db, received_part_id, printer, **kwargs):
+        calls.append(received_part_id)
+        raise slice_worker.UnsupportedJob("unsupported transform")
+
+    monkeypatch.setattr(slice_worker, "slice_part_for_printer", fail_slice)
+    result = slice_worker.process_one(approval_env, "prusa-core-one+", apply_transforms=True)
+    assert str(result) == sub_id
+    assert calls == [part_id]
+    with open_db(approval_env) as db:
+        assert db.execute(
+            "SELECT status, claim_token, lease_until FROM part_slices WHERE part_id = ?",
+            (part_id,),
+        ).fetchone() == ("failed", None, None)
+
+
+def test_slice_part_for_printer_applies_supports_none_without_angle(approval_env):
+    import json
+    from pathlib import Path
+
+    from backend import slice_worker
+
+    _sub_id, part_id = _seed_submission(approval_env)
+    valid_stl = (
+        b"solid tri\n"
+        b"  facet normal 0 0 1\n"
+        b"    outer loop\n"
+        b"      vertex 0 0 0\n"
+        b"      vertex 10 0 0\n"
+        b"      vertex 0 10 10\n"
+        b"    endloop\n"
+        b"  endfacet\n"
+        b"endsolid tri\n"
+    )
+    with open_db(approval_env) as db:
+        db.execute(
+            "UPDATE print_submission_parts SET model = ?, supports = 'none', support_angle = NULL WHERE id = ?",
+            (valid_stl, part_id),
+        )
+        db.commit()
+
+    captured_proc: dict[str, object] = {}
+
+    def fake_slicer(stl_path, output_dir, *, settings, datadir, material, profile, printer, working_dir):
+        _machine, proc_path = settings.split(";", 1)
+        captured_proc.update(json.loads(Path(proc_path).read_text(encoding="utf-8")))
+        out = Path(output_dir) / "out.gcode"
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(
+            "; estimated printing time (normal mode) = 1m 0s\n"
+            "; filament used [mm] = 100.0\n"
+            "; total layer number: 1\n"
+            ";LAYER_CHANGE\n"
+            ";Z:0.2\n"
+            "G1 X10 Y10 E1.0\n"
+            "G1 X20 Y20 E2.0\n",
+            encoding="utf-8",
+        )
+        return out
+
+    with open_db(approval_env) as db:
+        slice_worker.slice_part_for_printer(
+            db, part_id, "prusa-core-one+", slicer=fake_slicer
+        )
+
+    assert captured_proc.get("enable_support") == "0"
+
+
+def test_dispatch_rejects_multipart_and_persists_gcode_on_ready_batch(approval_env, monkeypatch):
+    from hashlib import sha256
+    from uuid import uuid4
+
+    from backend import printer_gateway
+    from backend.printers.base import PrinterUnavailableError, UploadResult
+
+    sub_id, part1_id = _seed_submission(approval_env, with_completed_slice=True)
+
+    # 1) Multi-part submission is rejected with 400.
+    with open_db(approval_env) as db:
+        db.execute(
+            "UPDATE print_submissions SET approval_status = 'approved' WHERE id = ?",
+            (sub_id,),
+        )
+        part2_id = str(uuid4())
+        row = db.execute(
+            "SELECT model, file_size_bytes, file_sha256, created_at FROM print_submission_parts WHERE id = ?",
+            (part1_id,),
+        ).fetchone()
+        db.execute(
+            """INSERT INTO print_submission_parts
+                   (id, submission_id, position, filename, file_size_bytes, file_sha256, model,
+                    profile, material, color, supports, units, scale_percent, copies, mirror,
+                    rotation, lifecycle_status, created_at)
+               VALUES (?, ?, 2, 'gearbox2.stl', ?, ?, ?, 'standard', 'PLA', 'black', 'operator',
+                       'mm', 100, 1, 0, '[1,0,0,0,1,0,0,0,1]', 'submitted', ?)""",
+            (part2_id, sub_id, row[1], row[2], row[0], row[3]),
+        )
+        db.commit()
+
+    with TestClient(create_app()) as client:
+        headers = {"X-CSRF-Token": _login_operator(client), "Origin": "http://testserver"}
+        multi_resp = client.post(
+            f"/api/operator/approvals/{sub_id}/dispatch",
+            headers=headers,
+            json={"printer_id": "prusa-core-one+", "start_print": True},
+        )
+        assert multi_resp.status_code == 400
+        assert "single-part" in multi_resp.json()["detail"].lower()
+
+        # Remove second part and test upload failure releases printer claim.
+        with open_db(approval_env) as db:
+            db.execute("DELETE FROM print_submission_parts WHERE id = ?", (part2_id,))
+            db.commit()
+
+        class FailingAdapter:
+            def upload_gcode(self, filename: str, gcode: bytes, *, start_print: bool = False):
+                # While upload is running, the printer must already be claimed.
+                with open_db(approval_env) as check_db:
+                    status, active_batch = check_db.execute(
+                        "SELECT status, active_batch_id FROM printers WHERE id = 'prusa-core-one+'"
+                    ).fetchone()
+                    assert status == "printing"
+                    assert active_batch is not None
+                raise PrinterUnavailableError("printer offline")
+
+            def close(self):
+                pass
+
+        monkeypatch.setattr(
+            printer_gateway,
+            "get_adapter_for_printer",
+            lambda _pid, _url, auth_token=None: FailingAdapter(),
+        )
+        fail_resp = client.post(
+            f"/api/operator/approvals/{sub_id}/dispatch",
+            headers=headers,
+            json={"printer_id": "prusa-core-one+", "start_print": True},
+        )
+        assert fail_resp.status_code == 502
+        with open_db(approval_env) as db:
+            assert db.execute(
+                "SELECT status, active_batch_id FROM printers WHERE id = 'prusa-core-one+'"
+            ).fetchone() == ("available", None)
+
+        # Now test start_print=False persists merged_gcode on the ready batch.
+        class OkAdapter:
+            def upload_gcode(self, filename: str, gcode: bytes, *, start_print: bool = False):
+                return UploadResult(remote_path=f"/usb/{filename}", started=start_print, raw={})
+
+            def close(self):
+                pass
+
+        monkeypatch.setattr(
+            printer_gateway,
+            "get_adapter_for_printer",
+            lambda _pid, _url, auth_token=None: OkAdapter(),
+        )
+        monkeypatch.setattr(
+            printer_gateway,
+            "refresh_printer",
+            lambda _pid, _url, auth_token=None: None,
+        )
+        ready_resp = client.post(
+            f"/api/operator/approvals/{sub_id}/dispatch",
+            headers=headers,
+            json={"printer_id": "prusa-core-one+", "start_print": False},
+        )
+        assert ready_resp.status_code == 200, ready_resp.text
+        batch_id = ready_resp.json()["batch_id"]
+        with open_db(approval_env) as db:
+            state, merged_gcode, digest = db.execute(
+                "SELECT state, merged_gcode, merged_gcode_sha256 FROM dispatch_batches WHERE id = ?",
+                (batch_id,),
+            ).fetchone()
+            assert state == "ready"
+            assert bytes(merged_gcode) == b"; GCODE"
+            assert digest == sha256(b"; GCODE").hexdigest()
+
+
+def test_dispatch_rejects_already_dispatched_or_active_submission(approval_env, monkeypatch):
+    """Duplicate dispatch guard: non-dispatchable status or existing active batch -> 409."""
+    from backend import printer_gateway
+
+    sub_id, part_id = _seed_submission(approval_env, with_completed_slice=True)
+
+    class FakeAdapter:
+        def upload_gcode(self, filename, gcode, *, start_print=False):
+            from backend.printers.base import UploadResult
+
+            return UploadResult(remote_path=f"/usb/{filename}", started=start_print, raw={})
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(
+        printer_gateway,
+        "get_adapter_for_printer",
+        lambda _pid, _db_url, auth_token=None: FakeAdapter(),
+    )
+
+    with TestClient(create_app()) as client:
+        headers = {"X-CSRF-Token": _login_operator(client), "Origin": "http://testserver"}
+        url = f"/api/operator/approvals/{sub_id}/dispatch"
+        body = {"printer_id": "prusa-core-one+", "start_print": True}
+
+        with open_db(approval_env) as db:
+            db.execute(
+                "UPDATE print_submissions SET approval_status = 'approved' WHERE id = ?",
+                (sub_id,),
+            )
+        # Status already 'printing' -> 409 duplicate dispatch risk guard.
+        with open_db(approval_env) as db:
+            db.execute(
+                "UPDATE print_submissions SET status = 'printing' WHERE id = ?",
+                (sub_id,),
+            )
+        resp = client.post(url, json=body, headers=headers)
+        assert resp.status_code == 409
+        assert "cannot be dispatched" in resp.json()["detail"]
+
+        # Existing active (non-failed) batch for the part -> 409.
+        with open_db(approval_env) as db:
+            db.execute(
+                "UPDATE print_submissions SET status = 'submitted' WHERE id = ?",
+                (sub_id,),
+            )
+            batch_id = str(uuid4())
+            now_iso = _utc_iso()
+            db.execute(
+                """INSERT INTO dispatch_batches
+                       (id, printer_id, printer_model_key, title, material, color, profile,
+                        state, initial_priority, submitted_at, created_at, updated_at)
+                   VALUES (?, 'prusa-core-one+', 'prusa-core-one+', 'Existing', 'PLA', 'black', 'standard',
+                           'ready', 0, ?, ?, ?)""",
+                (batch_id, now_iso, now_iso, now_iso),
+            )
+            db.execute(
+                "INSERT INTO dispatch_batch_items (batch_id, part_id, copy_index) VALUES (?, ?, 0)",
+                (batch_id, part_id),
+            )
+        resp = client.post(url, json=body, headers=headers)
+        assert resp.status_code == 409
+        assert "active dispatch batch" in resp.json()["detail"]
+
+
+def test_dispatch_slice_failure_restores_submission_status(approval_env, monkeypatch):
+    """A failed dispatch must release the atomic submission claim (status back to submitted)."""
+    from backend import slice_worker
+
+    sub_id, _part_id = _seed_submission(approval_env)
+    with open_db(approval_env) as db:
+        db.execute(
+            "UPDATE print_submissions SET approval_status = 'approved' WHERE id = ?",
+            (sub_id,),
+        )
+
+    def fail_slice(*args, **kwargs):
+        raise slice_worker.UnsupportedJob("unsupported test model")
+
+    monkeypatch.setattr(slice_worker, "slice_part_for_printer", fail_slice)
+    with TestClient(create_app()) as client:
+        headers = {"X-CSRF-Token": _login_operator(client), "Origin": "http://testserver"}
+        resp = client.post(
+            f"/api/operator/approvals/{sub_id}/dispatch",
+            json={"printer_id": "prusa-core-one+", "start_print": True},
+            headers=headers,
+        )
+        assert resp.status_code == 400
+
+    with open_db(approval_env) as db:
+        row = db.execute(
+            "SELECT status, approval_status FROM print_submissions WHERE id = ?", (sub_id,)
+        ).fetchone()
+        assert row[0] == "submitted"
+        assert row[1] == "approved"
+
+
+def test_dispatch_claim_blocks_second_concurrent_dispatch(approval_env, monkeypatch):
+    """Once a dispatch claims the submission (status queued), a second attempt gets 409."""
+    from backend import printer_gateway
+    from backend.printers.base import UploadResult
+
+    sub_id, _part_id = _seed_submission(approval_env, with_completed_slice=True)
+
+    class FakeAdapter:
+        def upload_gcode(self, filename, gcode, *, start_print=False):
+            return UploadResult(remote_path=f"/usb/{filename}", started=start_print, raw={})
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(
+        printer_gateway,
+        "get_adapter_for_printer",
+        lambda _pid, _db_url, auth_token=None: FakeAdapter(),
+    )
+
+    with open_db(approval_env) as db:
+        db.execute(
+            "UPDATE print_submissions SET approval_status = 'approved' WHERE id = ?",
+            (sub_id,),
+        )
+    with TestClient(create_app()) as client:
+        headers = {"X-CSRF-Token": _login_operator(client), "Origin": "http://testserver"}
+        url = f"/api/operator/approvals/{sub_id}/dispatch"
+        body = {"printer_id": "prusa-core-one+", "start_print": False}
+        first = client.post(url, json=body, headers=headers)
+        assert first.status_code == 200, first.text
+        # Simulate a concurrent request that read the submission before the claim:
+        # the conditional claim UPDATE matches zero rows now -> 409.
+        with open_db(approval_env) as db:
+            db.execute(
+                "UPDATE print_submissions SET status = 'submitted' WHERE id = ? AND status = 'queued'",
+                (sub_id,),
+            )
+        # status is 'queued' after a start_print=False dispatch, which is itself
+        # rejected by the dispatchable-status guard.
+        second = client.post(url, json=body, headers=headers)
+        assert second.status_code == 409
+
+
+def test_part_modification_rejects_blank_material_and_color():
+    from pydantic import ValidationError
+
+    from backend.operator_approvals import PartModification
+
+    with pytest.raises(ValidationError):
+        PartModification(part_id="p1", material="   ")
+    with pytest.raises(ValidationError):
+        PartModification(part_id="p1", color="  ")
+    mod = PartModification(part_id="p1", material="  PLA  ", color=" black ")
+    assert mod.material == "PLA"
+    assert mod.color == "black"
