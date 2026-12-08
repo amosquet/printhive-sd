@@ -12,12 +12,14 @@ from backend import printer_gateway
 from backend.db import apply_drizzle_migrations, open_db
 from backend.operator_api import _utc_iso, seed_operator_defaults
 from backend.printers.base import (
+    PrinterCommandError,
     PrinterConfigError,
     PrinterConnectionSpec,
     PrinterUnavailableError,
     Telemetry,
     capture_rtsp_snapshot,
     fetch_http_snapshot,
+    normalize_camera_content_type,
     validate_http_url,
 )
 
@@ -50,6 +52,96 @@ def test_fetch_http_snapshot_does_not_leak_credentials_on_transport_error():
         fetch_http_snapshot(secret_url, transport=httpx.MockTransport(fail_transport))
 
     assert "TOP_SECRET_PW" not in str(exc_info.value)
+
+
+def test_capture_rtsp_snapshot_redacts_credentials_in_error_detail():
+    secret_url = "rtsps://bblp:SUPER_SECRET_ACCESS_CODE@192.168.1.50:322/streaming/live/1"
+    fake_proc = subprocess.CompletedProcess(
+        args=["ffmpeg"],
+        returncode=1,
+        stdout=b"",
+        stderr=f"rtsp://bblp:OTHER_SECRET@10.0.0.9/x and {secret_url} refused".encode(),
+    )
+    with (
+        patch("backend.printers.base.shutil.which", return_value="/usr/bin/ffmpeg"),
+        patch("backend.printers.base.subprocess.run", return_value=fake_proc),
+        pytest.raises(PrinterUnavailableError) as exc_info,
+    ):
+        capture_rtsp_snapshot(secret_url)
+
+    message = str(exc_info.value)
+    assert "SUPER_SECRET_ACCESS_CODE" not in message
+    assert "OTHER_SECRET" not in message
+    assert "***" in message
+
+
+def test_normalize_camera_content_type_allows_raster_images_only():
+    assert normalize_camera_content_type("image/jpeg; charset=binary") == "image/jpeg"
+    assert normalize_camera_content_type("IMAGE/PNG") == "image/png"
+    assert normalize_camera_content_type(None) == "image/jpeg"
+    assert normalize_camera_content_type("image/webp") == "image/webp"
+    assert normalize_camera_content_type("image/gif") == "image/gif"
+    with pytest.raises(PrinterUnavailableError):
+        normalize_camera_content_type("image/svg+xml")
+    with pytest.raises(PrinterUnavailableError):
+        normalize_camera_content_type("text/html")
+
+
+def test_fetch_http_snapshot_rejects_svg_content_type():
+    def svg_transport(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            content=b"<svg xmlns='http://www.w3.org/2000/svg'><script>alert(1)</script></svg>",
+            headers={"content-type": "image/svg+xml"},
+        )
+
+    with pytest.raises(PrinterUnavailableError) as exc_info:
+        fetch_http_snapshot(
+            "http://cam.local/snap", transport=httpx.MockTransport(svg_transport)
+        )
+    assert "svg" in str(exc_info.value)
+
+
+def test_refresh_printer_marks_relay_disconnected_on_unexpected_adapter_error(tmp_path, monkeypatch):
+    db_url = f"file:{tmp_path / 'cmd_err.db'}"
+    apply_drizzle_migrations(db_url)
+    now = _utc_iso()
+    with open_db(db_url) as db:
+        seed_operator_defaults(db)
+        db.execute(
+            """INSERT INTO printers
+                   (id, name, model_key, manufacturer, bed_x_mm, bed_y_mm, bed_z_mm, status, relay_connected, updated_at)
+               VALUES ('p-cmd', 'Printer CMD', 'prusa-core-one+', 'Prusa', 250, 220, 270, 'available', 1, ?)""",
+            (now,),
+        )
+        db.commit()
+
+    spec = PrinterConnectionSpec(
+        printer_id="p-cmd",
+        provider="klipper",
+        transport="direct",
+        config={"base_url": "http://192.168.1.99:7125"},
+        credentials={},
+        enabled=True,
+    )
+    printer_gateway.upsert_connection_spec(spec, db_url)
+
+    class CommandErrorAdapter:
+        def fetch_telemetry(self) -> Telemetry:
+            raise PrinterCommandError("Moonraker rejected request (400)")
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(printer_gateway, "build_adapter", lambda _s, **_kw: CommandErrorAdapter())
+    assert printer_gateway.refresh_printer("p-cmd", db_url) is None
+
+    with open_db(db_url) as db:
+        row = db.execute(
+            "SELECT relay_connected, status FROM printers WHERE id = 'p-cmd'"
+        ).fetchone()
+        assert row[0] == 0
+        assert row[1] == "available"
 
 
 def test_validate_http_url_rejects_missing_scheme_or_credentials():

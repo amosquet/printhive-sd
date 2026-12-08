@@ -848,3 +848,76 @@ def test_gateway_and_edge_relay_camera_snapshot(tmp_path: Path, monkeypatch) -> 
     )
     assert tunneled is not None
     assert tunneled.content == b"\xff\xd8\xff\xe0RELAY"
+
+
+def test_edge_tunnel_camera_never_dials_lan_camera_url_directly(tmp_path: Path) -> None:
+    """An edge_tunnel printer with printers.camera_stream_url must route via the relay."""
+    from backend.printer_gateway import fetch_printer_camera_snapshot
+
+    db_url = _setup_db(tmp_path)
+    _seed_printer(db_url, "cam-edge-lan")
+    with open_db(db_url) as db:
+        db.execute(
+            "UPDATE printers SET camera_stream_url = ? WHERE id = ?",
+            ("http://192.168.1.50/webcam/?action=snapshot", "cam-edge-lan"),
+        )
+    upsert_connection_spec(
+        PrinterConnectionSpec(
+            printer_id="cam-edge-lan",
+            provider="klipper",
+            transport="edge_tunnel",
+            config={"base_url": "http://192.168.1.99:7125"},
+            credentials={},
+        ),
+        db_url,
+    )
+
+    direct_dialed = False
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal direct_dialed
+        url = str(request.url)
+        if "192.168.1.50" in url:
+            direct_dialed = True
+            return httpx.Response(200, content=b"DIRECT-LAN", headers={"content-type": "image/jpeg"})
+        if url.endswith("/relay/printers/cam-edge-lan/camera/snapshot"):
+            return httpx.Response(200, content=b"\xff\xd8\xff\xe0VIA-RELAY", headers={"content-type": "image/jpeg"})
+        return httpx.Response(404)
+
+    frame = fetch_printer_camera_snapshot(
+        "cam-edge-lan", db_url, http_transport=httpx.MockTransport(handler)
+    )
+    assert frame is not None
+    assert frame.content == b"\xff\xd8\xff\xe0VIA-RELAY"
+    assert direct_dialed is False
+
+
+def test_edge_tunnel_camera_rejects_svg_from_relay(tmp_path: Path) -> None:
+    from backend.printer_gateway import fetch_printer_camera_snapshot
+
+    db_url = _setup_db(tmp_path)
+    _seed_printer(db_url, "cam-edge-svg")
+    upsert_connection_spec(
+        PrinterConnectionSpec(
+            printer_id="cam-edge-svg",
+            provider="klipper",
+            transport="edge_tunnel",
+            config={"base_url": "http://192.168.1.99:7125"},
+            credentials={},
+        ),
+        db_url,
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url).endswith("/relay/printers/cam-edge-svg/camera/snapshot"):
+            return httpx.Response(
+                200,
+                content=b"<svg><script>alert(1)</script></svg>",
+                headers={"content-type": "image/svg+xml"},
+            )
+        return httpx.Response(404)
+
+    with pytest.raises(PrinterUnavailableError):
+        fetch_printer_camera_snapshot(
+            "cam-edge-svg", db_url, http_transport=httpx.MockTransport(handler)
+        )

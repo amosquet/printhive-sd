@@ -277,6 +277,18 @@ def require_str(mapping: dict[str, Any], key: str, label: str) -> str:
 _ALLOWED_CAMERA_SCHEMES = ("http", "https", "rtsp", "rtsps")
 _MAX_CAMERA_FRAME_BYTES = 10 * 1024 * 1024
 
+#: Camera content types that are safe to serve inline. SVG and other active
+#: content types are rejected to prevent script execution in the API origin.
+ALLOWED_CAMERA_CONTENT_TYPES = ("image/jpeg", "image/png", "image/webp", "image/gif")
+
+
+def normalize_camera_content_type(content_type: str | None) -> str:
+    """Return a safe raster image content type, rejecting SVG and other active types."""
+    normalized = (content_type or "image/jpeg").split(";", 1)[0].strip().lower()
+    if normalized not in ALLOWED_CAMERA_CONTENT_TYPES:
+        raise PrinterUnavailableError(f"Unexpected camera content-type: {normalized!r}.")
+    return normalized
+
 
 def validate_http_url(value: str, label: str) -> str:
     """Require an absolute HTTP(S) URL without embedded credentials."""
@@ -393,10 +405,7 @@ def fetch_http_snapshot(
                 if not frame:
                     return None
                 return CameraFrame(content=frame, content_type="image/jpeg")
-            if not content_type.startswith("image/"):
-                raise PrinterUnavailableError(
-                    f"Unexpected camera content-type: {content_type!r}."
-                )
+            content_type = normalize_camera_content_type(content_type)
             buf = bytearray()
             for chunk in resp.iter_bytes():
                 buf.extend(chunk)
@@ -446,7 +455,13 @@ def capture_rtsp_snapshot(url: str, *, timeout_s: float = 8.0) -> CameraFrame:
     except subprocess.TimeoutExpired:
         raise PrinterUnavailableError("Timed out reading RTSP camera stream.") from None
     if proc.returncode != 0 or not proc.stdout:
-        raise PrinterUnavailableError("Failed to capture RTSP camera frame.")
+        raw_detail = proc.stderr.decode("utf-8", errors="replace").strip()
+        safe_url = redact_url_credentials(validated) or validated
+        detail = raw_detail.replace(validated, safe_url)
+        detail = re.sub(r"(?i)(rtsp[s]?://[^:/@\s]+:)[^@\s]+@", r"\1***@", detail)
+        raise PrinterUnavailableError(
+            f"Failed to capture RTSP camera frame: {detail or 'no output'}"
+        )
     return CameraFrame(content=proc.stdout, content_type="image/jpeg")
 
 

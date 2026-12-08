@@ -32,6 +32,7 @@ from .printers import (
     UploadResult,
     build_adapter,
     fetch_camera_url,
+    normalize_camera_content_type,
     redact_url_credentials,
     validate_connection_spec,
 )
@@ -173,13 +174,8 @@ class EdgeTunnelAdapter(BasePrinterAdapter):
         )
         if resp.status_code == 204 or not resp.content:
             return None
-        content_type = (
-            resp.headers.get("content-type") or "image/jpeg"
-        ).split(";", 1)[0].strip().lower()
-        return CameraFrame(
-            content=resp.content,
-            content_type=content_type if content_type.startswith("image/") else "image/jpeg",
-        )
+        content_type = normalize_camera_content_type(resp.headers.get("content-type"))
+        return CameraFrame(content=resp.content, content_type=content_type)
 
     def send_command(
         self, command_type: str, payload: dict[str, Any] | None = None
@@ -390,17 +386,22 @@ def fetch_printer_camera_snapshot(
     ftps_transport: BambuFtpsTransport | None = None,
     camera_transport: BambuCameraTransport | None = None,
 ) -> CameraFrame | None:
-    """Fetch a single camera frame from ``printers.camera_stream_url`` or the printer adapter."""
+    """Fetch a single camera frame from ``printers.camera_stream_url`` or the printer adapter.
+
+    For ``edge_tunnel`` connections the frame is always routed through the edge
+    relay adapter so the cloud backend never dials private LAN camera addresses
+    directly.
+    """
+    spec = load_connection_spec(printer_id, db_url, auth_token=auth_token)
     with open_db(db_url, auth_token=auth_token) as db:
         row = db.execute(
             "SELECT camera_stream_url FROM printers WHERE id = ?",
             (printer_id,),
         ).fetchone()
     camera_url = (row[0] or "").strip() if row and isinstance(row[0], str) else ""
-    if camera_url:
+    if camera_url and (spec is None or spec.transport != "edge_tunnel"):
         return fetch_camera_url(camera_url, transport=http_transport)
 
-    spec = load_connection_spec(printer_id, db_url, auth_token=auth_token)
     if spec is None:
         return None
     adapter = _adapter_from_spec(
@@ -438,7 +439,7 @@ def refresh_printer(
     )
     try:
         telemetry = adapter.fetch_telemetry()
-    except (PrinterAuthError, PrinterUnavailableError) as exc:
+    except PrinterError as exc:
         logger.warning("Printer %s telemetry refresh failed: %s", printer_id, exc)
         now = _utc_iso()
         with open_db(db_url, auth_token=auth_token) as db:

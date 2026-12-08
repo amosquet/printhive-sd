@@ -115,3 +115,86 @@ def test_operator_connection_validation_redaction_and_maintenance_telemetry(tmp_
         )
         assert cmds.status_code == 200, cmds.text
         assert len(cmds.json()["commands"]) >= 1
+
+
+def test_camera_url_credential_preserved_and_snapshot_headers(tmp_path, monkeypatch):
+    """Redacted camera URLs round-trip without clobbering stored credentials."""
+    db_url = f"file:{tmp_path / 'camera_integration.db'}"
+    apply_drizzle_migrations(db_url)
+    monkeypatch.setenv("TURSO_DATABASE_URL", db_url)
+    monkeypatch.delenv("TURSO_AUTH_TOKEN", raising=False)
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.setenv("FRONTEND_ORIGINS", "http://testserver")
+
+    from backend.printers.base import CameraFrame
+
+    op_id = str(uuid4())
+    now = _utc_iso()
+    with open_db(db_url) as db:
+        seed_operator_defaults(db)
+        db.execute("INSERT INTO members (id, created_at, updated_at) VALUES (?, ?, ?)", (op_id, now, now))
+        db.execute(
+            """INSERT INTO member_identities
+                   (provider, subject, member_id, display_name, password_hash, role, organizer, active)
+               VALUES ('hive', 'op.cam', ?, 'Op Cam', ?, 'operator', 1, 1)""",
+            (op_id, hash_password("operator-secret-pw")),
+        )
+        db.execute(
+            """INSERT INTO printers
+                   (id, name, model_key, manufacturer, bed_x_mm, bed_y_mm, bed_z_mm, status, updated_at)
+               VALUES ('p-cam', 'Prusa Core ONE+', 'prusa-core-one+', 'Prusa', 250, 220, 270, 'available', ?)""",
+            (now,),
+        )
+        db.commit()
+
+    with TestClient(create_app()) as client:
+        login = client.post(
+            "/api/auth/operator/login",
+            json={"username": "op.cam", "password": "operator-secret-pw"},
+        )
+        assert login.status_code == 200
+        headers = {"X-CSRF-Token": login.cookies["printhive_csrf"], "Origin": "http://testserver"}
+
+        original = "rtsp://camuser:CAM_SECRET@192.168.1.50:8554/stream"
+        first = client.patch(
+            "/api/operator/printers/p-cam/camera",
+            headers=headers,
+            json={"camera_stream_url": original},
+        )
+        assert first.status_code == 200, first.text
+        assert "CAM_SECRET" not in first.text
+        assert first.json()["camera_stream_url"] == "rtsp://camuser:***@192.168.1.50:8554/stream"
+
+        # Re-submitting the redacted value (e.g. confirming the prompt) keeps the stored secret.
+        second = client.patch(
+            "/api/operator/printers/p-cam/camera",
+            headers=headers,
+            json={"camera_stream_url": first.json()["camera_stream_url"]},
+        )
+        assert second.status_code == 200, second.text
+        with open_db(db_url) as db:
+            stored = db.execute(
+                "SELECT camera_stream_url FROM printers WHERE id = 'p-cam'"
+            ).fetchone()[0]
+        assert stored == original
+
+        # Snapshot endpoint serves frames with nosniff and maps command errors to 502.
+        from backend import printer_gateway
+        from backend.printers.base import PrinterCommandError
+
+        monkeypatch.setattr(
+            printer_gateway,
+            "fetch_printer_camera_snapshot",
+            lambda *a, **k: CameraFrame(content=b"\xff\xd8\xff\xd9", content_type="image/jpeg"),
+        )
+        snap = client.get("/api/operator/printers/p-cam/camera/snapshot", headers=headers)
+        assert snap.status_code == 200
+        assert snap.headers["x-content-type-options"] == "nosniff"
+        assert snap.content == b"\xff\xd8\xff\xd9"
+
+        def raise_command_error(*a, **k):
+            raise PrinterCommandError("camera snap rejected (400)")
+
+        monkeypatch.setattr(printer_gateway, "fetch_printer_camera_snapshot", raise_command_error)
+        failed = client.get("/api/operator/printers/p-cam/camera/snapshot", headers=headers)
+        assert failed.status_code == 502

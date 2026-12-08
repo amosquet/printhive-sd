@@ -24,6 +24,7 @@ from backend.printers.base import (
     clamp_progress,
     dig,
     fetch_camera_url,
+    normalize_camera_content_type,
     normalize_command,
     require_str,
     sanitize_filename,
@@ -323,13 +324,8 @@ class PrusaLinkAdapter(BasePrinterAdapter):
         response = self._request("GET", "/api/v1/cameras/snap", allow_statuses=(204, 404))
         if response.status_code in (204, 404) or not response.content:
             return None
-        content_type = (
-            response.headers.get("content-type") or "image/jpeg"
-        ).split(";", 1)[0].strip().lower()
-        return CameraFrame(
-            content=response.content,
-            content_type=content_type if content_type.startswith("image/") else "image/jpeg",
-        )
+        content_type = normalize_camera_content_type(response.headers.get("content-type"))
+        return CameraFrame(content=response.content, content_type=content_type)
 
     def upload_gcode(
         self,

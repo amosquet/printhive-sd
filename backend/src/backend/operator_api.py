@@ -1504,9 +1504,17 @@ def update_printer_camera(
 
     db_url, auth_token = _database_config(request)
     now_iso = _utc_iso()
-    redacted = redact_url_credentials(camera_url)
     with open_db(db_url, auth_token=auth_token) as db:
         _require_printer(db, printer_id)
+        row = db.execute(
+            "SELECT camera_stream_url FROM printers WHERE id = ?",
+            (printer_id,),
+        ).fetchone()
+        existing_url = row[0] if row is not None and isinstance(row[0], str) else None
+        if existing_url and camera_url is not None and camera_url == redact_url_credentials(existing_url):
+            # The UI pre-fills the redacted URL; keep the stored credentials.
+            camera_url = existing_url
+        redacted = redact_url_credentials(camera_url)
         db.execute(
             """UPDATE printers
                SET camera_stream_url = ?, version = version + 1, updated_at = ?
@@ -1534,7 +1542,12 @@ def printer_camera_snapshot(
     _: Annotated[dict[str, Any], Depends(current_operator)],
 ) -> Response:
     from .printer_gateway import fetch_printer_camera_snapshot
-    from .printers import PrinterAuthError, PrinterConfigError, PrinterUnavailableError
+    from .printers import (
+        PrinterAuthError,
+        PrinterCommandError,
+        PrinterConfigError,
+        PrinterUnavailableError,
+    )
 
     db_url, auth_token = _database_config(request)
     with open_db(db_url, auth_token=auth_token) as db:
@@ -1543,14 +1556,14 @@ def printer_camera_snapshot(
         frame = fetch_printer_camera_snapshot(printer_id, db_url, auth_token=auth_token)
     except PrinterConfigError as error:
         raise HTTPException(422, str(error)) from error
-    except (PrinterAuthError, PrinterUnavailableError) as error:
+    except (PrinterAuthError, PrinterUnavailableError, PrinterCommandError) as error:
         raise HTTPException(502, str(error)) from error
     if frame is None:
         return Response(status_code=204)
     return Response(
         content=frame.content,
         media_type=frame.content_type,
-        headers={"Cache-Control": "no-store"},
+        headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
     )
 
 
