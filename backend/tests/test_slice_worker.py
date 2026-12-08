@@ -410,6 +410,12 @@ def test_main_cli_validation_and_commands(turso_local_db, tmp_path, monkeypatch,
     assert process_one(turso_local_db, "prusa-mk4", slicer=_fixture_slicer) == UUID(
         req_id
     )
+    with open_db(turso_local_db) as db:
+        db.execute(
+            "UPDATE print_submissions SET approval_status = 'approved' WHERE id = ?",
+            (req_id,),
+        )
+        db.commit()
     now = datetime.now(UTC) + timedelta(seconds=1)
     start = (now - timedelta(minutes=1)).isoformat()
     end = (now + timedelta(days=1)).isoformat()

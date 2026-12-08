@@ -72,7 +72,8 @@ export async function initApprovalsPage() {
   let materials: MaterialOption[] = [];
   let selectedId: string | null = new URLSearchParams(window.location.search).get("id");
   let selectedPartIndex = 0;
-  let drafts = new Map<string, PartDraft>();
+  const drafts = new Map<string, PartDraft>();
+  const noteDrafts = new Map<string, string>();
   const fileCache = new Map<string, File>();
   let preview: PrintPreview | null = null;
   let busy = false;
@@ -300,6 +301,14 @@ export async function initApprovalsPage() {
     return preview;
   }
 
+  function syncActionButtons() {
+    const sub = activeSubmission();
+    const isApproved = sub?.approval_status === "approved";
+    const locked = !sub || isApproved || busy;
+    approveBtn.disabled = locked;
+    rejectOpenBtn.disabled = locked;
+  }
+
   async function loadPartIntoWorkbench(sub: ApprovalSubmission, part: ApprovalPart) {
     let draft = drafts.get(part.id);
     if (!draft) {
@@ -328,8 +337,7 @@ export async function initApprovalsPage() {
     ]) {
       ctrl.disabled = isApproved;
     }
-    approveBtn.disabled = isApproved || busy;
-    rejectOpenBtn.disabled = isApproved || busy;
+    syncActionButtons();
 
     ensurePreview();
     syncPreviewFromDraft(part, draft);
@@ -382,7 +390,7 @@ export async function initApprovalsPage() {
       notesEl.hidden = true;
     }
 
-    modNote.value = sub.operator_note ?? "";
+    modNote.value = noteDrafts.get(sub.id) ?? sub.operator_note ?? "";
 
     if (sub.parts.length > 1) {
       partSelectorEl.hidden = false;
@@ -453,11 +461,16 @@ export async function initApprovalsPage() {
     document.querySelector<HTMLElement>("#count-approved")!.textContent = String(counts.approved ?? 0);
     document.querySelector<HTMLElement>("#count-rejected")!.textContent = String(counts.rejected ?? 0);
 
+    for (const sub of submissions) {
+      if (sub.approval_status === "approved") {
+        noteDrafts.delete(sub.id);
+        for (const part of sub.parts) drafts.delete(part.id);
+      }
+    }
     if (!submissions.some((s) => s.id === selectedId)) {
       selectedId = submissions[0]?.id ?? null;
       selectedPartIndex = 0;
     }
-    drafts = new Map();
     renderList();
     await renderSelectedSubmission();
   }
@@ -470,6 +483,11 @@ export async function initApprovalsPage() {
     mutator(draft);
     syncPreviewFromDraft(part, draft);
   }
+
+  modNote.addEventListener("input", () => {
+    const sub = activeSubmission();
+    if (sub) noteDrafts.set(sub.id, modNote.value);
+  });
 
   modMaterial.addEventListener("change", () => {
     const matName = modMaterial.value;
@@ -577,12 +595,15 @@ export async function initApprovalsPage() {
           parts: partMods,
         }),
       });
+      noteDrafts.delete(sub.id);
+      for (const part of sub.parts) drafts.delete(part.id);
       feedbackEl.textContent = "Added to print queue.";
       await refreshList();
     } catch (err) {
       feedbackEl.textContent = err instanceof Error ? err.message : "Approval failed.";
     } finally {
       busy = false;
+      syncActionButtons();
     }
   });
 
@@ -629,11 +650,16 @@ export async function initApprovalsPage() {
       rejectError.hidden = false;
     } finally {
       busy = false;
+      syncActionButtons();
     }
   });
 
   window.addEventListener("printhive:approvals-updated", () => {
-    if (currentFilter === "pending" && !busy) {
+    const sub = activeSubmission();
+    const hasUnsavedEdits =
+      sub !== null &&
+      (anyPartModified(sub) || modNote.value.trim() !== (sub.operator_note ?? "").trim());
+    if (currentFilter === "pending" && !busy && !hasUnsavedEdits) {
       void refreshList();
     }
   });
