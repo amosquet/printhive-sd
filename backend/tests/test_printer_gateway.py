@@ -921,3 +921,59 @@ def test_edge_tunnel_camera_rejects_svg_from_relay(tmp_path: Path) -> None:
         fetch_printer_camera_snapshot(
             "cam-edge-svg", db_url, http_transport=httpx.MockTransport(handler)
         )
+
+
+def test_dispatch_pending_commands_claims_rows_atomically(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each command row is claimed (status 'sending') before it is sent."""
+    from backend import printer_gateway
+
+    db_url = _setup_db(tmp_path)
+    _seed_printer(db_url, "p-claim")
+    upsert_connection_spec(
+        PrinterConnectionSpec(
+            printer_id="p-claim",
+            provider="prusa_link",
+            transport="direct",
+            config={"base_url": "http://prusa.local"},
+            credentials={"api_key": "k"},
+        ),
+        db_url,
+    )
+    with open_db(db_url) as db:
+        db.execute(
+            """INSERT INTO printer_commands
+               (id, printer_id, batch_id, command_type, status, idempotency_key, payload, created_at)
+               VALUES ('cmd-a', 'p-claim', NULL, 'pause', 'pending', 'idem-a', '{}', '2026-12-07T00:00:01Z')"""
+        )
+
+    statuses_at_send: list[str] = []
+
+    def fake_dispatch_command(printer_id, command_type, payload, db_url, auth_token=None, **kwargs):
+        with open_db(db_url) as db:
+            row = db.execute(
+                "SELECT status FROM printer_commands WHERE id = 'cmd-a'"
+            ).fetchone()
+            statuses_at_send.append(row[0])
+
+    monkeypatch.setattr(printer_gateway, "dispatch_command", fake_dispatch_command)
+    results = dispatch_pending_commands("p-claim", db_url)
+    assert statuses_at_send == ["sending"]
+    assert results[0]["status"] == "acknowledged"
+
+    # A row already claimed by a concurrent caller is skipped entirely.
+    with open_db(db_url) as db:
+        db.execute(
+            """INSERT INTO printer_commands
+               (id, printer_id, batch_id, command_type, status, idempotency_key, payload, created_at)
+               VALUES ('cmd-b', 'p-claim', NULL, 'pause', 'sending', 'idem-b', '{}', '2026-12-07T00:00:02Z')"""
+        )
+    sent_b = []
+
+    def spy_dispatch_command(printer_id, command_type, payload, db_url, auth_token=None, **kwargs):
+        sent_b.append(command_type)
+
+    monkeypatch.setattr(printer_gateway, "dispatch_command", spy_dispatch_command)
+    assert dispatch_pending_commands("p-claim", db_url) == []
+    assert sent_b == []

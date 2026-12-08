@@ -314,12 +314,21 @@ def validate_camera_url(url: str) -> str:
     trimmed = url.strip()
     if not trimmed or _CONTROL_CHAR_RE.search(trimmed):
         raise PrinterConfigError("Camera URL is invalid.")
-    parsed = urlparse(trimmed)
-    if parsed.scheme.lower() not in _ALLOWED_CAMERA_SCHEMES or not parsed.netloc:
-        raise PrinterConfigError(
-            "Camera URL must use http://, https://, rtsp://, or rtsps://."
-        )
-    return trimmed
+    try:
+        parsed = urlparse(trimmed)
+        if (
+            parsed.scheme.lower() in _ALLOWED_CAMERA_SCHEMES
+            and parsed.netloc
+            and parsed.hostname
+            and not any(char.isspace() for char in trimmed)
+        ):
+            _ = parsed.port  # raises ValueError for invalid or out-of-range ports
+            return trimmed
+    except ValueError:
+        pass
+    raise PrinterConfigError(
+        "Camera URL must use http://, https://, rtsp://, or rtsps:// with a valid host and port."
+    )
 
 
 def redact_url_credentials(url: str | None) -> str | None:
@@ -332,7 +341,12 @@ def redact_url_credentials(url: str | None) -> str | None:
     host = parsed.hostname or ""
     if ":" in host and not host.startswith("["):
         host = f"[{host}]"
-    port = f":{parsed.port}" if parsed.port is not None else ""
+    try:
+        port = f":{parsed.port}" if parsed.port is not None else ""
+    except ValueError:
+        # Port present but out of range (e.g. :99999); keep the raw text.
+        raw_port = parsed.netloc.rsplit("@", 1)[-1].rsplit(":", 1)[-1]
+        port = f":{raw_port}" if raw_port.isdigit() else ""
     user = parsed.username or ""
     netloc = f"{user}:***@{host}{port}"
     return urlunparse(parsed._replace(netloc=netloc))

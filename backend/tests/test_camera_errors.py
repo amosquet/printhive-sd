@@ -274,3 +274,24 @@ def test_refresh_printer_handles_adapter_construction_config_error(tmp_path, mon
         ).fetchone()
         assert row[0] == 0
         assert row[1] == "available"
+
+
+def test_validate_camera_url_rejects_invalid_port_and_whitespace():
+    from backend.printers.base import validate_camera_url
+
+    assert validate_camera_url("rtsp://user:pw@cam.local:8554/stream") == "rtsp://user:pw@cam.local:8554/stream"
+    with pytest.raises(PrinterConfigError):
+        validate_camera_url("rtsp://user:pw@cam.local:99999/stream")
+    with pytest.raises(PrinterConfigError):
+        validate_camera_url("rtsp://user:pw@cam.local:abc/stream")
+    with pytest.raises(PrinterConfigError):
+        validate_camera_url("http://cam.local/ snap.jpg")
+    with pytest.raises(PrinterConfigError):
+        validate_camera_url("ftp://cam.local/stream")
+
+
+def test_redact_url_credentials_survives_invalid_port_without_crash():
+    from backend.printers.base import redact_url_credentials
+
+    # redact_url_credentials accesses parsed.port; invalid ports must not crash it.
+    assert redact_url_credentials("rtsp://user:pw@cam.local:99999/s") == "rtsp://user:***@cam.local:99999/s"

@@ -598,6 +598,15 @@ def dispatch_pending_commands(
 
     results: list[dict[str, Any]] = []
     for cmd_id, batch_id, command_type, raw_payload in rows:
+        # Atomically claim the row so concurrent dispatch-pending calls do not
+        # send the same command twice.
+        with open_db(db_url, auth_token=auth_token) as db:
+            claimed = db.execute(
+                "UPDATE printer_commands SET status = 'sending' WHERE id = ? AND status = 'pending'",
+                (cmd_id,),
+            )
+            if claimed.rowcount != 1:
+                continue
         payload = _parse_json_dict(raw_payload)
         if (
             command_type in ("dispatch", "start", "start_next")

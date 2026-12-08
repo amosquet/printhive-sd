@@ -427,3 +427,34 @@ def test_klipper_rtsp_webcam_stream_url_uses_rtsp_capture(monkeypatch) -> None:
         frame = a.fetch_camera_snapshot()
     assert frame is not None
     assert captured == ["rtsp://cam.local:8554/live"]
+
+
+def test_klipper_webcam_http_downgrade_does_not_send_auth_headers() -> None:
+    """An http:// webcam URL on an https:// printer must not receive X-Api-Key."""
+    seen_headers: list[dict[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_headers.append(dict(request.headers))
+        if request.url.path == "/server/webcams/list":
+            return httpx.Response(
+                200,
+                json={
+                    "result": {
+                        "webcams": [
+                            {"name": "cam", "enabled": True, "snapshot_url": "http://voron.local:7125/webcam/"}
+                        ]
+                    }
+                },
+            )
+        return httpx.Response(200, content=b"\xff\xd8\xff\xd9", headers={"content-type": "image/jpeg"})
+
+    spec = PrinterConnectionSpec(
+        printer_id="klipper-https",
+        provider="klipper",
+        config={"base_url": "https://voron.local:7125", "auth_type": "api_key"},
+        credentials={"api_key": "moon-secret"},
+    )
+    with KlipperAdapter.from_spec(spec, transport=httpx.MockTransport(handler)) as a:
+        frame = a.fetch_camera_snapshot()
+    assert frame is not None
+    assert seen_headers[-1].get("x-api-key") is None

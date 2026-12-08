@@ -264,7 +264,8 @@ class KlipperAdapter(BasePrinterAdapter):
             webcams = dig(payload, "result", "webcam")
         if not isinstance(webcams, list):
             return None
-        base_netloc = urlparse(self.base_url).netloc
+        base_parsed = urlparse(self.base_url)
+        base_origin = (base_parsed.scheme.lower(), base_parsed.netloc.lower())
         for cam in webcams:
             if not isinstance(cam, dict) or cam.get("enabled") is False:
                 continue
@@ -272,7 +273,11 @@ class KlipperAdapter(BasePrinterAdapter):
             if not isinstance(raw_url, str) or not raw_url.strip():
                 continue
             resolved = urljoin(f"{self.base_url}/", raw_url.strip())
-            same_origin = urlparse(resolved).netloc == base_netloc
+            resolved_parsed = urlparse(resolved)
+            same_origin = (
+                resolved_parsed.scheme.lower(),
+                resolved_parsed.netloc.lower(),
+            ) == base_origin
             return fetch_camera_url(
                 resolved,
                 headers=self._headers if same_origin else None,
