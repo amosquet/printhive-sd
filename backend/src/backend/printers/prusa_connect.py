@@ -140,9 +140,7 @@ class PrusaConnectAdapter(BasePrinterAdapter):
             raise PrinterConfigError(f"Unsupported auth_type: {auth_type!r}")
         self._auth_type = normalized_auth
 
-        self._base_url = base_url.strip().rstrip("/")
-        if not self._base_url:
-            raise PrinterConfigError("base_url must not be empty.")
+        self._base_url = validate_http_url(base_url.strip().rstrip("/"), "Prusa Connect base_url")
         self._token_url = token_url.strip() or _DEFAULT_TOKEN_URL
         self._api_prefix = _normalize_api_prefix(api_prefix)
         self._camera_url = camera_url
@@ -210,7 +208,6 @@ class PrusaConnectAdapter(BasePrinterAdapter):
         else:
             raise PrinterConfigError("token_url must be a non-empty string.")
 
-        base_url = validate_http_url(base_url, "base_url")
         api_prefix = _normalize_api_prefix(config.get("api_prefix"))
 
         raw_timeout = config.get("timeout_s")
@@ -439,9 +436,6 @@ class PrusaConnectAdapter(BasePrinterAdapter):
         content_type = (
             response.headers.get("content-type") or "image/jpeg"
         ).split(";", 1)[0].strip().lower()
-        if "json" not in content_type:
-            normalized = normalize_camera_content_type(content_type)
-            return CameraFrame(content=response.content, content_type=normalized)
         if "json" in content_type:
             payload = _parse_json_dict(response, allow_empty=True)
             snap_url = _first_str(payload.get("url"), payload.get("snapshot_url"))
@@ -451,7 +445,9 @@ class PrusaConnectAdapter(BasePrinterAdapter):
                     timeout_s=self._timeout_s,
                     transport=self._transport,
                 )
-        return None
+            return None
+        normalized = normalize_camera_content_type(content_type)
+        return CameraFrame(content=response.content, content_type=normalized)
 
     def upload_gcode(
         self,

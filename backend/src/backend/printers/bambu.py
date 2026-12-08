@@ -623,10 +623,24 @@ def _non_empty_str(value: Any) -> str | None:
     return None
 
 
+def _check_no_control_chars(value: str, field: str) -> None:
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
+        raise PrinterConfigError(f"Bambu {field} must not contain control characters.")
+
+
+def _clean_upload_dir(upload_dir: str) -> str:
+    cleaned_dir = upload_dir.strip().strip("/")
+    _check_no_control_chars(cleaned_dir, "upload_dir")
+    parts = [part for part in cleaned_dir.split("/") if part]
+    if any(part in (".", "..") for part in parts):
+        raise PrinterConfigError("Bambu upload_dir must not contain traversal segments.")
+    return "/".join(parts)
+
+
 def _normalize_remote_path(upload_dir: str, filename: str) -> str:
     safe_name = sanitize_filename(filename)
-    cleaned_dir = upload_dir.strip().strip("/")
-    return f"/{cleaned_dir}/{safe_name}" if cleaned_dir else f"/{safe_name}"
+    normalized_dir = _clean_upload_dir(upload_dir)
+    return f"/{normalized_dir}/{safe_name}" if normalized_dir else f"/{safe_name}"
 
 
 def _build_start_command(
@@ -743,6 +757,7 @@ class BambuAdapter(BasePrinterAdapter):
         mqtt_port = _parse_port(spec.config.get("mqtt_port"), 8883, "Bambu mqtt_port")
         ftps_port = _parse_port(spec.config.get("ftps_port"), 990, "Bambu ftps_port")
         upload_dir = _non_empty_str(spec.config.get("upload_dir")) or "/cache"
+        _clean_upload_dir(upload_dir)
         use_ams = bool(spec.config.get("use_ams", False))
         bed_leveling = bool(spec.config.get("bed_leveling", True))
         timeout_s = _parse_timeout(spec.config.get("timeout_s"), 10.0)
@@ -988,6 +1003,7 @@ class BambuAdapter(BasePrinterAdapter):
                 parts = [p for p in raw_target.split("/") if p]
                 if any(p in (".", "..") for p in parts) or not parts:
                     raise PrinterCommandError("Invalid remote_path.")
+                _check_no_control_chars(raw_target, "remote_path")
                 target_path = "/" + "/".join(parts)
             else:
                 target_path = _normalize_remote_path(self._upload_dir, raw_target)

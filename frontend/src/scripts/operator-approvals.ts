@@ -341,8 +341,9 @@ export async function initApprovalsPage() {
   function syncActionButtons() {
     const sub = activeSubmission();
     const isApproved = sub?.approval_status === "approved";
-    approveBtn.disabled = !sub || isApproved || busy;
-    rejectOpenBtn.disabled = approveBtn.disabled;
+    const locked = !sub || isApproved || busy;
+    approveBtn.disabled = locked;
+    rejectOpenBtn.disabled = locked;
     dispatchBtn.disabled = !isApproved || busy || printers.length === 0;
   }
 
@@ -511,6 +512,12 @@ export async function initApprovalsPage() {
     document.querySelector<HTMLElement>("#count-approved")!.textContent = String(counts.approved ?? 0);
     document.querySelector<HTMLElement>("#count-rejected")!.textContent = String(counts.rejected ?? 0);
 
+    for (const sub of submissions) {
+      if (sub.approval_status === "approved") {
+        noteDrafts.delete(sub.id);
+        for (const part of sub.parts) drafts.delete(part.id);
+      }
+    }
     if (!submissions.some((s) => s.id === selectedId)) {
       selectedId = submissions[0]?.id ?? null;
       selectedPartIndex = 0;
@@ -639,6 +646,8 @@ export async function initApprovalsPage() {
           parts: partMods,
         }),
       });
+      noteDrafts.delete(sub.id);
+      for (const part of sub.parts) drafts.delete(part.id);
       currentFilter = "approved";
       selectedId = sub.id;
       document.querySelectorAll<HTMLButtonElement>(".filter-tab").forEach((t) => {
@@ -729,7 +738,11 @@ export async function initApprovalsPage() {
   });
 
   window.addEventListener("printhive:approvals-updated", () => {
-    if (currentFilter === "pending" && !busy) {
+    const sub = activeSubmission();
+    const hasUnsavedEdits =
+      sub !== null &&
+      (anyPartModified(sub) || modNote.value.trim() !== (sub.operator_note ?? "").trim());
+    if (currentFilter === "pending" && !busy && !hasUnsavedEdits) {
       void refreshList();
     }
   });

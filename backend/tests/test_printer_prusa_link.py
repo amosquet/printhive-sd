@@ -505,3 +505,21 @@ def test_prusa_link_camera_snapshot_and_override() -> None:
                 credentials={"api_key": "secret-key"},
             )
         )
+
+
+def test_upload_and_start_paths_percent_encode_special_chars() -> None:
+    calls: list[tuple[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append((request.method, request.url.raw_path.decode("ascii")))
+        return httpx.Response(201, json={})
+
+    with PrusaLinkAdapter.from_spec(
+        _make_spec(config={"storage": "sdcard"}), transport=httpx.MockTransport(handler)
+    ) as adapter:
+        result = adapter.upload_gcode("part #1?.gcode", b"G28\n", start_print=False)
+        adapter.send_command("start", {"remote_path": "/sdcard/my file #2.gcode"})
+
+    assert calls[0] == ("PUT", "/api/v1/files/sdcard/part%20%231%3F.gcode")
+    assert calls[1] == ("POST", "/api/v1/files/sdcard/my%20file%20%232.gcode")
+    assert result.remote_path == "/sdcard/part #1?.gcode"

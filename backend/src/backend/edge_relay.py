@@ -15,6 +15,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field
 
+from .db import open_db
 from .printer_gateway import load_connection_spec
 from .printers import (
     PrinterAuthError,
@@ -23,6 +24,7 @@ from .printers import (
     PrinterConnectionSpec,
     PrinterUnavailableError,
     build_adapter,
+    fetch_camera_url,
 )
 
 app = FastAPI(title="PrintHive edge relay")
@@ -205,13 +207,23 @@ def relay_upload(printer_id: str, body: RelayUploadRequest) -> dict[str, Any]:
     dependencies=[Depends(_require_bearer_auth)],
 )
 def relay_camera_snapshot(printer_id: str) -> Response:
-    """Fetch a single camera frame from a printer via its direct adapter."""
+    """Fetch a single camera frame locally from ``printers.camera_stream_url`` or the printer adapter."""
     spec = _load_enabled_spec(printer_id)
-    adapter = build_adapter(spec)
-    try:
-        frame = adapter.fetch_camera_snapshot()
-    finally:
-        adapter.close()
+    db_url, auth_token = _db_config()
+    with open_db(db_url, auth_token=auth_token) as db:
+        row = db.execute(
+            "SELECT camera_stream_url FROM printers WHERE id = ?",
+            (printer_id,),
+        ).fetchone()
+    camera_url = (row[0] or "").strip() if row and isinstance(row[0], str) else ""
+    if camera_url:
+        frame = fetch_camera_url(camera_url)
+    else:
+        adapter = build_adapter(spec)
+        try:
+            frame = adapter.fetch_camera_snapshot()
+        finally:
+            adapter.close()
     if frame is None:
         return Response(status_code=204)
     from .printers.base import ALLOWED_CAMERA_CONTENT_TYPES

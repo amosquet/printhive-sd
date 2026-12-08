@@ -16,16 +16,12 @@ const submission = {
   })),
 };
 
-const approve = mock(async (_body: unknown) => { throw new Error("Temporary approval failure"); });
-mock.module("../src/scripts/operator-api", () => ({
-  api: async (url: string, request?: RequestInit) => {
-    if (url.endsWith("/approve")) return approve(request?.body);
-    if (url.endsWith("/printers")) return { printers: [] };
-    return { submissions: [submission] };
-  },
-  apiModelBlob: async () => new Blob(["mock model"]),
-  formatTime: () => "",
-}));
+const approve = mock((_body: unknown) => {
+  return new Response(JSON.stringify({ detail: "Temporary approval failure" }), {
+    status: 500,
+    headers: { "content-type": "application/json" },
+  });
+});
 mock.module("../src/scripts/print-preview", () => ({
   PrintPreview: class { update() {} },
 }));
@@ -54,14 +50,24 @@ test("part and note drafts survive navigation and polling, and approval can be r
   };
   const partButtons = ["0", "1"].map((partIdx) => Object.assign(new Control(), { dataset: { partIdx } }));
   get("#part-selector").querySelectorAll = () => partButtons;
-  const windowMock = Object.assign(new Control(), { location: { search: "" } });
+  const windowMock = Object.assign(new Control(), {
+    location: { search: "", hostname: "localhost", assign() {} },
+  });
   const originalWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
   const originalDocument = Object.getOwnPropertyDescriptor(globalThis, "document");
+  const originalFetch = globalThis.fetch;
   Object.defineProperty(globalThis, "window", { configurable: true, value: windowMock });
   Object.defineProperty(globalThis, "document", {
     configurable: true,
-    value: { querySelector: get, querySelectorAll: () => [], createElement: () => new Control() },
+    value: { cookie: "", querySelector: get, querySelectorAll: () => [], createElement: () => new Control() },
   });
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    if (url.endsWith("/approve")) return approve(init?.body);
+    if (url.endsWith("/printers")) return Response.json({ printers: [] });
+    if (url.includes("/models/")) return new Response("mock model", { status: 200 });
+    return Response.json({ submissions: [submission] });
+  }) as unknown as typeof fetch;
   try {
     const { initApprovalsPage } = await import("../src/scripts/operator-approvals");
     await initApprovalsPage();
@@ -89,6 +95,7 @@ test("part and note drafts survive navigation and polling, and approval can be r
     expect(body.parts.map((part: { copies: number }) => part.copies)).toEqual([3, 1]);
     expect(body.operator_note).toBe("Check the overhang");
   } finally {
+    globalThis.fetch = originalFetch;
     if (originalWindow) Object.defineProperty(globalThis, "window", originalWindow);
     else Reflect.deleteProperty(globalThis, "window");
     if (originalDocument) Object.defineProperty(globalThis, "document", originalDocument);

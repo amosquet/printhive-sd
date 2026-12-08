@@ -55,6 +55,7 @@ import OperatorLayout from "../../layouts/OperatorLayout.astro";
 		import { api, apiBlob, formatTime, idempotencyKey } from "../../scripts/operator-api";
 		import { escapeHtml as escape, printerProgressPercent, printerStateLabel } from "../../scripts/operator-ui";
 		import { estReadyLabel, secondsAgo } from "../../scripts/operator-format";
+		import { buildPrinterPayload, cameraBadgeFor } from "../../scripts/printer-form";
 
 		const PROVIDER_LABELS: Record<string, string> = {
 			prusa_link: "PrusaLink",
@@ -80,61 +81,12 @@ import OperatorLayout from "../../layouts/OperatorLayout.astro";
 			event.preventDefault();
 			if (addError) addError.textContent = "";
 			const fd = new FormData(form);
-			const provider = String(fd.get("provider") ?? "prusa_link");
-			const transport = String(fd.get("transport") ?? "direct");
-			const config: Record<string, unknown> = {};
-			const credentials: Record<string, unknown> = {};
-			let effectiveProvider = provider;
-			let effectiveTransport = transport;
-			if (provider === "prusa_link" || provider === "klipper") {
-				const baseUrl = String(fd.get("base_url") ?? "").trim();
-				const apiKey = String(fd.get("api_key") ?? "").trim();
-				if (baseUrl) config.base_url = baseUrl;
-				config.auth_type = apiKey ? "api_key" : (provider === "klipper" ? "none" : "api_key");
-				if (apiKey) credentials.api_key = apiKey;
-			} else if (provider === "prusa_connect") {
-				const connectPrinterId = String(fd.get("connect_printer_id") ?? "").trim();
-				const clientId = String(fd.get("client_id") ?? "").trim();
-				const clientSecret = String(fd.get("client_secret") ?? "").trim();
-				if (connectPrinterId) config.connect_printer_id = connectPrinterId;
-				if (clientId) credentials.client_id = clientId;
-				if (clientSecret) credentials.client_secret = clientSecret;
-			} else if (provider === "bambu") {
-				const host = String(fd.get("host") ?? "").trim();
-				const serial = String(fd.get("serial") ?? "").trim();
-				const accessCode = String(fd.get("access_code") ?? "").trim();
-				config.mode = "lan";
-				if (host) config.host = host;
-				if (serial) config.serial = serial;
-				if (accessCode) credentials.access_code = accessCode;
-			} else if (provider === "bambu_cloud") {
-				effectiveProvider = "bambu";
-				effectiveTransport = "direct";
-				const region = String(fd.get("cloud_region") ?? "us").trim() || "us";
-				const serial = String(fd.get("cloud_serial") ?? "").trim();
-				const uid = String(fd.get("cloud_uid") ?? "").trim();
-				const accessToken = String(fd.get("cloud_access_token") ?? "").trim();
-				config.mode = "cloud";
-				config.region = region;
-				if (serial) config.serial = serial;
-				if (uid) credentials.uid = uid;
-				if (accessToken) credentials.access_token = accessToken;
-			}
-			const rawId = String(fd.get("id") ?? "").trim();
-			const cameraUrl = String(fd.get("camera_stream_url") ?? "").trim();
 			const submitBtn = document.querySelector<HTMLButtonElement>("#add-printer-submit");
 			if (submitBtn) submitBtn.disabled = true;
 			try {
 				await api("/api/operator/printers", {
 					method: "POST",
-					body: JSON.stringify({
-						id: rawId || null,
-						display_name: String(fd.get("display_name") ?? "").trim(),
-						manufacturer: String(fd.get("manufacturer") ?? "").trim(),
-						model_key: String(fd.get("model_key") ?? "custom").trim() || "custom",
-						camera_stream_url: cameraUrl || null,
-						connection: { provider: effectiveProvider, transport: effectiveTransport, config, credentials, enabled: true },
-					}),
+					body: JSON.stringify(buildPrinterPayload(fd)),
 				});
 				location.reload();
 			} catch (error) {
@@ -165,27 +117,24 @@ import OperatorLayout from "../../layouts/OperatorLayout.astro";
 					badge.textContent = "● LIVE";
 					badge.classList.remove("offline");
 					if (prev) URL.revokeObjectURL(prev);
-				} else if (status === 204) {
-					img.hidden = true;
-					empty.hidden = false;
-					empty.textContent = "No camera feed configured";
-					badge.textContent = "NO FEED";
-					badge.classList.add("offline");
 				} else {
-					badge.textContent = "OFFLINE";
-					badge.classList.add("offline");
-					if (img.hidden) {
+					const state = cameraBadgeFor(status, blob?.size ?? 0, !img.hidden);
+					if (state.emptyText !== null) {
 						empty.hidden = false;
-						empty.textContent = "Camera unreachable";
+						empty.textContent = state.emptyText;
 					}
+					if (status === 204) img.hidden = true;
+					badge.textContent = state.text;
+					badge.classList.toggle("offline", state.offline);
 				}
 			} catch {
-				badge.textContent = "OFFLINE";
-				badge.classList.add("offline");
-				if (img.hidden) {
+				const state = cameraBadgeFor(null, 0, !img.hidden);
+				if (state.emptyText !== null) {
 					empty.hidden = false;
-					empty.textContent = "Camera unreachable";
+					empty.textContent = state.emptyText;
 				}
+				badge.textContent = state.text;
+				badge.classList.add("offline");
 			}
 		}
 

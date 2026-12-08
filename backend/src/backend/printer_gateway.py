@@ -174,10 +174,8 @@ class EdgeTunnelAdapter(BasePrinterAdapter):
         )
         if resp.status_code == 204 or not resp.content:
             return None
-        return CameraFrame(
-            content=resp.content,
-            content_type=normalize_camera_content_type(resp.headers.get("content-type")),
-        )
+        content_type = normalize_camera_content_type(resp.headers.get("content-type"))
+        return CameraFrame(content=resp.content, content_type=content_type)
 
     def send_command(
         self, command_type: str, payload: dict[str, Any] | None = None
@@ -246,7 +244,8 @@ def redact_connection_spec(spec: PrinterConnectionSpec) -> dict[str, Any]:
         "transport": spec.transport,
         "config": {
             key: redact_url_credentials(value)
-            if key == "camera_url" and isinstance(value, str) else value
+            if key == "camera_url" and isinstance(value, str)
+            else value
             for key, value in spec.config.items()
         },
         "enabled": spec.enabled,
@@ -264,24 +263,31 @@ def upsert_connection_spec(
 ) -> PrinterConnectionSpec:
     """Validate and insert or update a ``PrinterConnectionSpec`` row."""
     merged = spec
-    if preserve_credentials and not spec.credentials:
+    if preserve_credentials:
         existing = load_connection_spec(
             spec.printer_id,
             db_url,
             auth_token=auth_token,
             include_disabled=True,
         )
-        if existing is not None and existing.provider == spec.provider:
+        if existing is not None:
             config = dict(spec.config)
             old_camera = existing.config.get("camera_url")
-            if isinstance(old_camera, str) and config.get("camera_url") == redact_url_credentials(old_camera):
+            if isinstance(old_camera, str) and config.get(
+                "camera_url"
+            ) == redact_url_credentials(old_camera):
                 config["camera_url"] = old_camera
+            credentials = (
+                dict(existing.credentials)
+                if not spec.credentials and existing.provider == spec.provider
+                else spec.credentials
+            )
             merged = PrinterConnectionSpec(
                 printer_id=spec.printer_id,
                 provider=spec.provider,
                 transport=spec.transport,
                 config=config,
-                credentials=dict(existing.credentials),
+                credentials=credentials,
                 enabled=spec.enabled,
             )
 
@@ -385,17 +391,22 @@ def fetch_printer_camera_snapshot(
     ftps_transport: BambuFtpsTransport | None = None,
     camera_transport: BambuCameraTransport | None = None,
 ) -> CameraFrame | None:
-    """Fetch a single camera frame from ``printers.camera_stream_url`` or the printer adapter."""
+    """Fetch a single camera frame from ``printers.camera_stream_url`` or the printer adapter.
+
+    For ``edge_tunnel`` connections the frame is always routed through the edge
+    relay adapter so the cloud backend never dials private LAN camera addresses
+    directly.
+    """
+    spec = load_connection_spec(printer_id, db_url, auth_token=auth_token)
     with open_db(db_url, auth_token=auth_token) as db:
         row = db.execute(
             "SELECT camera_stream_url FROM printers WHERE id = ?",
             (printer_id,),
         ).fetchone()
     camera_url = (row[0] or "").strip() if row and isinstance(row[0], str) else ""
-    if camera_url:
+    if camera_url and (spec is None or spec.transport != "edge_tunnel"):
         return fetch_camera_url(camera_url, transport=http_transport)
 
-    spec = load_connection_spec(printer_id, db_url, auth_token=auth_token)
     if spec is None:
         return None
     adapter = _adapter_from_spec(
@@ -425,15 +436,16 @@ def refresh_printer(
     if spec is None:
         return None
 
-    adapter = _adapter_from_spec(
-        spec,
-        http_transport=http_transport,
-        mqtt_transport=mqtt_transport,
-        ftps_transport=ftps_transport,
-    )
+    adapter: PrinterAdapter | None = None
     try:
+        adapter = _adapter_from_spec(
+            spec,
+            http_transport=http_transport,
+            mqtt_transport=mqtt_transport,
+            ftps_transport=ftps_transport,
+        )
         telemetry = adapter.fetch_telemetry()
-    except (PrinterAuthError, PrinterUnavailableError) as exc:
+    except PrinterError as exc:
         logger.warning("Printer %s telemetry refresh failed: %s", printer_id, exc)
         now = _utc_iso()
         with open_db(db_url, auth_token=auth_token) as db:
@@ -443,7 +455,8 @@ def refresh_printer(
             )
         return None
     finally:
-        adapter.close()
+        if adapter is not None:
+            adapter.close()
 
     now = _utc_iso()
     with open_db(db_url, auth_token=auth_token) as db:
@@ -578,7 +591,8 @@ def dispatch_pending_commands(
     """Flush pending ``printer_commands`` rows for ``printer_id`` to its adapter."""
     with open_db(db_url, auth_token=auth_token) as db:
         rows = db.execute(
-            APPROVED_BATCHES_CTE + """
+            APPROVED_BATCHES_CTE
+            + """
             SELECT id, batch_id, command_type, payload
             FROM printer_commands
             WHERE printer_id = ? AND status = 'pending'
@@ -592,6 +606,15 @@ def dispatch_pending_commands(
 
     results: list[dict[str, Any]] = []
     for cmd_id, batch_id, command_type, raw_payload in rows:
+        # Atomically claim the row so concurrent dispatch-pending calls do not
+        # send the same command twice.
+        with open_db(db_url, auth_token=auth_token) as db:
+            claimed = db.execute(
+                "UPDATE printer_commands SET status = 'sending' WHERE id = ? AND status = 'pending'",
+                (cmd_id,),
+            )
+            if claimed.rowcount != 1:
+                continue
         payload = _parse_json_dict(raw_payload)
         if (
             str(command_type or "").strip().lower() in ("dispatch", "start", "start_next")

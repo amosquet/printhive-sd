@@ -12,6 +12,7 @@ from .bambu import (
     BambuMqttTransport,
 )
 from .base import (
+    ALLOWED_CAMERA_CONTENT_TYPES,
     VALID_PROVIDERS,
     VALID_TRANSPORTS,
     BasePrinterAdapter,
@@ -75,6 +76,7 @@ def validate_connection_spec(spec: PrinterConnectionSpec) -> None:
 
 
 __all__ = [
+    "ALLOWED_CAMERA_CONTENT_TYPES",
     "VALID_PROVIDERS",
     "VALID_TRANSPORTS",
     "BambuAdapter",

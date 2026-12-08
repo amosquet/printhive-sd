@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import binascii
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 
@@ -119,8 +120,10 @@ class PrusaLinkAdapter(BasePrinterAdapter):
         transport: httpx.BaseTransport | None = None,
     ) -> PrusaLinkAdapter:
         """Build a ``PrusaLinkAdapter`` from a ``PrinterConnectionSpec``."""
-        base_url = require_str(spec.config, "base_url", "PrusaLink base_url").rstrip("/")
-        base_url = validate_http_url(base_url, "base_url")
+        base_url = validate_http_url(
+            require_str(spec.config, "base_url", "PrusaLink base_url").rstrip("/"),
+            "PrusaLink base_url",
+        )
 
         raw_auth = spec.config.get("auth_type", "api_key")
         if not isinstance(raw_auth, str):
@@ -334,9 +337,10 @@ class PrusaLinkAdapter(BasePrinterAdapter):
     ) -> UploadResult:
         """Upload a G-code file to PrusaLink storage via ``PUT /api/v1/files/{storage}/{name}``."""
         safe_name = sanitize_filename(filename)
+        encoded_name = quote(safe_name, safe="")
         response = self._request(
             "PUT",
-            f"/api/v1/files/{self._storage}/{safe_name}",
+            f"/api/v1/files/{self._storage}/{encoded_name}",
             content=gcode,
             headers={
                 "Content-Type": "application/octet-stream",
@@ -371,7 +375,8 @@ class PrusaLinkAdapter(BasePrinterAdapter):
                 rel_path = raw_path.strip().lstrip("/").removeprefix(f"{self._storage}/")
                 if not rel_path or any(part in (".", "..") for part in rel_path.split("/")):
                     raise PrinterCommandError("Invalid remote_path for start command.")
-                self._request("POST", f"/api/v1/files/{self._storage}/{rel_path}")
+                encoded_path = "/".join(quote(part, safe="") for part in rel_path.split("/"))
+                self._request("POST", f"/api/v1/files/{self._storage}/{encoded_path}")
                 return
 
             raise PrinterCommandError(

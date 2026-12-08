@@ -131,10 +131,14 @@ def test_upload_slice_and_schedule(turso_local_db, member_sign_in):
     short_shift = [
         StaffShift(now - timedelta(seconds=1), now + timedelta(seconds=duration))
     ]
-    eligible = eligibility(turso_local_db, "prusa-mk4", long_shift, now=now, policy=policy)
-    assert eligible == ()
+    # Pending submissions must not enter scheduling before operator approval.
+    assert eligibility(turso_local_db, "prusa-mk4", long_shift, now=now, policy=policy) == ()
     with open_db(turso_local_db) as db:
-        db.execute("UPDATE print_submissions SET approval_status = 'approved' WHERE id = ?", (str(request_id),))
+        db.execute(
+            "UPDATE print_submissions SET approval_status = 'approved' WHERE id = ?",
+            (str(request_id),),
+        )
+        db.commit()
     eligible = eligibility(turso_local_db, "prusa-mk4", long_shift, now=now, policy=policy)
     assert [job.job_id for job in eligible] == [str(request_id)]
     assert eligible[0].duration_s == pytest.approx(duration)
