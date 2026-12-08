@@ -5,7 +5,7 @@ from __future__ import annotations
 import base64
 import ssl
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Self
 
 import pytest
 
@@ -675,3 +675,241 @@ def test_bambu_cloud_login_without_token_or_login_type_raises_auth_error() -> No
         pytest.raises(PrinterAuthError, match="accessToken"),
     ):
         cloud.login("user@example.com", "pw")
+
+
+def test_upload_dir_traversal_is_rejected() -> None:
+    """Path traversal segments in upload_dir are rejected at config and upload time."""
+    from backend.printers.bambu import _normalize_remote_path
+
+    with pytest.raises(PrinterConfigError):
+        _normalize_remote_path("/cache/../etc", "benchy.gcode")
+    with pytest.raises(PrinterConfigError):
+        _normalize_remote_path("./cache", "benchy.gcode")
+    with pytest.raises(PrinterConfigError):
+        _make_adapter(
+            config={
+                "host": "192.168.1.50",
+                "serial": "01S00A123456789",
+                "upload_dir": "/cache/../etc",
+            }
+        )
+
+
+def test_bambu_camera_snapshot_rtsps_and_camera_url(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """RTSPS mode builds a percent-encoded rtsps:// URL and delegates to capture_rtsp_snapshot."""
+    import backend.printers.bambu as bambu_mod
+    from backend.printers.base import CameraFrame
+
+    rtsp_calls: list[tuple[str, float]] = []
+
+    def fake_capture_rtsp(url: str, *, timeout_s: float = 8.0) -> CameraFrame:
+        rtsp_calls.append((url, timeout_s))
+        return CameraFrame(content=b"\xff\xd8\xff\xe0RTSPS", content_type="image/jpeg")
+
+    monkeypatch.setattr(bambu_mod, "capture_rtsp_snapshot", fake_capture_rtsp)
+
+    spec = PrinterConnectionSpec(
+        printer_id="bambu-rtsps-1",
+        provider="bambu",
+        config={
+            "host": "192.168.1.50",
+            "serial": "01P00A0001",
+            "camera_protocol": "rtsps",
+            "timeout_s": 12.5,
+        },
+        credentials={"username": "user@name", "access_code": "pass:word/1%"},
+    )
+    with BambuAdapter.from_spec(spec) as adapter:
+        frame = adapter.fetch_camera_snapshot()
+        assert frame is not None
+        assert frame.content == b"\xff\xd8\xff\xe0RTSPS"
+
+    assert rtsp_calls == [
+        ("rtsps://user%40name:pass%3Aword%2F1%25@192.168.1.50:322/streaming/live/1", 12.5)
+    ]
+
+    custom_port_spec = PrinterConnectionSpec(
+        printer_id="bambu-rtsps-2",
+        provider="bambu",
+        config={
+            "host": "192.168.1.50",
+            "serial": "01P00A0001",
+            "camera_protocol": "rtsps",
+            "camera_port": 10322,
+        },
+        credentials={"access_code": "12345678"},
+    )
+    with BambuAdapter.from_spec(custom_port_spec) as adapter:
+        adapter.fetch_camera_snapshot()
+
+    assert rtsp_calls[-1] == (
+        "rtsps://bblp:12345678@192.168.1.50:10322/streaming/live/1",
+        10.0,
+    )
+
+    url_calls: list[tuple[str, float]] = []
+
+    def fake_fetch_camera_url(url: str, *, timeout_s: float = 8.0, **_kwargs: Any) -> CameraFrame:
+        url_calls.append((url, timeout_s))
+        return CameraFrame(content=b"\xff\xd8\xff\xe0HTTP", content_type="image/jpeg")
+
+    monkeypatch.setattr(bambu_mod, "fetch_camera_url", fake_fetch_camera_url)
+    override_spec = PrinterConnectionSpec(
+        printer_id="bambu-cam-url",
+        provider="bambu",
+        config={
+            "host": "192.168.1.50",
+            "serial": "01P00A0001",
+            "camera_protocol": "rtsps",
+            "camera_url": "http://192.168.1.60/snap.jpg",
+        },
+        credentials={"access_code": "12345678"},
+    )
+    with BambuAdapter.from_spec(override_spec) as adapter:
+        frame = adapter.fetch_camera_snapshot()
+        assert frame is not None
+        assert frame.content == b"\xff\xd8\xff\xe0HTTP"
+    assert url_calls == [("http://192.168.1.60/snap.jpg", 10.0)]
+
+
+def test_bambu_lan_camera_transport_capture_frame(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """BambuLanCameraTransport validates auth packet, frame size, JPEG SOI header, and socket errors."""
+    import socket as socket_mod
+    import struct
+
+    from backend.printers.bambu import BambuLanCameraTransport
+
+    class FakeTlsSocket:
+        def __init__(self, chunks: list[bytes]) -> None:
+            self._chunks = list(chunks)
+            self.sent = bytearray()
+            self.timeout: float | None = None
+
+        def __enter__(self) -> Self:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+        def settimeout(self, timeout: float) -> None:
+            self.timeout = timeout
+
+        def sendall(self, data: bytes) -> None:
+            self.sent.extend(data)
+
+        def recv(self, bufsize: int) -> bytes:
+            if self._chunks:
+                chunk = self._chunks.pop(0)
+                if len(chunk) > bufsize:
+                    self._chunks.insert(0, chunk[bufsize:])
+                    return chunk[:bufsize]
+                return chunk
+            return b""
+
+    class FakeRawSocket:
+        def __enter__(self) -> Self:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+    def _install_fake_sockets(
+        chunks: list[bytes], *, connect_error: Exception | None = None
+    ) -> list[FakeTlsSocket]:
+        created_tls: list[FakeTlsSocket] = []
+
+        class FakeCtx:
+            def wrap_socket(self, _raw: object, *, server_hostname: str) -> FakeTlsSocket:
+                assert server_hostname == "192.168.1.50"
+                tls = FakeTlsSocket(chunks)
+                created_tls.append(tls)
+                return tls
+
+        def fake_create_connection(addr: tuple[str, int], timeout: float) -> FakeRawSocket:
+            assert addr == ("192.168.1.50", 6000)
+            assert timeout == 7.5
+            if connect_error is not None:
+                raise connect_error
+            return FakeRawSocket()
+
+        monkeypatch.setattr("backend.printers.bambu._build_ssl_context", lambda _v: FakeCtx())
+        monkeypatch.setattr(socket_mod, "create_connection", fake_create_connection)
+        return created_tls
+
+    transport = BambuLanCameraTransport()
+
+    # 1. Valid JPEG delivered across split recv() chunks.
+    jpeg_bytes = b"\xff\xd8\xff\xe0BAMBU_JPEG\xff\xd9"
+    header = struct.pack("<IIII", len(jpeg_bytes), 0, 0, 0)
+    tls_list = _install_fake_sockets([header[:6], header[6:] + jpeg_bytes[:4], jpeg_bytes[4:]])
+    frame = transport.capture_frame(
+        host="192.168.1.50",
+        port=6000,
+        username="bblp",
+        password="secret",
+        tls_verify=False,
+        timeout_s=7.5,
+    )
+    assert frame is not None
+    assert frame.content == jpeg_bytes
+    assert frame.content_type == "image/jpeg"
+    assert tls_list[0].timeout == 7.5
+    sent = bytes(tls_list[0].sent)
+    assert len(sent) == 80
+    assert struct.unpack("<IIII", sent[:16]) == (0x40, 0x3000, 0, 0)
+    assert sent[16:48] == b"bblp".ljust(32, b"\x00")
+    assert sent[48:80] == b"secret".ljust(32, b"\x00")
+
+    # 2. Frame size zero or > 5 MiB is rejected.
+    for bad_size in (0, 5 * 1024 * 1024 + 1):
+        _install_fake_sockets([struct.pack("<IIII", bad_size, 0, 0, 0)])
+        with pytest.raises(PrinterUnavailableError, match="Invalid Bambu camera frame size"):
+            transport.capture_frame(
+                host="192.168.1.50",
+                port=6000,
+                username="bblp",
+                password="secret",
+                tls_verify=False,
+                timeout_s=7.5,
+            )
+
+    # 3. Non-JPEG payload header is rejected.
+    bad_payload = b"PNG\r\n\x1a\n"
+    _install_fake_sockets([struct.pack("<IIII", len(bad_payload), 0, 0, 0), bad_payload])
+    with pytest.raises(PrinterUnavailableError, match="not a valid JPEG"):
+        transport.capture_frame(
+            host="192.168.1.50",
+            port=6000,
+            username="bblp",
+            password="secret",
+            tls_verify=False,
+            timeout_s=7.5,
+        )
+
+    # 4. Truncated stream (EOF mid-frame) raises PrinterUnavailableError.
+    _install_fake_sockets([struct.pack("<IIII", 100, 0, 0, 0), b"\xff\xd8short"])
+    with pytest.raises(PrinterUnavailableError, match="closed unexpectedly"):
+        transport.capture_frame(
+            host="192.168.1.50",
+            port=6000,
+            username="bblp",
+            password="secret",
+            tls_verify=False,
+            timeout_s=7.5,
+        )
+
+    # 5. Socket / SSL failure is mapped to PrinterUnavailableError.
+    _install_fake_sockets([], connect_error=ssl.SSLError("handshake failed"))
+    with pytest.raises(PrinterUnavailableError, match="Failed to read Bambu camera"):
+        transport.capture_frame(
+            host="192.168.1.50",
+            port=6000,
+            username="bblp",
+            password="secret",
+            tls_verify=False,
+            timeout_s=7.5,
+        )

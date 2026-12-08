@@ -263,26 +263,31 @@ def upsert_connection_spec(
 ) -> PrinterConnectionSpec:
     """Validate and insert or update a ``PrinterConnectionSpec`` row."""
     merged = spec
-    if preserve_credentials and not spec.credentials:
+    if preserve_credentials:
         existing = load_connection_spec(
             spec.printer_id,
             db_url,
             auth_token=auth_token,
             include_disabled=True,
         )
-        if existing is not None and existing.provider == spec.provider:
+        if existing is not None:
             config = dict(spec.config)
             old_camera = existing.config.get("camera_url")
-            if isinstance(old_camera, str) and config.get("camera_url") == redact_url_credentials(
-                old_camera
-            ):
+            if isinstance(old_camera, str) and config.get(
+                "camera_url"
+            ) == redact_url_credentials(old_camera):
                 config["camera_url"] = old_camera
+            credentials = (
+                dict(existing.credentials)
+                if not spec.credentials and existing.provider == spec.provider
+                else spec.credentials
+            )
             merged = PrinterConnectionSpec(
                 printer_id=spec.printer_id,
                 provider=spec.provider,
                 transport=spec.transport,
                 config=config,
-                credentials=dict(existing.credentials),
+                credentials=credentials,
                 enabled=spec.enabled,
             )
 

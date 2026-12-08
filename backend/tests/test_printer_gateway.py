@@ -977,3 +977,64 @@ def test_dispatch_pending_commands_claims_rows_atomically(
     monkeypatch.setattr(printer_gateway, "dispatch_command", spy_dispatch_command)
     assert dispatch_pending_commands("p-claim", db_url) == []
     assert sent_b == []
+
+
+def test_upsert_connection_spec_preserves_redacted_camera_url_when_rotating_credentials(
+    tmp_path: Path,
+) -> None:
+    """Rotating connection credentials with preserve_credentials=True must not clobber camera_url."""
+    db_url = _setup_db(tmp_path)
+    _seed_printer(db_url, "p-cam-rot")
+
+    upsert_connection_spec(
+        PrinterConnectionSpec(
+            printer_id="p-cam-rot",
+            provider="prusa_link",
+            transport="direct",
+            config={
+                "base_url": "http://192.168.1.50",
+                "camera_url": "rtsp://cam:real-secret@192.168.1.50:554/stream",
+            },
+            credentials={"api_key": "old-key"},
+        ),
+        db_url,
+    )
+
+    rotated = upsert_connection_spec(
+        PrinterConnectionSpec(
+            printer_id="p-cam-rot",
+            provider="prusa_link",
+            transport="direct",
+            config={
+                "base_url": "http://192.168.1.51",
+                "camera_url": "rtsp://cam:***@192.168.1.50:554/stream",
+            },
+            credentials={"api_key": "new-key"},
+        ),
+        db_url,
+        preserve_credentials=True,
+    )
+    assert rotated.credentials == {"api_key": "new-key"}
+    assert rotated.config["camera_url"] == "rtsp://cam:real-secret@192.168.1.50:554/stream"
+
+    loaded = load_connection_spec("p-cam-rot", db_url)
+    assert loaded is not None
+    assert loaded.credentials == {"api_key": "new-key"}
+    assert loaded.config["camera_url"] == "rtsp://cam:real-secret@192.168.1.50:554/stream"
+
+    updated_cam = upsert_connection_spec(
+        PrinterConnectionSpec(
+            printer_id="p-cam-rot",
+            provider="prusa_link",
+            transport="direct",
+            config={
+                "base_url": "http://192.168.1.51",
+                "camera_url": "rtsp://cam:updated-secret@192.168.1.50:554/stream",
+            },
+            credentials={},
+        ),
+        db_url,
+        preserve_credentials=True,
+    )
+    assert updated_cam.credentials == {"api_key": "new-key"}
+    assert updated_cam.config["camera_url"] == "rtsp://cam:updated-secret@192.168.1.50:554/stream"

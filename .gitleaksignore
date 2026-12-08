@@ -1,0 +1,2 @@
+# False positive on commit 434f011: local variable auth_token=auth_token passed to load_connection_spec
+434f011f1ed2ddec4f47ad3f994e81a03f48b6ab:backend/src/backend/operator_api.py:generic-api-key:1196
