@@ -30,6 +30,7 @@ from .base import (
     Telemetry,
     UploadResult,
     fetch_camera_url,
+    normalize_camera_content_type,
     redact_url_credentials,
     validate_camera_url,
 )
@@ -101,6 +102,7 @@ __all__ = [
     "UploadResult",
     "build_adapter",
     "fetch_camera_url",
+    "normalize_camera_content_type",
     "redact_url_credentials",
     "validate_camera_url",
     "validate_connection_spec",

@@ -348,6 +348,19 @@ def extract_mjpeg_frame(
     return None
 
 
+#: Camera content types that are safe to serve inline. SVG and other active
+#: content types are rejected to prevent script execution in the API origin.
+ALLOWED_CAMERA_CONTENT_TYPES = ("image/jpeg", "image/png", "image/webp", "image/gif")
+
+
+def normalize_camera_content_type(content_type: str | None) -> str:
+    """Return a safe raster image content type, rejecting SVG and other active types."""
+    normalized = (content_type or "image/jpeg").split(";", 1)[0].strip().lower()
+    if normalized not in ALLOWED_CAMERA_CONTENT_TYPES:
+        raise PrinterUnavailableError(f"Unexpected camera content-type: {normalized!r}.")
+    return normalized
+
+
 def fetch_http_snapshot(
     url: str,
     *,
@@ -390,10 +403,7 @@ def fetch_http_snapshot(
                 if not frame:
                     return None
                 return CameraFrame(content=frame, content_type="image/jpeg")
-            if not content_type.startswith("image/"):
-                raise PrinterUnavailableError(
-                    f"Unexpected camera content-type: {content_type!r}."
-                )
+            content_type = normalize_camera_content_type(content_type)
             buf = bytearray()
             for chunk in resp.iter_bytes():
                 buf.extend(chunk)

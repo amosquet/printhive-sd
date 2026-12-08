@@ -28,6 +28,7 @@ from backend.printers.base import (
     dig,
     fetch_camera_url,
     fetch_http_snapshot,
+    normalize_camera_content_type,
     normalize_command,
     require_str,
     sanitize_filename,
@@ -438,8 +439,9 @@ class PrusaConnectAdapter(BasePrinterAdapter):
         content_type = (
             response.headers.get("content-type") or "image/jpeg"
         ).split(";", 1)[0].strip().lower()
-        if content_type.startswith("image/"):
-            return CameraFrame(content=response.content, content_type=content_type)
+        if "json" not in content_type:
+            normalized = normalize_camera_content_type(content_type)
+            return CameraFrame(content=response.content, content_type=normalized)
         if "json" in content_type:
             payload = _parse_json_dict(response, allow_empty=True)
             snap_url = _first_str(payload.get("url"), payload.get("snapshot_url"))

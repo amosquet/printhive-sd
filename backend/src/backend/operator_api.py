@@ -1541,10 +1541,17 @@ def printer_camera_snapshot(
         raise HTTPException(502, str(error)) from error
     if frame is None:
         return Response(status_code=204)
+    from .printers.base import ALLOWED_CAMERA_CONTENT_TYPES
+
+    safe_type = (
+        frame.content_type
+        if frame.content_type in ALLOWED_CAMERA_CONTENT_TYPES
+        else "application/octet-stream"
+    )
     return Response(
         content=frame.content,
-        media_type=frame.content_type,
-        headers={"Cache-Control": "no-store"},
+        media_type=safe_type,
+        headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
     )
 
 

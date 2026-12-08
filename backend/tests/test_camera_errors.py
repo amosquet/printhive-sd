@@ -36,3 +36,26 @@ def test_http_camera_error_does_not_echo_camera_credentials():
 
     with pytest.raises(PrinterUnavailableError, match=r"^Camera endpoint unreachable\.$"):
         fetch_http_snapshot(url, transport=httpx.MockTransport(fail))
+
+
+def test_normalize_camera_content_type_rejects_svg_and_active_types():
+    from backend.printers.base import normalize_camera_content_type
+
+    with pytest.raises(PrinterUnavailableError):
+        normalize_camera_content_type("image/svg+xml")
+    with pytest.raises(PrinterUnavailableError):
+        normalize_camera_content_type("text/html")
+    assert normalize_camera_content_type("IMAGE/JPEG; charset=binary") == "image/jpeg"
+    assert normalize_camera_content_type(None) == "image/jpeg"
+
+
+def test_fetch_http_snapshot_rejects_svg_content_type():
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            content=b"<svg xmlns='http://www.w3.org/2000/svg'><script>alert(1)</script></svg>",
+            headers={"content-type": "image/svg+xml"},
+        )
+
+    with pytest.raises(PrinterUnavailableError, match="Unexpected camera content-type"):
+        fetch_http_snapshot("http://cam.local/snap", transport=httpx.MockTransport(handler))
