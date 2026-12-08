@@ -1,7 +1,15 @@
 import { api, apiModelBlob, formatTime } from "./operator-api";
 import { escapeHtml } from "./operator-ui";
 import { PrintPreview } from "./print-preview";
-import { PROFILES, previewColor, type ModelUnits } from "./print-settings";
+import {
+  PROFILES,
+  RANDOM_COLOR,
+  applySwatchAppearance,
+  formatColorLabel,
+  isRandomColor,
+  previewColor,
+  type ModelUnits,
+} from "./print-settings";
 import { estimateFilament } from "./filament-estimate";
 
 interface SliceSummary {
@@ -212,7 +220,7 @@ export async function initApprovalsPage() {
     const mat = materials.find((m) => m.name.toLowerCase() === materialName.toLowerCase());
     const colors = mat?.colors ?? [];
     const names = new Set(colors.map((c) => c.name.toLowerCase()));
-    if (selectedColor && !names.has(selectedColor.toLowerCase())) {
+    if (selectedColor && !names.has(selectedColor.toLowerCase()) && !isRandomColor(selectedColor)) {
       const opt = document.createElement("option");
       opt.value = selectedColor;
       opt.textContent = selectedColor;
@@ -221,10 +229,16 @@ export async function initApprovalsPage() {
     for (const c of colors) {
       const opt = document.createElement("option");
       opt.value = c.name;
-      opt.textContent = c.name;
+      opt.textContent = formatColorLabel(c.name);
       modColor.appendChild(opt);
     }
-    modColor.value = selectedColor;
+    if (!names.has(RANDOM_COLOR)) {
+      const opt = document.createElement("option");
+      opt.value = RANDOM_COLOR;
+      opt.textContent = formatColorLabel(RANDOM_COLOR);
+      modColor.appendChild(opt);
+    }
+    modColor.value = isRandomColor(selectedColor) ? RANDOM_COLOR : selectedColor;
   }
 
   function getProfile(profileId: PartDraft["profile"]) {
@@ -264,8 +278,8 @@ export async function initApprovalsPage() {
 
     const hex = resolveHexColor(draft.material, draft.color);
     const swatch = document.querySelector<HTMLElement>("#summary-color-swatch")!;
-    swatch.style.backgroundColor = hex;
-    document.querySelector<HTMLElement>("#summary-color-name")!.textContent = draft.color;
+    applySwatchAppearance(swatch, draft.color, hex);
+    document.querySelector<HTMLElement>("#summary-color-name")!.textContent = formatColorLabel(draft.color);
     document.querySelector<HTMLElement>("#summary-copies")!.textContent =
       `${draft.copies} ${draft.copies === 1 ? "copy" : "copies"}`;
 

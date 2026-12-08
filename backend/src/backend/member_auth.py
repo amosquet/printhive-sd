@@ -5,14 +5,13 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import html
 import json
 import logging
 import os
 import re
 import secrets
-import smtplib
 from datetime import UTC, datetime, timedelta
-from email.message import EmailMessage
 from typing import Annotated, Any, Literal
 from urllib.parse import quote, urlencode, urlparse
 from uuid import uuid4
@@ -32,6 +31,7 @@ from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from .db import open_db
+from .email_service import send_email
 from .operator_api import (
     CSRF_COOKIE,
     SESSION_COOKIE,
@@ -402,34 +402,28 @@ def get_current_member(
 def _send_member_link_email(
     to_email: str, subject: str, body: str, link_url: str
 ) -> None:
-    smtp_host = (os.environ.get("SMTP_HOST") or "").strip()
-    smtp_from = (os.environ.get("SMTP_FROM") or "").strip()
-    if not smtp_host or not smtp_from:
-        LOG.warning(
-            "SMTP not configured; sign-in link for %s: %s", to_email, link_url
+    escaped_link = html.escape(link_url, quote=True)
+    html_body = (
+        "<div>"
+        + "".join(
+            f"<p>{html.escape(line)}</p>"
+            for line in body.splitlines()
+            if line.strip() and line.strip() != link_url
         )
-        return
-    secure = os.environ.get("SMTP_SECURE", "true").lower() != "false"
-    port = int(os.environ.get("SMTP_PORT") or (465 if secure else 1025))
-    username = (os.environ.get("SMTP_USERNAME") or "").strip()
-    password = os.environ.get("SMTP_PASSWORD") or ""
-
-    msg = EmailMessage()
-    msg["From"] = smtp_from
-    msg["To"] = to_email
-    msg["Subject"] = subject
-    msg.set_content(body)
-
-    if secure:
-        with smtplib.SMTP_SSL(smtp_host, port, timeout=15) as client:
-            if username:
-                client.login(username, password)
-            client.send_message(msg)
-    else:
-        with smtplib.SMTP(smtp_host, port, timeout=15) as client:
-            if username:
-                client.login(username, password)
-            client.send_message(msg)
+        + f'<p><a href="{escaped_link}">{html.escape(link_url)}</a></p>'
+        + "</div>"
+    )
+    if not send_email(
+        to_email=to_email,
+        subject=subject,
+        text_body=body,
+        html_body=html_body,
+    ):
+        LOG.warning(
+            "Email sending not configured; sign-in link for %s: %s",
+            to_email,
+            link_url,
+        )
 
 
 class HiveLinkRequest(BaseModel):

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
@@ -273,3 +274,211 @@ def test_materials_and_colors_crud_and_defaults(settings_db):
             ).status_code
             == 400
         )
+
+
+def test_material_filament_profile_api_and_slice_invalidation(settings_db):
+    with TestClient(create_app()) as client:
+        public = client.get("/api/materials")
+        assert public.status_code == 200
+        body = public.json()
+        assert "pla" in body["filament_presets"]
+        pla = next(m for m in body["materials"] if m["name"] == "PLA")
+        assert pla["filament_profile"]["bed_type"] == "Hot Plate"
+        assert pla["filament_profile"]["bed_temp_c"] == 60
+        assert pla["filament_profile_customized"] is False
+
+        valid_payload = {
+            "preset": "pla",
+            "bed_type": "Textured PEI Plate",
+            "nozzle_temp_c": 215,
+            "nozzle_temp_initial_c": 225,
+            "bed_temp_c": 65,
+            "bed_temp_initial_c": 65,
+            "fan_min_speed": 70,
+            "fan_max_speed": 100,
+            "max_volumetric_speed": 14.0,
+            "flow_ratio": 0.99,
+        }
+
+        assert (
+            client.put(
+                f"/api/materials/{pla['id']}/filament-profile",
+                json=valid_payload,
+            ).status_code
+            == 401
+        )
+
+        headers = _login_operator(client)
+
+        bad_bed = client.put(
+            f"/api/materials/{pla['id']}/filament-profile",
+            json={**valid_payload, "bed_type": "Glass"},
+            headers=headers,
+        )
+        assert bad_bed.status_code == 422
+
+        bad_fans = client.put(
+            f"/api/materials/{pla['id']}/filament-profile",
+            json={**valid_payload, "fan_min_speed": 90, "fan_max_speed": 50},
+            headers=headers,
+        )
+        assert bad_fans.status_code == 422
+
+        # Seed one queued part_slice and one printing part_slice for PLA.
+        now_iso = _utc_iso()
+        queued_sub = str(uuid4())
+        printing_sub = str(uuid4())
+        queued_part = str(uuid4())
+        printing_part = str(uuid4())
+        queued_slice = str(uuid4())
+        printing_slice = str(uuid4())
+        with open_db(settings_db) as db:
+            for sub_id, status in ((queued_sub, "queued"), (printing_sub, "printing")):
+                db.execute(
+                    """INSERT INTO print_submissions
+                           (id, title, email, notes, request_hash, status, approval_status, created_at, updated_at)
+                       VALUES (?, 'Sub', 'student@purdue.edu', '', ?, ?, 'approved', ?, ?)""",
+                    (sub_id, f"hash-{sub_id}", status, now_iso, now_iso),
+                )
+            for part_id, sub_id, lifecycle in (
+                (queued_part, queued_sub, "queued"),
+                (printing_part, printing_sub, "printing"),
+            ):
+                db.execute(
+                    """INSERT INTO print_submission_parts
+                           (id, submission_id, position, filename, file_size_bytes, file_sha256,
+                            model, profile, material, color, supports, units, scale_percent,
+                            copies, mirror, rotation, lifecycle_status, created_at)
+                       VALUES (?, ?, 0, 'part.stl', 10, 'abc', X'00', 'standard', 'PLA', 'black',
+                               'operator', 'mm', 100, 1, 0, '[1,0,0,0,1,0,0,0,1]', ?, ?)""",
+                    (part_id, sub_id, lifecycle, now_iso),
+                )
+            for slice_id, part_id in (
+                (queued_slice, queued_part),
+                (printing_slice, printing_part),
+            ):
+                db.execute(
+                    """INSERT INTO part_slices
+                           (id, part_id, printer_model_key, status, gcode, gcode_sha256, created_at, updated_at)
+                       VALUES (?, ?, 'prusa-core-one+', 'completed', X'4731', 'deadbeef', ?, ?)""",
+                    (slice_id, part_id, now_iso, now_iso),
+                )
+
+        updated = client.put(
+            f"/api/materials/{pla['id']}/filament-profile",
+            json=valid_payload,
+            headers=headers,
+        )
+        assert updated.status_code == 200
+        updated_pla = updated.json()["material"]
+        assert updated_pla["filament_profile"] == valid_payload
+        assert updated_pla["filament_profile_customized"] is True
+
+        with open_db(settings_db) as db:
+            q_row = db.execute(
+                "SELECT status, gcode FROM part_slices WHERE id = ?", (queued_slice,)
+            ).fetchone()
+            p_row = db.execute(
+                "SELECT status, gcode FROM part_slices WHERE id = ?", (printing_slice,)
+            ).fetchone()
+            assert q_row[0] == "pending"
+            assert q_row[1] is None
+            assert p_row[0] == "completed"
+            assert p_row[1] is not None
+
+
+def test_import_filament_profile_endpoint_orca_prusa_and_random_color(settings_db):
+    from backend.operator_settings import resolve_color_code
+
+    assert resolve_color_code("random") == "#94a3b8"
+    assert resolve_color_code("Random") == "#94a3b8"
+
+    with TestClient(create_app()) as client:
+        mats = client.get("/api/materials").json()["materials"]
+        pla = next(m for m in mats if m["name"] == "PLA")
+
+        orca_json = json.dumps(
+            {
+                "type": "filament",
+                "filament_type": ["PLA"],
+                "bed_type": ["Textured PEI Plate"],
+                "textured_plate_temp": ["64"],
+                "textured_plate_temp_initial_layer": ["68"],
+                "nozzle_temperature": ["212"],
+                "nozzle_temperature_initial_layer": ["222"],
+                "fan_min_speed": ["80"],
+                "fan_max_speed": ["100"],
+                "filament_max_volumetric_speed": ["16"],
+                "filament_flow_ratio": ["0.99"],
+            }
+        )
+        assert (
+            client.post(
+                f"/api/materials/{pla['id']}/filament-profile/import",
+                json={"profile_json": orca_json},
+            ).status_code
+            == 401
+        )
+
+        headers = _login_operator(client)
+
+        res_orca = client.post(
+            f"/api/materials/{pla['id']}/filament-profile/import",
+            json={"profile_json": orca_json},
+            headers=headers,
+        )
+        assert res_orca.status_code == 200, res_orca.text
+        body_orca = res_orca.json()
+        assert body_orca["imported_from"] == "orca"
+        assert body_orca["material"]["filament_profile"]["bed_type"] == "Textured PEI Plate"
+        assert body_orca["material"]["filament_profile"]["bed_temp_c"] == 64
+
+        res_prusa = client.post(
+            f"/api/materials/{pla['id']}/filament-profile/import",
+            json={
+                "profile_json": {
+                    "filament_type": "PLA",
+                    "temperature": 218,
+                    "first_layer_temperature": 228,
+                    "bed_temperature": 62,
+                    "first_layer_bed_temperature": 65,
+                    "min_fan_speed": 90,
+                    "max_fan_speed": 100,
+                    "filament_max_volumetric_speed": 14,
+                    "extrusion_multiplier": 0.97,
+                }
+            },
+            headers=headers,
+        )
+        assert res_prusa.status_code == 200, res_prusa.text
+        body_prusa = res_prusa.json()
+        assert body_prusa["imported_from"] == "prusa"
+        assert body_prusa["material"]["filament_profile"]["nozzle_temp_c"] == 218
+        assert body_prusa["material"]["filament_profile"]["flow_ratio"] == 0.97
+
+        bad_json = client.post(
+            f"/api/materials/{pla['id']}/filament-profile/import",
+            json={"profile_json": "{not valid json"},
+            headers=headers,
+        )
+        assert bad_json.status_code == 400
+
+        # Operators can set "random" as the default colour for any material (and switch back).
+        set_random = client.post(
+            f"/api/materials/{pla['id']}/colors/random/default",
+            headers=headers,
+        )
+        assert set_random.status_code == 200, set_random.text
+        pla_after = next(m for m in set_random.json()["materials"] if m["id"] == pla["id"])
+        default_colors = [c for c in pla_after["colors"] if c["is_default"]]
+        assert len(default_colors) == 1
+        assert default_colors[0]["name"] == "random"
+
+        # Calling random/default again promotes existing row without duplicating.
+        set_random_again = client.post(
+            f"/api/materials/{pla['id']}/colors/random/default",
+            headers=headers,
+        )
+        assert set_random_again.status_code == 200
+        pla_again = next(m for m in set_random_again.json()["materials"] if m["id"] == pla["id"])
+        assert sum(1 for c in pla_again["colors"] if c["name"] == "random") == 1

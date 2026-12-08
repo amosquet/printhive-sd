@@ -120,7 +120,7 @@
  "cooling_tube_length": "5",
  "cooling_tube_retraction": "91.5",
  "counterbore_hole_bridging": "none",
- "curr_bed_type": "Cool Plate",
+ "curr_bed_type": "Hot Plate",
  "default_acceleration": [
   "500"
  ],

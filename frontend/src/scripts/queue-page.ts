@@ -151,6 +151,10 @@ function esc(value: string): string {
 	return value.replace(/[&<>"']/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[ch]!);
 }
 
+export function shortPrintRef(ref: string): string {
+	return ref.split('-')[0] || ref.slice(0, 8);
+}
+
 function $(id: string): HTMLElement {
 	const el = document.getElementById(id);
 	if (!el) throw new Error(`#${id} missing`);
@@ -219,7 +223,7 @@ function myPrintMeta(print: MyPrint): string {
 	}
 }
 
-function renderMyPrintRow(print: MyPrint, selectedId: string | null): string {
+export function renderMyPrintRow(print: MyPrint, selectedId: string | null): string {
 	const badges = myPrintBadges(print).map((b) => `<span class="badge badge-${b.tone}">${esc(b.text)}</span>`).join('');
 	const classes = ['job-row', 'yours'];
 	if (print.status === 'ready' || print.status === 'picked_up') classes.push('ready');
@@ -229,7 +233,7 @@ function renderMyPrintRow(print: MyPrint, selectedId: string | null): string {
 	return `<button type="button" class="${classes.join(' ')}" data-print-ref="${esc(print.ref)}" aria-pressed="${print.ref === selectedId}">
   <div class="job-badges">${badges}</div>
   <div class="job-info">
-    <p class="job-title">${esc(print.title)} · ${esc(print.ref)}</p>
+    <p class="job-title">${esc(print.title)}</p>
     <p class="job-meta${print.status === 'ready' || print.status === 'picked_up' ? ' green' : ''}">${esc(myPrintMeta(print))}</p>
     ${renderStatusBar(print, true)}
   </div>
@@ -344,6 +348,7 @@ function renderPanelBody(print: MyPrint): string {
 </div>
 <div class="panel-actions">
   <a class="button primary" href="/submit">Submit another print</a>
+  <button type="button" class="button danger" data-action="delete-print">Delete print</button>
   <a class="button secondary" href="/">Back to queue</a>
 </div>`;
 	}
@@ -368,11 +373,12 @@ function renderPanelBody(print: MyPrint): string {
 <div class="pickup-box">
   <p class="box-title">${print.status === 'picked_up' ? 'Print picked up' : 'Where to pick up your part'}</p>
   <p>• Location: The Hive — 3D print pickup shelf${print.cubby ? `, ${esc(print.cubby)}` : ''}</p>
-  <p>• Tagged ${esc(print.ref)}${print.email ? ` (${esc(print.email)})` : ''}</p>
+  <p>• Tagged #${esc(shortPrintRef(print.ref))}${print.email ? ` · ${esc(print.email)}` : ''}</p>
   <p>• ${print.estTime && print.estTime !== '—' ? `Print time: ${esc(print.estTime)} · ` : ''}${esc(print.material)} ${esc(print.color)}</p>
 </div>
 <div class="panel-actions">
   <a class="button primary" href="/submit">Submit another print</a>
+  <button type="button" class="button danger" data-action="delete-print">Delete print</button>
   <a class="button secondary" href="/">Back to queue</a>
 </div>`;
 	}
@@ -383,6 +389,7 @@ function renderPanelBody(print: MyPrint): string {
 </div>
 <div class="panel-actions">
   <a class="button primary" href="/submit">Submit a revised print</a>
+  <button type="button" class="button danger" data-action="delete-print">Delete print</button>
   <a class="button secondary" href="/">Back to queue</a>
 </div>`;
 	}
@@ -391,10 +398,11 @@ function renderPanelBody(print: MyPrint): string {
 		return `${statusBar}
 <div class="slice-box">
   <p class="box-title">${isRejected ? 'Rejected during operator screening' : 'Print request canceled'}</p>
-  <p>${isRejected && print.rejectionMessage ? `Operator message: ${esc(print.rejectionMessage)}` : `“${esc(print.title)}” ${esc(print.ref)} was removed from the queue. Nothing was printed and no charge applies.`}</p>
+  <p>${isRejected && print.rejectionMessage ? `Operator message: ${esc(print.rejectionMessage)}` : `“${esc(print.title)}” was removed from the queue. Nothing was printed and no charge applies.`}</p>
 </div>
 <div class="panel-actions">
   <a class="button primary" href="/submit">Submit another print</a>
+  <button type="button" class="button danger" data-action="delete-print">Delete print</button>
   <a class="button secondary" href="/">Back to queue</a>
 </div>`;
 	}
@@ -405,18 +413,22 @@ function renderPanelBody(print: MyPrint): string {
   <p>Est. print time ${esc(print.estTime)} · ${esc(print.material)} ${esc(print.color)}</p>
 </div>
 <div class="panel-actions">
-  <button type="button" class="button danger" data-action="cancel-print">Cancel print request</button>
+  <button type="button" class="button danger" data-action="delete-print">Delete print</button>
   <a class="button secondary" href="/">Back to queue</a>
 </div>`;
 }
 
-function renderMyPrintPanel(print: MyPrint): string {
+export function renderMyPrintPanel(print: MyPrint): string {
 	return `<p class="panel-label">MY PRINT</p>
 <div class="panel-title-row">
-  <h2 class="panel-title">${esc(print.title)} · ${esc(print.ref)}</h2>
+  <h2 class="panel-title">${esc(print.title)}</h2>
   ${statusBadge(print)}
 </div>
-${renderPanelBody(print)}`;
+${renderPanelBody(print)}
+<div class="panel-ref-row">
+  <span class="panel-note">Request ID</span>
+  <button type="button" class="panel-ref-copy" data-copy-ref="${esc(print.ref)}" title="${esc(print.ref)}" aria-label="Copy full request ID ${esc(print.ref)}"><code>#${esc(shortPrintRef(print.ref))}</code> · Copy</button>
+</div>`;
 }
 
 function renderEmptyPanel(): string {
@@ -435,10 +447,13 @@ function renderEmptyPanel(): string {
 // ---------- live sync + state ----------
 
 let selectedRef: string | null = null;
-const demoTouched = new Set<string>();
 let cameraTimer: number | null = null;
 let cameraObjectUrl: string | null = null;
 let activeCameraRef: string | null = null;
+
+function readCookie(name: string): string {
+	return document.cookie.split('; ').find((item) => item.startsWith(`${name}=`))?.split('=').slice(1).join('=') ?? '';
+}
 
 function stopCameraFeed(revoke = true): void {
 	if (cameraTimer !== null) {
@@ -615,10 +630,6 @@ function mergeServerPrints(local: MyPrint[], server: ServerPrintRecord[]): MyPri
 	for (const srv of server) {
 		seenIds.add(srv.id);
 		const existing = localById.get(srv.id);
-		if (existing && demoTouched.has(srv.id)) {
-			merged.push(existing);
-			continue;
-		}
 		const createdMs = Date.parse(srv.created_at);
 		merged.push({
 			title: srv.title,
@@ -675,12 +686,33 @@ async function refreshFromBackend(): Promise<void> {
 	}
 }
 
-function advance(prints: MyPrint[], ref: string, patch: Partial<MyPrint>): void {
-	demoTouched.add(ref);
-	const next = prints.map((p) => (p.ref === ref ? { ...p, ...patch } : p));
-	saveMyPrints(next);
-	selectedRef = ref;
-	render(next);
+async function deletePrint(prints: MyPrint[], target: MyPrint, button: HTMLButtonElement): Promise<void> {
+	if (!window.confirm(`Delete “${target.title}”? This cannot be undone.`)) return;
+	button.disabled = true;
+	try {
+		if (UUID_RE.test(target.ref)) {
+			const csrf = readCookie('printhive_csrf');
+			const res = await fetch(`${apiBaseUrl()}/api/my-prints/${encodeURIComponent(target.ref)}`, {
+				method: 'DELETE',
+				credentials: 'include',
+				headers: csrf ? { 'X-CSRF-Token': decodeURIComponent(csrf) } : {},
+			});
+			if (!res.ok && res.status !== 404) {
+				const body = (await res.json().catch(() => ({}))) as { detail?: string };
+				alert(body.detail ?? 'Could not delete print.');
+				button.disabled = false;
+				return;
+			}
+		}
+		const next = prints.filter((p) => p.ref !== target.ref);
+		saveMyPrints(next);
+		if (selectedRef === target.ref) selectedRef = next[0]?.ref ?? null;
+		render(next, true);
+		void refreshFromBackend();
+	} catch {
+		alert('Could not reach the server to delete this print.');
+		button.disabled = false;
+	}
 }
 
 function render(prints: MyPrint[], fromClick = false): void {
@@ -731,7 +763,20 @@ function render(prints: MyPrint[], fromClick = false): void {
 		});
 	});
 	if (selected) {
-		panel.querySelector('[data-action="cancel-print"]')?.addEventListener('click', () => advance(prints, selected.ref, { status: 'canceled' }));
+		const deleteBtn = panel.querySelector<HTMLButtonElement>('[data-action="delete-print"]');
+		deleteBtn?.addEventListener('click', () => {
+			void deletePrint(prints, selected, deleteBtn);
+		});
+		const copyBtn = panel.querySelector<HTMLButtonElement>('[data-copy-ref]');
+		copyBtn?.addEventListener('click', () => {
+			const fullRef = copyBtn.dataset.copyRef ?? selected.ref;
+			void navigator.clipboard?.writeText(fullRef).then(() => {
+				copyBtn.textContent = 'Copied';
+				window.setTimeout(() => {
+					copyBtn.innerHTML = `<code>#${esc(shortPrintRef(fullRef))}</code> · Copy`;
+				}, 1500);
+			});
+		});
 	}
 	startCameraFeed(panel, selected?.status === 'printing' ? selected.ref : null);
 }

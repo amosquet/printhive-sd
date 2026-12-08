@@ -4,6 +4,7 @@ export interface PrinterConnectionPayload {
 	config: Record<string, unknown>;
 	credentials: Record<string, unknown>;
 	enabled: boolean;
+	preserve_credentials?: boolean;
 }
 
 export interface PrinterCreatePayload {
@@ -11,6 +12,17 @@ export interface PrinterCreatePayload {
 	display_name: string;
 	manufacturer: string;
 	model_key: string;
+	camera_stream_url: string | null;
+	connection: PrinterConnectionPayload;
+}
+
+export interface PrinterUpdatePayload {
+	display_name: string;
+	manufacturer: string;
+	model_key: string;
+	build_width_mm?: number;
+	build_depth_mm?: number;
+	build_height_mm?: number;
 	camera_stream_url: string | null;
 	connection: PrinterConnectionPayload;
 }
@@ -80,6 +92,52 @@ export function buildPrinterPayload(fd: FormData): PrinterCreatePayload {
 			enabled: true,
 		},
 	};
+}
+
+function optionalPositive(fd: FormData, name: string): number | undefined {
+	const raw = field(fd, name);
+	if (!raw) return undefined;
+	const parsed = Number(raw);
+	return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
+}
+
+/**
+ * Build the PATCH /api/operator/printers/{id} payload, preserving existing
+ * credentials when secret inputs are left blank during an IP or setting edit.
+ */
+export function buildPrinterUpdatePayload(fd: FormData): PrinterUpdatePayload {
+	const base = buildPrinterPayload(fd);
+	const enabled = fd.get("enabled") === null ? true : fd.get("enabled") === "on" || fd.get("enabled") === "true";
+	return {
+		display_name: base.display_name,
+		manufacturer: base.manufacturer,
+		model_key: base.model_key,
+		build_width_mm: optionalPositive(fd, "build_width_mm"),
+		build_depth_mm: optionalPositive(fd, "build_depth_mm"),
+		build_height_mm: optionalPositive(fd, "build_height_mm"),
+		camera_stream_url: base.camera_stream_url,
+		connection: {
+			...base.connection,
+			enabled,
+			preserve_credentials: true,
+		},
+	};
+}
+
+export function describePrinterEndpoint(connection?: {
+	provider?: string;
+	config?: Record<string, unknown>;
+} | null): string {
+	const cfg = connection?.config ?? {};
+	if (typeof cfg.base_url === "string" && cfg.base_url) return cfg.base_url;
+	if (typeof cfg.host === "string" && cfg.host) return cfg.host;
+	if (typeof cfg.connect_printer_id === "string" && cfg.connect_printer_id) {
+		return `Connect ${cfg.connect_printer_id}`;
+	}
+	if (cfg.mode === "cloud" && typeof cfg.serial === "string" && cfg.serial) {
+		return `Cloud (${String(cfg.region ?? "us")}) · ${cfg.serial}`;
+	}
+	return "";
 }
 
 export interface CameraBadge {

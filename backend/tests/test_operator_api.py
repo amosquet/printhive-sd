@@ -438,6 +438,13 @@ def test_clearance_flow_updates_parts_cubbies_and_dispatches_next(operator_datab
         )
         assert (
             db.execute(
+                "SELECT status, cubby FROM print_submissions WHERE id = (SELECT submission_id FROM print_submission_parts WHERE id = ?)",
+                (success_part,),
+            ).fetchone()
+            == ("queued", "B-04")
+        )
+        assert (
+            db.execute(
                 "SELECT count(*) FROM notification_outbox WHERE part_id IN (?, ?)",
                 (success_part, failed_part),
             ).fetchone()[0]

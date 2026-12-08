@@ -2,12 +2,21 @@
 
 from __future__ import annotations
 
+import json
 import re
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from .batching.slicer import (
+    FILAMENT_PRESETS,
+    VALID_BED_TYPES,
+    default_filament_profile,
+    normalize_filament_preset_key,
+    parse_filament_profile_json,
+    resolve_filament_profile,
+)
 from .db import open_db
 from .member_auth import _purdue_email
 from .operator_api import (
@@ -38,6 +47,7 @@ SWATCH_COLOR_CODES: dict[str, str] = {
     "cyan": "#06b6d4",
     "brown": "#854d0e",
     "clear": "#e2e8f0",
+    "random": "#94a3b8",
 }
 
 _DEFAULT_MATERIALS: tuple[tuple[str, bool, tuple[tuple[str, str, bool], ...]], ...] = (
@@ -128,7 +138,7 @@ def seed_material_defaults(db) -> None:
 def _list_materials_with_colors(db) -> list[dict[str, Any]]:
     materials = _dicts(
         db.execute(
-            "SELECT id, name, is_default, created_at FROM materials ORDER BY id ASC"
+            "SELECT id, name, is_default, filament_profile, created_at FROM materials ORDER BY id ASC"
         )
     )
     colors = _dicts(
@@ -165,6 +175,10 @@ def _list_materials_with_colors(db) -> list[dict[str, Any]]:
                 "is_default": bool(mat["is_default"])
                 if has_default_material
                 else idx == 0,
+                "filament_profile": resolve_filament_profile(
+                    mat["name"], mat.get("filament_profile")
+                ),
+                "filament_profile_customized": bool(mat.get("filament_profile")),
                 "colors": mat_colors,
             }
         )
@@ -208,11 +222,52 @@ class ColorInput(BaseModel):
     is_default: bool = False
 
 
+class FilamentProfileRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    preset: str = "pla"
+    bed_type: str = "Hot Plate"
+    nozzle_temp_c: int = Field(ge=150, le=350)
+    nozzle_temp_initial_c: int = Field(ge=150, le=350)
+    bed_temp_c: int = Field(ge=0, le=150)
+    bed_temp_initial_c: int = Field(ge=0, le=150)
+    fan_min_speed: int = Field(ge=0, le=100)
+    fan_max_speed: int = Field(ge=0, le=100)
+    max_volumetric_speed: float = Field(gt=0, le=100)
+    flow_ratio: float = Field(ge=0.5, le=1.5)
+
+    @field_validator("preset")
+    @classmethod
+    def _validate_preset(cls, value: str) -> str:
+        key = value.strip().lower()
+        if key not in FILAMENT_PRESETS:
+            raise ValueError(f"Unsupported filament preset {value!r}")
+        return normalize_filament_preset_key(key)
+
+    @field_validator("bed_type")
+    @classmethod
+    def _validate_bed_type(cls, value: str) -> str:
+        if value not in VALID_BED_TYPES:
+            raise ValueError(f"Unsupported bed_type {value!r}")
+        return value
+
+    @model_validator(mode="after")
+    def _validate_fan_range(self) -> FilamentProfileRequest:
+        if self.fan_min_speed > self.fan_max_speed:
+            raise ValueError("fan_min_speed cannot exceed fan_max_speed")
+        return self
+
+
+class ImportFilamentProfileRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    profile_json: dict[str, Any] | str
+
+
 class AddMaterialRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     name: str
     is_default: bool = False
     colors: list[ColorInput | str] | None = None
+    filament_profile: FilamentProfileRequest | None = None
 
 
 class AddColorRequest(BaseModel):
@@ -298,7 +353,13 @@ def remove_hive_whitelist(
 def list_materials(request: Request) -> dict[str, Any]:
     db_url, auth_token = _database_config(request)
     with open_db(db_url, auth_token=auth_token) as db:
-        return {"materials": _list_materials_with_colors(db)}
+        return {
+            "materials": _list_materials_with_colors(db),
+            "filament_presets": {
+                key: default_filament_profile(key, preset=key)
+                for key in ("pla", "petg", "abs", "asa", "tpu")
+            },
+        }
 
 
 @router.post("/materials", status_code=201)
@@ -328,12 +389,17 @@ def create_material(
         if is_default:
             db.execute("UPDATE materials SET is_default = 0 WHERE is_default = 1")
 
+        profile_json = (
+            json.dumps(payload.filament_profile.model_dump())
+            if payload.filament_profile is not None
+            else None
+        )
         created = _dict_one(
             db.execute(
-                """INSERT INTO materials (name, is_default, created_at)
-                   VALUES (?, ?, ?)
-                   RETURNING id, name, is_default""",
-                (name, int(is_default), now_iso),
+                """INSERT INTO materials (name, is_default, filament_profile, created_at)
+                   VALUES (?, ?, ?, ?)
+                   RETURNING id, name, is_default, filament_profile""",
+                (name, int(is_default), profile_json, now_iso),
             )
         )
         material_id = int(created["id"])
@@ -390,9 +456,107 @@ def create_material(
             "id": material_id,
             "name": created["name"],
             "is_default": bool(created["is_default"]),
+            "filament_profile": resolve_filament_profile(
+                created["name"], created.get("filament_profile")
+            ),
+            "filament_profile_customized": bool(created.get("filament_profile")),
             "colors": created_colors,
         }
         return {"material": material_obj, "materials": _list_materials_with_colors(db)}
+
+
+def _save_material_filament_profile(
+    db, material_id: int, profile_data: dict[str, Any]
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    existing = _dict_one(
+        db.execute("SELECT id, name FROM materials WHERE id = ?", (material_id,))
+    )
+    if existing is None:
+        raise HTTPException(404, "Material not found.")
+    now_iso = _utc_iso()
+    db.execute(
+        "UPDATE materials SET filament_profile = ? WHERE id = ?",
+        (json.dumps(profile_data), material_id),
+    )
+    # Re-queue unprinted slices for this material so updated temperatures/speeds take effect.
+    db.execute(
+        """UPDATE part_slices
+           SET status = 'pending',
+               claim_token = NULL,
+               lease_until = NULL,
+               gcode = NULL,
+               gcode_sha256 = NULL,
+               duration_s = NULL,
+               filament_mm = NULL,
+               error = NULL,
+               updated_at = ?
+           WHERE part_id IN (
+               SELECT id FROM print_submission_parts
+               WHERE LOWER(material) = LOWER(?)
+                 AND lifecycle_status IN ('submitted', 'slicing', 'queued', 'requeued')
+           )""",
+        (now_iso, existing["name"]),
+    )
+    materials = _list_materials_with_colors(db)
+    updated = next(m for m in materials if m["id"] == material_id)
+    return updated, materials
+
+
+@router.put("/materials/{material_id}/filament-profile")
+def update_material_filament_profile(
+    material_id: int,
+    payload: FilamentProfileRequest,
+    request: Request,
+    operator: Annotated[dict[str, Any], Depends(mutation_operator)],
+) -> dict[str, Any]:
+    del operator
+    db_url, auth_token = _database_config(request)
+    with open_db(db_url, auth_token=auth_token) as db:
+        updated, materials = _save_material_filament_profile(
+            db, material_id, payload.model_dump()
+        )
+        return {"material": updated, "materials": materials}
+
+
+@router.post("/materials/{material_id}/filament-profile/import")
+def import_material_filament_profile(
+    material_id: int,
+    payload: ImportFilamentProfileRequest,
+    request: Request,
+    operator: Annotated[dict[str, Any], Depends(mutation_operator)],
+) -> dict[str, Any]:
+    del operator
+    raw_obj: Any = payload.profile_json
+    if isinstance(raw_obj, str):
+        try:
+            raw_obj = json.loads(raw_obj)
+        except ValueError as exc:
+            raise HTTPException(400, "Invalid JSON syntax in filament profile.") from exc
+    if not isinstance(raw_obj, dict):
+        raise HTTPException(400, "Filament profile JSON must be an object.")
+
+    db_url, auth_token = _database_config(request)
+    with open_db(db_url, auth_token=auth_token) as db:
+        existing = _dict_one(
+            db.execute("SELECT id, name FROM materials WHERE id = ?", (material_id,))
+        )
+        if existing is None:
+            raise HTTPException(404, "Material not found.")
+        try:
+            parsed, source_format = parse_filament_profile_json(
+                raw_obj, material_name=str(existing["name"])
+            )
+            validated = FilamentProfileRequest.model_validate(parsed)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        updated, materials = _save_material_filament_profile(
+            db, material_id, validated.model_dump()
+        )
+        return {
+            "material": updated,
+            "materials": materials,
+            "imported_from": source_format,
+        }
 
 
 @router.delete("/materials/{material_id}")
@@ -554,6 +718,49 @@ def delete_material_color(
                 (material_id,),
             )
         return {"ok": True, "materials": _list_materials_with_colors(db)}
+
+
+@router.post("/materials/{material_id}/colors/random/default")
+def make_random_default_material_color(
+    material_id: int,
+    request: Request,
+    operator: Annotated[dict[str, Any], Depends(mutation_operator)],
+) -> dict[str, Any]:
+    del operator
+    db_url, auth_token = _database_config(request)
+    now_iso = _utc_iso()
+    with open_db(db_url, auth_token=auth_token) as db:
+        material = db.execute(
+            "SELECT id FROM materials WHERE id = ?", (material_id,)
+        ).fetchone()
+        if material is None:
+            raise HTTPException(404, "Material not found.")
+        db.execute(
+            """UPDATE material_colors
+               SET is_default = 0
+               WHERE material_id = ? AND is_default = 1""",
+            (material_id,),
+        )
+        existing = db.execute(
+            """SELECT id FROM material_colors
+               WHERE material_id = ? AND LOWER(name) = 'random'""",
+            (material_id,),
+        ).fetchone()
+        if existing is not None:
+            db.execute(
+                """UPDATE material_colors
+                   SET is_default = 1
+                   WHERE id = ? AND material_id = ?""",
+                (int(existing[0]), material_id),
+            )
+        else:
+            db.execute(
+                """INSERT INTO material_colors
+                       (material_id, name, code, is_default, created_at)
+                   VALUES (?, 'random', ?, 1, ?)""",
+                (material_id, SWATCH_COLOR_CODES["random"], now_iso),
+            )
+        return {"materials": _list_materials_with_colors(db)}
 
 
 @router.post("/materials/{material_id}/colors/{color_id}/default")

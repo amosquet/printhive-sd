@@ -475,12 +475,26 @@ export const auditEvents = sqliteTable(
   (table) => [index('audit_events_entity_idx').on(table.entityType, table.entityId)],
 );
 
+export interface FilamentProfile {
+  preset: string;
+  bed_type: 'Hot Plate' | 'Cool Plate' | 'Textured PEI Plate' | 'Engineering Plate';
+  nozzle_temp_c: number;
+  nozzle_temp_initial_c: number;
+  bed_temp_c: number;
+  bed_temp_initial_c: number;
+  fan_min_speed: number;
+  fan_max_speed: number;
+  max_volumetric_speed: number;
+  flow_ratio: number;
+}
+
 export const materials = sqliteTable(
   'materials',
   {
     id: integer('id').primaryKey({ autoIncrement: true }),
     name: text('name').notNull().unique(),
     isDefault: integer('is_default', { mode: 'boolean' }).notNull().default(false),
+    filamentProfile: text('filament_profile', { mode: 'json' }).$type<FilamentProfile | null>(),
     createdAt: text('created_at').notNull().default(utcNow),
   },
   (table) => [uniqueIndex('materials_single_default_idx').on(table.isDefault).where(sql`${table.isDefault} = 1`)],

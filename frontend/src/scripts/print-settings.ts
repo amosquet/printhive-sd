@@ -8,6 +8,18 @@
  * instead of exposing them as free selects.
  */
 
+export interface FilamentProfile {
+  preset: string;
+  bed_type: 'Hot Plate' | 'Cool Plate' | 'Textured PEI Plate' | 'Engineering Plate';
+  nozzle_temp_c: number;
+  nozzle_temp_initial_c: number;
+  bed_temp_c: number;
+  bed_temp_initial_c: number;
+  fan_min_speed: number;
+  fan_max_speed: number;
+  max_volumetric_speed: number;
+  flow_ratio: number;
+}
 export interface MaterialColor {
   id: number;
   material_id: number;
@@ -19,6 +31,8 @@ export interface Material {
   id: number;
   name: string;
   is_default?: boolean;
+  filament_profile?: FilamentProfile;
+  filament_profile_customized?: boolean;
   colors: MaterialColor[];
 }
 
@@ -144,15 +158,44 @@ export function checkPrinterFit(dimensions: number[], printer: PrinterSpec): boo
   );
 }
 
+export const RANDOM_COLOR = 'random';
+export const RANDOM_COLOR_CODE = '#94a3b8';
+
+export function isRandomColor(name: string | null | undefined): boolean {
+  return (name ?? '').trim().toLowerCase() === RANDOM_COLOR;
+}
+
+export function formatColorLabel(name: string): string {
+  return isRandomColor(name) ? 'Random (any colour)' : name;
+}
+
+export function materialColorsWithRandom(material: Material): MaterialColor[] {
+  if (material.colors.some((c) => isRandomColor(c.name))) {
+    return material.colors;
+  }
+  return [
+    ...material.colors,
+    {
+      id: -1,
+      material_id: material.id,
+      name: RANDOM_COLOR,
+      code: RANDOM_COLOR_CODE,
+      is_default: false,
+    },
+  ];
+}
+
 export const DEFAULT_COLOR_CODES: Record<string, string> = {
   black: '#414442', white: '#f5f1e7', yellow: '#efc84a', red: '#c9493b', blue: '#2563eb',
   green: '#16a34a', orange: '#ea580c', purple: '#9333ea', gray: '#6b7280', grey: '#6b7280',
   silver: '#9ca3af', gold: '#d97706', pink: '#db2777', cyan: '#06b6d4', brown: '#78350f', clear: '#e2e8f0',
+  random: RANDOM_COLOR_CODE,
 };
 export const SWATCH_COLOR_CODES: Record<string, string> = {
   black: '#353832', white: '#ffffff', yellow: '#edc54d', red: '#c9493b', blue: '#2563eb',
   green: '#22c55e', orange: '#f97316', purple: '#a855f7', gray: '#6b7280', grey: '#6b7280',
   silver: '#9ca3af', gold: '#eab308', pink: '#ec4899', cyan: '#06b6d4', brown: '#854d0e', clear: '#e2e8f0',
+  random: RANDOM_COLOR_CODE,
 };
 export function resolveColor(name: string, customCode?: string): string {
   if (customCode && /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.test(customCode.trim())) return customCode.trim();
@@ -160,6 +203,21 @@ export function resolveColor(name: string, customCode?: string): string {
   if (SWATCH_COLOR_CODES[lower]) return SWATCH_COLOR_CODES[lower];
   if (/^#([0-9a-f]{3}|[0-9a-f]{6})$/i.test(lower)) return lower;
   return '#686d60';
+}
+export function swatchStyle(name: string, customCode?: string): string {
+  if (isRandomColor(name)) {
+    return 'background: conic-gradient(#c9493b, #edc54d, #22c55e, #2563eb, #a855f7, #c9493b)';
+  }
+  return `background-color: ${resolveColor(name, customCode)}`;
+}
+export function applySwatchAppearance(el: HTMLElement, name: string, customCode?: string): void {
+  if (isRandomColor(name)) {
+    el.style.backgroundColor = '';
+    el.style.background = 'conic-gradient(#c9493b, #edc54d, #22c55e, #2563eb, #a855f7, #c9493b)';
+  } else {
+    el.style.background = '';
+    el.style.backgroundColor = resolveColor(name, customCode);
+  }
 }
 export function previewColor(name: string, customCode?: string): string {
   if (customCode && /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.test(customCode.trim())) return customCode.trim();
@@ -222,6 +280,7 @@ export function resolvePartSettings(
     part?.overrides?.material !== undefined &&
     part.overrides.color === undefined &&
     part.overrides.material.toLowerCase() !== global.material.toLowerCase();
+  const randomRequested = !materialOverriddenWithoutColor && isRandomColor(settings.color);
   const color = materialOverriddenWithoutColor
     ? undefined
     : material.colors.find((item) => item.name.toLowerCase() === settings.color.toLowerCase());
@@ -229,7 +288,7 @@ export function resolvePartSettings(
     ...settings,
     profile: PROFILES.some((item) => item.id === settings.profile) ? settings.profile : 'standard',
     material: material.name,
-    color: color?.name ?? getDefaultColor(material),
+    color: randomRequested ? RANDOM_COLOR : (color?.name ?? getDefaultColor(material)),
     copies: part?.copies ?? 1,
     mirror: part?.mirror ?? false,
   };
@@ -248,7 +307,11 @@ export function normalizePartOverrides(
   const material =
     materials.find((item) => item.name.toLowerCase() === materialName.toLowerCase()) ??
     getDefaultMaterial(materials);
-  if (next.color && !material.colors.some((item) => item.name.toLowerCase() === next.color!.toLowerCase()))
+  if (
+    next.color &&
+    !isRandomColor(next.color) &&
+    !material.colors.some((item) => item.name.toLowerCase() === next.color!.toLowerCase())
+  )
     delete next.color;
   if (next.profile && !PROFILES.some((item) => item.id === next.profile)) delete next.profile;
   return next;

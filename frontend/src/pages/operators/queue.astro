@@ -1,0 +1,190 @@
+---
+import OperatorLayout from "../../layouts/OperatorLayout.astro";
+---
+<OperatorLayout
+	title="Print Queue · PrintHive"
+	description="Inspect all active, queued, slicing, and printing submissions and view object details."
+	active="queue"
+>
+	<main class="approvals-page queue-page">
+		<div class="operator-heading">
+			<h1 class="operator-title">Print queue</h1>
+			<div class="approval-filter-tabs" role="tablist" aria-label="Queue status filter">
+				<button type="button" class="filter-tab active" data-filter="all" role="tab" aria-selected="true">
+					All active <span id="q-count-all" class="filter-count">0</span>
+				</button>
+				<button type="button" class="filter-tab" data-filter="printing" role="tab" aria-selected="false">
+					Printing <span id="q-count-printing" class="filter-count">0</span>
+				</button>
+				<button type="button" class="filter-tab" data-filter="queued" role="tab" aria-selected="false">
+					Queued &amp; slicing <span id="q-count-queued" class="filter-count">0</span>
+				</button>
+				<button type="button" class="filter-tab" data-filter="pending_approval" role="tab" aria-selected="false">
+					Awaiting approval <span id="q-count-pending" class="filter-count">0</span>
+				</button>
+				<button type="button" id="queue-refresh-btn" class="button secondary queue-refresh-btn">Refresh</button>
+			</div>
+		</div>
+
+		<div class="approvals-layout">
+			<aside class="approvals-sidebar queue-sidebar" aria-label="Queued prints">
+				<div class="queue-search-box">
+					<label class="sr-only" for="queue-search">Filter queue</label>
+					<input
+						id="queue-search"
+						type="search"
+						placeholder="Filter by title, student, material, file…"
+						autocomplete="off"
+					/>
+				</div>
+				<div id="queue-list" class="approvals-list">
+					<p class="loading">Loading queue…</p>
+				</div>
+			</aside>
+
+			<section class="screening-panel" aria-label="Queued object inspector">
+				<div id="queue-empty" class="operator-panel">
+					<h2>No queued print selected</h2>
+					<p class="operator-muted">Select an item from the queue to inspect its 3D model, dimensions, slicer status, assigned printer, and submission details.</p>
+				</div>
+
+				<div id="queue-workbench" class="queue-workbench" hidden>
+					<div class="operator-panel preview-card">
+						<div id="preview-root" class="preview-root">
+							<div class="preview-header-bar">
+								<div class="preview-tabs">
+									<button type="button" id="tab-model" class="preview-tab active">3D Model</button>
+									<button type="button" id="tab-layers" class="preview-tab">Supports &amp; Layers</button>
+								</div>
+								<div class="preview-stats-bar">
+									<div id="print-time" class="print-time" hidden>
+										<span id="print-time-value" class="print-time-value"></span>
+										<span id="print-time-printer" class="operator-muted"></span>
+										<span id="print-time-note" class="operator-muted"></span>
+										<span id="print-time-copies" class="operator-muted"></span>
+									</div>
+									<div id="support-result" class="support-result" hidden></div>
+									<div id="preview-dimensions" class="preview-dimensions"></div>
+								</div>
+								<div id="preview-file" class="preview-file" hidden>
+									<span id="preview-file-name"></span>
+								</div>
+							</div>
+
+							<div id="orientation-toolbar" class="orientation-toolbar" hidden></div>
+							<div id="face-picker" class="face-picker" hidden></div>
+
+							<div id="preview-canvas-frame" class="preview-canvas-frame">
+								<div id="preview-viewport" class="preview-viewport"></div>
+								<div id="preview-placeholder" class="preview-placeholder">
+									<span id="preview-placeholder-text">Loading 3D model…</span>
+								</div>
+								<div id="preview-loading" class="preview-loading" hidden>Loading mesh…</div>
+								<div id="layer-rail" class="layer-rail" hidden>
+									<input type="range" id="layer-slider" min="1" max="1" value="1" aria-label="Layer height preview" />
+									<span id="layer-count-max" class="layer-count-max">1</span>
+								</div>
+								<button type="button" id="preview-reset-view" class="preview-reset-view" title="Reset camera">Reset view</button>
+							</div>
+
+							<div id="layer-controls" class="layer-controls" hidden>
+								<span id="layer-heading-text" class="operator-muted"></span>
+							</div>
+							<div id="preview-calculating" class="preview-calculating" hidden>Preparing supports…</div>
+							<div id="unit-warning" class="unit-warning" hidden></div>
+							<div id="preview-message" class="preview-message" hidden>
+								<span id="preview-message-text"></span>
+								<button type="button" id="preview-retry" class="button secondary" hidden>Retry</button>
+							</div>
+
+							<div class="preview-footer-bar">
+								<div id="printer-fit" class="printer-fit" hidden>
+									<div id="fit-badges" class="fit-badges"></div>
+								</div>
+								<div id="preview-bed" class="preview-bed" hidden>
+									<strong id="preview-bed-name"></strong>
+									<span id="preview-bed-size" class="operator-muted"></span>
+									<span id="preview-bed-warning" class="error-message" style="display:none"></span>
+								</div>
+							</div>
+						</div>
+					</div>
+
+					<aside class="operator-panel screening-inspector">
+						<header class="screening-header">
+							<div class="screening-title-row">
+								<h2 id="q-sub-title">Submission</h2>
+								<span id="q-status-pill" class="status-pill">queued</span>
+							</div>
+							<p id="q-sub-meta" class="operator-muted"></p>
+							<p id="q-sub-notes" class="screening-notes" hidden></p>
+							<div id="part-selector" class="part-selector" hidden></div>
+						</header>
+
+						<div class="filament-summary">
+							<div class="summary-stat">
+								<span class="summary-label">Filament</span>
+								<div class="filament-primary">
+									<strong id="filament-grams">— g</strong>
+									<span id="filament-meters" class="operator-muted">— m</span>
+								</div>
+								<div class="filament-sub">
+									<span id="filament-source" class="summary-source"></span>
+								</div>
+							</div>
+							<div class="summary-stat">
+								<span class="summary-label">Material</span>
+								<strong id="summary-material">—</strong>
+								<span id="summary-profile" class="operator-muted">—</span>
+							</div>
+							<div class="summary-stat">
+								<span class="summary-label">Colour</span>
+								<div class="color-readout">
+									<span id="summary-color-swatch" class="color-swatch"></span>
+									<strong id="summary-color-name">—</strong>
+								</div>
+								<span id="summary-copies" class="operator-muted">1 copy</span>
+							</div>
+						</div>
+
+						<div class="queue-details-section">
+							<h3>Object &amp; queue details</h3>
+							<dl id="queue-detail-dl" class="queue-detail-dl"></dl>
+						</div>
+
+						<div class="queue-details-section">
+							<h3>Slicer &amp; printer status</h3>
+							<div id="queue-slices-list" class="queue-slices-list"></div>
+						</div>
+
+						<div id="q-dispatch-box" class="dispatch-box" hidden>
+							<div class="modification-header">
+								<h3>Send to printer</h3>
+							</div>
+							<div class="dispatch-controls">
+								<select id="q-dispatch-printer" aria-label="Target printer"></select>
+								<label class="dispatch-start-check">
+									<input type="checkbox" id="q-dispatch-start" checked />
+									<span>Start now</span>
+								</label>
+								<button type="button" id="q-dispatch-btn" class="button primary">Slice &amp; send</button>
+							</div>
+						</div>
+
+						<div class="screening-actions">
+							<a id="q-screen-link" class="button secondary" href="/operators/approvals" hidden>Open in screening →</a>
+							<a id="q-watch-link" class="button secondary" href="/operators/printers" hidden>View printers →</a>
+							<button type="button" id="q-cancel-btn" class="button danger" hidden>Cancel print</button>
+							<span id="q-action-feedback" class="operator-muted" aria-live="polite"></span>
+						</div>
+					</aside>
+				</div>
+			</section>
+		</div>
+	</main>
+
+	<script>
+		import { initOperatorQueuePage } from "../../scripts/operator-queue";
+		void initOperatorQueuePage();
+	</script>
+</OperatorLayout>

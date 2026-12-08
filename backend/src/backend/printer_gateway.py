@@ -7,7 +7,7 @@ import json
 import logging
 import os
 from concurrent.futures import ThreadPoolExecutor
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import httpx
@@ -278,8 +278,8 @@ def upsert_connection_spec(
             ) == redact_url_credentials(old_camera):
                 config["camera_url"] = old_camera
             credentials = (
-                dict(existing.credentials)
-                if not spec.credentials and existing.provider == spec.provider
+                {**existing.credentials, **spec.credentials}
+                if existing.provider == spec.provider
                 else spec.credentials
             )
             merged = PrinterConnectionSpec(
@@ -458,8 +458,42 @@ def refresh_printer(
         if adapter is not None:
             adapter.close()
 
-    now = _utc_iso()
+    now_dt = datetime.now(UTC)
+    now = _utc_iso(now_dt)
     with open_db(db_url, auth_token=auth_token) as db:
+        printer_row = db.execute(
+            "SELECT active_batch_id, status FROM printers WHERE id = ?",
+            (printer_id,),
+        ).fetchone()
+        active_batch_id = printer_row[0] if printer_row is not None else None
+        prev_printer_status = printer_row[1] if printer_row is not None else None
+        active_batch = None
+        if active_batch_id:
+            active_batch = db.execute(
+                """SELECT state, started_at
+                   FROM dispatch_batches
+                   WHERE id = ? AND printer_id = ?""",
+                (active_batch_id, printer_id),
+            ).fetchone()
+
+        effective_state = telemetry.state
+        if active_batch is not None and telemetry.state == "available":
+            batch_state, started_at = active_batch[0], active_batch[1]
+            if batch_state == "awaiting_clearance":
+                effective_state = "finished_needs_clearing"
+            elif batch_state == "printing":
+                past_startup = False
+                if prev_printer_status == "finished_needs_clearing" or not started_at:
+                    past_startup = True
+                else:
+                    try:
+                        started_dt = datetime.fromisoformat(str(started_at)).astimezone(UTC)
+                        past_startup = (now_dt - started_dt) >= timedelta(seconds=30)
+                    except ValueError:
+                        past_startup = True
+                if past_startup:
+                    effective_state = "finished_needs_clearing"
+
         db.execute(
             """
             UPDATE printers
@@ -477,26 +511,21 @@ def refresh_printer(
             WHERE id = ?
             """,
             (
-                telemetry.state,
+                effective_state,
                 now,
                 json.dumps(telemetry.to_db_payload()),
                 telemetry.nozzle_c,
                 telemetry.bed_c,
                 telemetry.progress_pct,
-                telemetry.state,
+                effective_state,
                 now,
                 printer_id,
             ),
         )
 
-        row = db.execute(
-            "SELECT active_batch_id FROM printers WHERE id = ?",
-            (printer_id,),
-        ).fetchone()
-        active_batch_id = row[0] if row is not None else None
         if active_batch_id:
-            if telemetry.state == "printing":
-                db.execute(
+            if effective_state == "printing":
+                transitioned = db.execute(
                     """
                     UPDATE dispatch_batches
                     SET state = 'printing',
@@ -506,10 +535,15 @@ def refresh_printer(
                     WHERE id = ?
                       AND printer_id = ?
                       AND state IN ('ready', 'claimed', 'dispatch_pending')
+                    RETURNING id
                     """,
                     (now, now, active_batch_id, printer_id),
-                )
-            elif telemetry.state == "finished_needs_clearing":
+                ).fetchone()
+                if transitioned is not None:
+                    from .email_service import enqueue_printing_notifications
+
+                    enqueue_printing_notifications(db, str(active_batch_id), now)
+            elif effective_state == "finished_needs_clearing":
                 db.execute(
                     """
                     UPDATE dispatch_batches
@@ -522,6 +556,19 @@ def refresh_printer(
                       AND state IN ('dispatch_pending', 'printing')
                     """,
                     (now, now, active_batch_id, printer_id),
+                )
+                db.execute(
+                    """
+                    UPDATE print_submission_parts
+                    SET lifecycle_status = 'awaiting_clearance',
+                        version = version + 1,
+                        updated_at = ?
+                    WHERE id IN (
+                        SELECT part_id FROM dispatch_batch_items WHERE batch_id = ?
+                    )
+                      AND lifecycle_status IN ('submitted', 'queued', 'printing')
+                    """,
+                    (now, active_batch_id),
                 )
 
     return telemetry

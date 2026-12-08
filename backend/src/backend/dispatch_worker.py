@@ -16,6 +16,7 @@ from dotenv import load_dotenv
 
 from . import printer_gateway
 from .db import get_database_config, open_db
+from .email_service import enqueue_printing_notifications, flush_notification_outbox
 from .operator_api import _dict_one, _dicts, _utc_iso
 from .printers.base import PrinterError
 
@@ -252,6 +253,13 @@ def dispatch_next_for_printer(
                 now_iso,
             ),
         )
+        if start_print:
+            enqueue_printing_notifications(
+                db,
+                batch_id,
+                now_iso,
+                printer_name=str(printer["name"]),
+            )
         db.commit()
 
     LOG.info(
@@ -308,6 +316,10 @@ def tick_once(
                 dispatched.append(job)
         except PrinterError as exc:
             LOG.warning("Dispatch failed for %s: %s", printer_id, exc)
+    try:
+        flush_notification_outbox(database_url, auth_token=auth_token)
+    except Exception as exc:  # noqa: BLE001
+        LOG.warning("Notification outbox flush failed: %s", exc)
     return dispatched
 
 

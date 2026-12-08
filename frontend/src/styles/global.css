@@ -212,6 +212,10 @@ h1, h2, h3, .wordmark { font-family: 'Space Grotesk', 'DM Sans', sans-serif; }
 .slice-box p:not(.box-title), .pickup-box p:not(.box-title) { margin: 0; font-size: 12px; line-height: 17px; }
 .panel-actions { display: flex; gap: 10px; align-items: flex-start; flex-wrap: wrap; }
 .panel-note { margin: 0; font-size: 12px; color: var(--muted); }
+.panel-ref-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding-top: 8px; border-top: 1px solid var(--line); }
+.panel-ref-copy { appearance: none; border: 1px solid var(--line-soft); border-radius: 5px; background: var(--paper); color: var(--muted); font-size: 12px; font-weight: 500; padding: 3px 8px; cursor: pointer; display: inline-flex; align-items: center; gap: 4px; }
+.panel-ref-copy:hover { color: var(--ink); border-color: var(--ink); }
+.panel-ref-copy code { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 12px; }
 .camera { position: relative; width: 100%; max-width: 426px; aspect-ratio: 16 / 9; background: var(--dark); border-radius: 6px; overflow: hidden; }
 .camera-feed { width: 100%; height: 100%; object-fit: contain; display: block; }
 .camera-label { position: absolute; left: 10px; top: 10px; z-index: 1; padding: 3px 8px; border-radius: 4px; background: rgb(26 28 24 / 72%); font-size: 12px; font-weight: 600; color: var(--surface); }
