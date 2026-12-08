@@ -69,7 +69,7 @@ def dispatch_next_for_printer(
                    JOIN part_slices ps ON ps.part_id = p.id AND ps.printer_model_key = ?
                    WHERE s.approval_status = 'approved'
                      AND s.status IN ('submitted', 'slicing', 'queued', 'printing')
-                     AND p.lifecycle_status NOT IN ('queued', 'printing', 'ready', 'picked_up', 'canceled')
+                     AND p.lifecycle_status IN ('submitted', 'requeued')
                      AND ps.status = 'completed'
                      AND ps.gcode IS NOT NULL
                      AND NOT EXISTS (
@@ -112,23 +112,18 @@ def dispatch_next_for_printer(
             )
             db.commit()
 
-    def _release_part_claim() -> None:
-        with open_db(database_url, auth_token=auth_token) as db:
-            db.execute(
-                """UPDATE print_submission_parts
-                   SET lifecycle_status = 'submitted', version = version + 1, updated_at = ?
-                   WHERE id = ? AND lifecycle_status = 'queued'""",
-                (_utc_iso(), str(candidate["part_id"])),
-            )
-            db.commit()
-
     # Atomically claim the part so a concurrent worker run or API dispatch
-    # cannot upload the same part twice.
+    # cannot upload the same part twice. 'requeued' parts are re-dispatchable.
     with open_db(database_url, auth_token=auth_token) as db:
+        prev_row = db.execute(
+            "SELECT lifecycle_status FROM print_submission_parts WHERE id = ?",
+            (str(candidate["part_id"]),),
+        ).fetchone()
+        prev_lifecycle = str(prev_row[0]) if prev_row else "submitted"
         claimed_part = db.execute(
             """UPDATE print_submission_parts
                SET lifecycle_status = 'queued', version = version + 1, updated_at = ?
-               WHERE id = ? AND lifecycle_status = 'submitted'""",
+               WHERE id = ? AND lifecycle_status IN ('submitted', 'requeued')""",
             (now_iso, str(candidate["part_id"])),
         )
         part_claimed = claimed_part.rowcount == 1
@@ -137,6 +132,16 @@ def dispatch_next_for_printer(
     if not part_claimed:
         _release_printer_claim()
         return None
+
+    def _release_part_claim() -> None:
+        with open_db(database_url, auth_token=auth_token) as db:
+            db.execute(
+                """UPDATE print_submission_parts
+                   SET lifecycle_status = ?, version = version + 1, updated_at = ?
+                   WHERE id = ? AND lifecycle_status = 'queued'""",
+                (prev_lifecycle, _utc_iso(), str(candidate["part_id"])),
+            )
+            db.commit()
 
     try:
         adapter = printer_gateway.get_adapter_for_printer(

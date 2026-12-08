@@ -273,6 +273,36 @@ def test_dispatch_next_claims_part_lifecycle_atomically(dispatch_db, monkeypatch
         )
     assert dispatch_worker.dispatch_next_for_printer(dispatch_db, "one") is None
 
+    # A 'requeued' part (failed print requeued for retry) is re-dispatchable.
+    with open_db(dispatch_db) as db:
+        db.execute("UPDATE dispatch_batches SET state = 'canceled'")
+        db.execute(
+            "UPDATE print_submission_parts SET lifecycle_status = 'requeued' WHERE id = ?",
+            (part_id,),
+        )
+        db.execute(
+            "UPDATE printers SET status = 'available', active_batch_id = NULL WHERE id = 'one'"
+        )
+        db.execute(
+            "UPDATE print_submissions SET status = 'submitted' WHERE id = ?", (sub_id,)
+        )
+    assert dispatch_worker.dispatch_next_for_printer(dispatch_db, "one") is not None
+
+    # A 'needs_student_action' part is never a candidate.
+    with open_db(dispatch_db) as db:
+        db.execute("UPDATE dispatch_batches SET state = 'canceled'")
+        db.execute(
+            "UPDATE print_submission_parts SET lifecycle_status = 'needs_student_action' WHERE id = ?",
+            (part_id,),
+        )
+        db.execute(
+            "UPDATE printers SET status = 'available', active_batch_id = NULL WHERE id = 'one'"
+        )
+        db.execute(
+            "UPDATE print_submissions SET status = 'submitted' WHERE id = ?", (sub_id,)
+        )
+    assert dispatch_worker.dispatch_next_for_printer(dispatch_db, "one") is None
+
     # On upload failure the claim is restored to 'submitted'.
     with open_db(dispatch_db) as db:
         db.execute(

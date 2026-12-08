@@ -756,23 +756,19 @@ def dispatch_approved_submission(
             )
             db.commit()
 
-    def _restore_part_claim() -> None:
-        with open_db(db_url, auth_token=auth_token) as db:
-            db.execute(
-                """UPDATE print_submission_parts
-                   SET lifecycle_status = 'submitted', version = version + 1, updated_at = ?
-                   WHERE id = ? AND lifecycle_status = 'queued'""",
-                (_utc_iso(), part_id),
-            )
-            db.commit()
-
     # Atomically claim the part as well so the queue worker cannot pick it up
-    # while this dispatch is slicing and uploading.
+    # while this dispatch is slicing and uploading. 'requeued' parts are
+    # re-dispatchable.
     with open_db(db_url, auth_token=auth_token) as db:
+        prev_row = db.execute(
+            "SELECT lifecycle_status FROM print_submission_parts WHERE id = ?",
+            (part_id,),
+        ).fetchone()
+        prev_part_lifecycle = str(prev_row[0]) if prev_row else "submitted"
         claimed_part = db.execute(
             """UPDATE print_submission_parts
                SET lifecycle_status = 'queued', version = version + 1, updated_at = ?
-               WHERE id = ? AND lifecycle_status = 'submitted'""",
+               WHERE id = ? AND lifecycle_status IN ('submitted', 'requeued')""",
             (now_iso, part_id),
         )
         part_claimed = claimed_part.rowcount == 1
@@ -780,7 +776,17 @@ def dispatch_approved_submission(
             db.commit()
     if not part_claimed:
         _restore_submission_claim()
-        raise HTTPException(409, "Part was claimed by a concurrent dispatch.")
+        raise HTTPException(409, "Part is not in a dispatchable state.")
+
+    def _restore_part_claim() -> None:
+        with open_db(db_url, auth_token=auth_token) as db:
+            db.execute(
+                """UPDATE print_submission_parts
+                   SET lifecycle_status = ?, version = version + 1, updated_at = ?
+                   WHERE id = ? AND lifecycle_status = 'queued'""",
+                (prev_part_lifecycle, _utc_iso(), part_id),
+            )
+            db.commit()
 
     if slice_row is not None and slice_row["gcode"] is not None:
         slice_id: str | None = str(slice_row["id"])
