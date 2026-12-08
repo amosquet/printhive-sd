@@ -670,6 +670,8 @@ def test_bambu_cloud_login_without_token_or_login_type_raises_auth_error() -> No
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, json={"message": "weird payload"})
 
-    with BambuCloudClient(transport=httpx.MockTransport(handler)) as cloud:
-        with pytest.raises(PrinterAuthError, match="accessToken"):
-            cloud.login("user@example.com", "pw")
+    with (
+        BambuCloudClient(transport=httpx.MockTransport(handler)) as cloud,
+        pytest.raises(PrinterAuthError, match="accessToken"),
+    ):
+        cloud.login("user@example.com", "pw")
