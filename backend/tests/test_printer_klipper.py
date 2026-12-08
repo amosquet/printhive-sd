@@ -390,3 +390,71 @@ def test_klipper_camera_snapshot_from_webcams_list_and_mjpeg() -> None:
 
     with KlipperAdapter.from_spec(_make_spec(), transport=httpx.MockTransport(empty_handler)) as a:
         assert a.fetch_camera_snapshot() is None
+
+
+def test_klipper_rtsp_webcam_stream_url_uses_rtsp_capture(monkeypatch) -> None:
+    """An rtsp:// webcam stream_url must go through fetch_camera_url (ffmpeg), not HTTP."""
+    from backend.printers.base import CameraFrame
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/server/webcams/list":
+            return httpx.Response(
+                200,
+                json={
+                    "result": {
+                        "webcams": [
+                            {"name": "cam", "enabled": True, "stream_url": "rtsp://cam.local:8554/live"}
+                        ]
+                    }
+                },
+            )
+        return httpx.Response(404)
+
+    captured: list[str] = []
+
+    def fake_fetch_camera_url(url, **kwargs):
+        captured.append(url)
+        return CameraFrame(content=b"\xff\xd8\xff\xd9", content_type="image/jpeg")
+
+    monkeypatch.setattr("backend.printers.klipper.fetch_camera_url", fake_fetch_camera_url)
+    spec = PrinterConnectionSpec(
+        printer_id="klipper-rtsp",
+        provider="klipper",
+        config={"base_url": "http://voron.local:7125"},
+        credentials={},
+    )
+    with KlipperAdapter.from_spec(spec, transport=httpx.MockTransport(handler)) as a:
+        frame = a.fetch_camera_snapshot()
+    assert frame is not None
+    assert captured == ["rtsp://cam.local:8554/live"]
+
+
+def test_klipper_webcam_http_downgrade_does_not_send_auth_headers() -> None:
+    """An http:// webcam URL on an https:// printer must not receive X-Api-Key."""
+    seen_headers: list[dict[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_headers.append(dict(request.headers))
+        if request.url.path == "/server/webcams/list":
+            return httpx.Response(
+                200,
+                json={
+                    "result": {
+                        "webcams": [
+                            {"name": "cam", "enabled": True, "snapshot_url": "http://voron.local:7125/webcam/"}
+                        ]
+                    }
+                },
+            )
+        return httpx.Response(200, content=b"\xff\xd8\xff\xd9", headers={"content-type": "image/jpeg"})
+
+    spec = PrinterConnectionSpec(
+        printer_id="klipper-https",
+        provider="klipper",
+        config={"base_url": "https://voron.local:7125", "auth_type": "api_key"},
+        credentials={"api_key": "moon-secret"},
+    )
+    with KlipperAdapter.from_spec(spec, transport=httpx.MockTransport(handler)) as a:
+        frame = a.fetch_camera_snapshot()
+    assert frame is not None
+    assert seen_headers[-1].get("x-api-key") is None
