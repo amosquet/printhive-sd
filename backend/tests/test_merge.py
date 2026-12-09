@@ -191,3 +191,55 @@ def test_per_move_toolpath_simulation_invariants(tmp_path: Path) -> None:
             assert retracted, f"inter-part travel move occurred without prior retraction: {line}"
 
     assert extrusion_moves_checked > 100
+
+
+def test_merge_selects_tallest_end_lines_and_strips_orca_m486_and_m73() -> None:
+    short_gcode = (
+        "M83\nM555 X10 Y10 W10 H10\nM486 T1\nM486 Ashort.stl\n"
+        ";LAYER_CHANGE\n;Z:0.2\nG92 E0\nM486 S0\nM73 P50 R1\n"
+        "G1 X10 Y10 F1500\nG1 X20 Y20 E0.5\n"
+        ";TYPE:Custom\nG1 Z1.2 F720\nM84\n"
+    )
+    tall_gcode = (
+        "M83\nM555 X10 Y10 W10 H10\n"
+        ";LAYER_CHANGE\n;Z:0.2\nG92 E0\nM486 S0\nM73 P25 R4\n"
+        "G1 X10 Y10 F1200\nG1 X20 Y20 E0.5\n"
+        ";LAYER_CHANGE\n;Z:50.0\nG92 E0\nG1 Z50.0\nG1 X10 Y10\nG1 X20 Y20 E0.5\n"
+        ";TYPE:Custom\nG1 Z51.0 F720\nM84\n"
+    )
+    p_short = load_part(0, "short", short_gcode, dx=0.0, dy=0.0)
+    p_tall = load_part(1, "tall", tall_gcode, dx=50.0, dy=0.0)
+    merged = merge_parts([p_short, p_tall])
+    lines = [ln.strip() for ln in merged.splitlines()]
+    assert "G1 Z51.0 F720" in lines
+    assert "G1 Z1.2 F720" not in lines
+    assert "M486 S0" not in lines  # stripped Orca S0; only M486 S0 ; short / M486 S1 ; tall remain
+    assert any(ln == "M486 S0 ; short" for ln in lines)
+    assert any(ln == "M486 S1 ; tall" for ln in lines)
+    assert not any(ln.startswith("M73 ") for ln in lines)
+    assert any(ln.startswith("M555 X10.000 Y10.000 W60.000 H10.000") for ln in lines)
+
+
+def test_merge_rejects_m82_and_g91_and_preserves_modal_feedrate() -> None:
+    from backend.batching.gcode import GcodeFormatError
+
+    m82_gcode = "M82\n;LAYER_CHANGE\n;Z:0.2\nG1 X10 Y10 E1.0\nM84\n"
+    with pytest.raises(GcodeFormatError, match="M82"):
+        merge_parts([load_part(0, "m82", m82_gcode, dx=0.0, dy=0.0)])
+
+    g91_gcode = "M83\n;LAYER_CHANGE\n;Z:0.2\nG91\nG1 X10 Y10 E0.5\nG90\nM84\n"
+    with pytest.raises(GcodeFormatError, match="G91"):
+        merge_parts([load_part(0, "g91", g91_gcode, dx=0.0, dy=0.0)])
+
+    part_a = (
+        "M83\n;LAYER_CHANGE\n;Z:0.2\nG92 E0\nG1 Z0.2 F1800\nG1 X10 Y10\nG1 X20 Y10 E0.5 F1200\n"
+        ";LAYER_CHANGE\n;Z:0.4\nG92 E0\nG1 Z0.4\nG1 X10 Y10\nG1 X20 Y10 E0.5\nM84\n"
+    )
+    part_b = (
+        "M83\n;LAYER_CHANGE\n;Z:0.2\nG92 E0\nG1 Z0.2 F1800\nG1 X10 Y10\nG1 X20 Y10 E0.5 F900\n"
+        ";LAYER_CHANGE\n;Z:0.4\nG92 E0\nG1 Z0.4\nG1 X10 Y10\nG1 X20 Y10 E0.5\nM84\n"
+    )
+    merged = merge_parts([load_part(0, "a", part_a, 0.0, 0.0), load_part(1, "b", part_b, 40.0, 0.0)])
+    assert "G1 F900 ; restore feedrate" in merged
+    assert "G1 E-0.8 F2400 ; retract before part switch" in merged
+    assert "G1 E0.8 F2400 ; unretract after part switch" in merged

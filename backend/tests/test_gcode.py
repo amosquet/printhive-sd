@@ -182,3 +182,36 @@ def test_single_axis_motion_and_inline_comments() -> None:
         translate_xy("G1 Y80 ; move Y only", 90.0, 180.0, rotated=True, footprint=fp)
         == "G1 X100 ; move Y only"
     )
+
+
+def test_first_xy_does_not_fabricate_zero_on_single_axis() -> None:
+    from backend.batching.gcode import first_xy, first_xy_axes
+
+    lines = ["G1 Z0.2 F1200", "G1 X42.5 F1800", "G1 X45 E0.2"]
+    assert first_xy(lines) is None
+    assert first_xy_axes(lines) == (42.5, None)
+
+
+def test_m106_s0_before_filament_end_comment_stays_in_end_lines() -> None:
+    text = (
+        "M83\n"
+        ";LAYER_CHANGE\n;Z:0.2\nG1 X10 Y10 E0.5\n"
+        "M106 S0\n\n; Filament-specific end gcode\n;TYPE:Custom\nG1 Z50 F720\nM84\n"
+    )
+    parsed = parse_gcode(text, source="fan_end")
+    assert "M106 S0" in parsed.end_lines
+    assert not any("M106 S0" in ln for ln in parsed.layers[0].lines)
+
+
+def test_footprint_includes_extrusion_start_point_and_tracks_g91() -> None:
+    text = (
+        "M83\n;LAYER_CHANGE\n;Z:0.2\n"
+        "G0 X10 Y20 F6000\n"
+        "G1 X30 E1.0\n"
+        "G91\nG1 X5 E0.2\nG90\n"
+        "M84\n"
+    )
+    parsed = parse_gcode(text, source="g91_fp")
+    assert parsed.footprint == pytest.approx((10.0, 20.0, 35.0, 20.0))
+    assert parsed.relative_e is True
+    assert parsed.uses_relative_xyz is True

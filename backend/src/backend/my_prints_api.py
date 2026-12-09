@@ -196,12 +196,14 @@ def _build_print_record(db, sub: dict[str, Any]) -> dict[str, Any]:
         batch_rows = _dicts(
             db.execute(
                 f"""SELECT b.state AS batch_state,
+                           b.duration_s AS batch_duration_s,
                            b.started_at AS started_at,
                            b.finished_at AS finished_at,
                            b.updated_at AS batch_updated_at,
                            i.outcome AS outcome,
                            i.cubby_code AS item_cubby,
                            p.name AS printer_name,
+                           p.status AS printer_status,
                            p.progress_pct AS progress_pct,
                            p.telemetry AS telemetry
                     FROM dispatch_batch_items i
@@ -217,6 +219,18 @@ def _build_print_record(db, sub: dict[str, Any]) -> dict[str, Any]:
         parts, slices
     )
     latest_batch = batch_rows[0] if batch_rows else None
+    active_batch_for_eta = next(
+        (
+            b
+            for b in batch_rows
+            if b["batch_state"] not in {"failed", "canceled"}
+            and isinstance(b.get("batch_duration_s"), (int, float))
+            and float(b["batch_duration_s"]) > 0
+        ),
+        None,
+    )
+    if active_batch_for_eta is not None:
+        est_duration_seconds = round(float(active_batch_for_eta["batch_duration_s"]))
 
     cubby = sub.get("cubby") or ""
     if not cubby:
@@ -245,11 +259,18 @@ def _build_print_record(db, sub: dict[str, Any]) -> dict[str, Any]:
         b["batch_state"] in {"printing", "awaiting_clearance"} for b in batch_rows
     ):
         effective_status = "printing"
-    elif "ready_for_pickup" in part_statuses or any(
-        b["batch_state"] in {"awaiting_clearance", "cleared", "completed"}
-        and b.get("outcome") == "success"
-        and (b.get("item_cubby") or cubby)
-        for b in batch_rows
+    elif (
+        part_statuses
+        and part_statuses <= {"ready_for_pickup", "picked_up", "canceled"}
+        and "ready_for_pickup" in part_statuses
+    ) or (
+        not (part_statuses & {"requeued", "needs_student_action"})
+        and any(
+            b["batch_state"] in {"awaiting_clearance", "cleared", "completed"}
+            and b.get("outcome") == "success"
+            and (b.get("item_cubby") or cubby)
+            for b in batch_rows
+        )
     ):
         effective_status = "ready"
     elif "needs_student_action" in part_statuses and not (
@@ -272,10 +293,17 @@ def _build_print_record(db, sub: dict[str, Any]) -> dict[str, Any]:
         progress = 100
     elif effective_status == "printing":
         printing_batch = next(
-            (b for b in batch_rows if b["batch_state"] == "printing"),
+            (b for b in batch_rows if b["batch_state"] in {"printing", "awaiting_clearance"}),
             latest_batch,
         )
-        progress = _printer_progress(printing_batch)
+        if printing_batch and (
+            printing_batch.get("batch_state") == "awaiting_clearance"
+            or printing_batch.get("printer_status") == "finished_needs_clearing"
+            or printing_batch.get("finished_at")
+        ):
+            progress = 100
+        else:
+            progress = _printer_progress(printing_batch)
     else:
         progress = 0
 

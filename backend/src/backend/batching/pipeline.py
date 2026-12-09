@@ -165,7 +165,11 @@ def _resolve_gcode(job: PrintJob, slicer: Slicer | None, workdir: Path | None) -
         produced = Path(slicer(job.source, out_dir))
     else:
         produced = slice_stl(
-            job.source, out_dir, profile=job.profile, printer=job.printer
+            job.source,
+            out_dir,
+            profile=job.profile,
+            printer=job.printer,
+            material=job.material,
         )
     job.gcode_path = produced
     return produced
@@ -246,15 +250,30 @@ def plan_batches(
         for placements in plate_groups:
             items: list[PlacedJob] = []
             parts: list[PlacedPart] = []
+            name_counts: dict[str, int] = {}
             for placement in placements:
                 job, pg = parsed[placement.index]
+                if (
+                    placement.x < -1e-6
+                    or placement.y < -1e-6
+                    or placement.x + placement.w > group_plate.width + 1e-6
+                    or placement.y + placement.h > group_plate.height + 1e-6
+                ):
+                    raise ValueError(
+                        f"job {job.name!r} placement ({placement.x:.2f},{placement.y:.2f} "
+                        f"{placement.w:.2f}x{placement.h:.2f}mm) exceeds plate "
+                        f"{group_plate.width:.2f}x{group_plate.height:.2f}mm"
+                    )
                 items.append(PlacedJob(job=job, parsed=pg, placement=placement))
+                count = name_counts.get(job.name, 0) + 1
+                name_counts[job.name] = count
+                part_name = job.name if count == 1 else f"{job.name}_{count}"
                 # translate (and rotate if packed rotated) so the footprint's min corner lands on the placement
                 fp = pg.footprint or (0.0, 0.0, 0.0, 0.0)
                 parts.append(
                     PlacedPart(
                         index=len(parts),
-                        name=job.name,
+                        name=part_name,
                         parsed=pg,
                         dx=placement.x - fp[0],
                         dy=placement.y - fp[1],

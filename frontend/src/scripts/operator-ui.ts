@@ -18,9 +18,21 @@ export function printerProgressPercent(printer: PrinterProgressInput): number | 
 	return Math.max(0, Math.min(100, Math.round(raw)));
 }
 
+export function printerTransferPercent(printer: PrinterProgressInput): number | null {
+	if (printer.state === "printing") return null;
+	const rawObj = printer.telemetry?.raw as Record<string, unknown> | undefined;
+	const transfer = (rawObj?.transfer ?? printer.telemetry?.transfer) as Record<string, unknown> | undefined;
+	const raw = transfer?.progress;
+	if (typeof raw !== "number" || !Number.isFinite(raw)) return null;
+	const pct = raw <= 1 ? raw * 100 : raw;
+	return Math.max(0, Math.min(100, Math.round(pct)));
+}
+
 export function printerStateLabel(printer: PrinterProgressInput): string {
 	const progress = printerProgressPercent(printer);
 	if (progress !== null) return `Printing · ${progress}%`;
+	const transfer = printerTransferPercent(printer);
+	if (transfer !== null) return `Transferring · ${transfer}%`;
 	return (printer.state ?? "unknown").replaceAll("_", " ");
 }
 

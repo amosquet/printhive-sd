@@ -22,6 +22,12 @@ from fastapi import (
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from . import printer_gateway
+from .copy_tracking import (
+    PackableCopy,
+    pack_single_plate,
+    remaining_copy_indices,
+    remaining_submission_copies,
+)
 from .db import open_db
 from .email_service import enqueue_printing_notifications, flush_notification_outbox
 from .operator_api import (
@@ -52,6 +58,7 @@ class PartModification(BaseModel):
     profile: Literal["draft", "standard", "high_strength"] | None = None
     supports: Literal["operator", "none", "tree", "normal"] | None = None
     support_angle: int | None = Field(default=None, ge=0, le=90)
+    infill_percent: int | None = Field(default=None, ge=0, le=100)
     copies: int | None = Field(default=None, ge=1, le=100)
 
     @field_validator("material", "color")
@@ -95,11 +102,73 @@ class RejectSubmissionRequest(BaseModel):
         return cleaned
 
 
+class CancelQueuedSubmissionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    reason: str | None = Field(default=None, max_length=2000)
+
+
 class DispatchSubmissionRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    printer_id: str = Field(..., min_length=1, max_length=128)
+    printer_id: str | None = Field(default=None, min_length=1, max_length=128)
     start_print: bool = True
+
+
+def _select_best_printer(
+    db,
+    *,
+    material: str,
+    color: str,
+    start_print: bool,
+) -> dict[str, Any] | None:
+    rows = _dicts(
+        db.execute(
+            """SELECT p.id, p.name, p.model_key, p.status, p.held, p.active_batch_id,
+                      p.bed_x_mm, p.bed_y_mm, p.bed_z_mm, p.loaded_material, p.loaded_color,
+                      COALESCE(c.enabled, 0) AS conn_enabled
+               FROM printers p
+               LEFT JOIN printer_connections c ON c.printer_id = p.id"""
+        )
+    )
+    req_mat = material.strip().lower()
+    req_col = color.strip().lower()
+    candidates: list[dict[str, Any]] = []
+    for row in rows:
+        if row["status"] in ("maintenance", "offline"):
+            continue
+        is_idle = (
+            row["status"] == "available"
+            and not bool(row["held"])
+            and row["active_batch_id"] is None
+        )
+        if start_print and not is_idle:
+            continue
+        candidates.append(row)
+    if not candidates:
+        return None
+
+    def _rank(row: dict[str, Any]) -> tuple[int, int, int, int, str]:
+        is_idle = (
+            row["status"] == "available"
+            and not bool(row["held"])
+            and row["active_batch_id"] is None
+        )
+        conn = bool(row.get("conn_enabled"))
+        loaded_mat = str(row.get("loaded_material") or "").strip().lower()
+        loaded_col = str(row.get("loaded_color") or "").strip().lower()
+        mat_match = loaded_mat == req_mat
+        col_match = mat_match and (req_col == "random" or loaded_col == req_col)
+        return (
+            0 if is_idle else 1,
+            0 if conn else 1,
+            0 if col_match else 1,
+            0 if mat_match else 1,
+            str(row["id"]),
+        )
+
+    candidates.sort(key=_rank)
+    return candidates[0]
 
 
 def _color_lookup(materials: list[dict[str, Any]]) -> dict[tuple[str, str], str]:
@@ -133,6 +202,7 @@ def _load_parts_for_submissions(
                        color,
                        supports,
                        support_angle,
+                       infill_percent,
                        units,
                        scale_percent,
                        copies,
@@ -220,6 +290,7 @@ def _load_parts_for_submissions(
                 "color_code": color_code,
                 "supports": row["supports"],
                 "support_angle": row["support_angle"],
+                "infill_percent": row["infill_percent"],
                 "units": row["units"],
                 "scale_percent": float(row["scale_percent"]),
                 "copies": int(row["copies"]),
@@ -523,7 +594,7 @@ def approve_submission(
             str(row["id"]): row
             for row in _dicts(
                 db.execute(
-                    """SELECT id, profile, material, color, supports, support_angle,
+                    """SELECT id, profile, material, color, supports, support_angle, infill_percent,
                               units, scale_percent, copies, mirror, rotation, lifecycle_status
                        FROM print_submission_parts
                        WHERE submission_id = ?""",
@@ -559,6 +630,11 @@ def approve_submission(
                 if "support_angle" in mod.model_fields_set
                 else existing["support_angle"]
             )
+            new_infill_percent = (
+                mod.infill_percent
+                if "infill_percent" in mod.model_fields_set
+                else existing["infill_percent"]
+            )
             new_copies = mod.copies if mod.copies is not None else int(existing["copies"])
 
             slice_sensitive_changed = any(
@@ -571,6 +647,7 @@ def approve_submission(
                     new_profile != str(existing["profile"]),
                     new_supports != str(existing["supports"]),
                     new_support_angle != existing["support_angle"],
+                    new_infill_percent != existing["infill_percent"],
                 ]
             )
             any_changed = (
@@ -592,6 +669,7 @@ def approve_submission(
                            profile = ?,
                            supports = ?,
                            support_angle = ?,
+                           infill_percent = ?,
                            copies = ?,
                            lifecycle_status = CASE
                                WHEN lifecycle_status = 'canceled' THEN 'submitted'
@@ -610,6 +688,7 @@ def approve_submission(
                         new_profile,
                         new_supports,
                         new_support_angle,
+                        new_infill_percent,
                         new_copies,
                         now_iso,
                         mod.part_id,
@@ -639,7 +718,7 @@ def approve_submission(
                    reviewed_at = ?,
                    operator_note = ?,
                    rejection_message = NULL,
-                   status = CASE WHEN status = 'canceled' THEN 'submitted' ELSE status END,
+                   status = CASE WHEN status IN ('submitted', 'canceled') THEN 'slicing' ELSE status END,
                    updated_at = ?
                WHERE id = ?""",
             (
@@ -690,10 +769,206 @@ def approve_submission(
         updated = _fetch_submission_detail(db, submission_id)
 
     background_tasks.add_task(flush_notification_outbox, db_url, auth_token)
+    background_tasks.add_task(slice_and_schedule_submission, db_url, auth_token, submission_id)
     return {
         "submission": updated,
         "modified_parts": modified_parts,
         "invalidated_slices": invalidated_slices,
+        "server_time": now_iso,
+    }
+
+
+def slice_and_schedule_submission(
+    database_url: str,
+    auth_token: str | None,
+    submission_id: str,
+) -> dict[str, Any]:
+    """Slice all .stl parts of an approved submission for every makerspace printer model,
+    then run zero-slice downtime-optimizing batching across idle printers."""
+    from . import dispatch_worker
+    from .batching.slicer import (
+        MACHINE_PRESETS,
+        SlicerUnavailableError,
+        normalize_printer_name,
+    )
+    from .slice_worker import UnsupportedJob, slice_part_for_printer
+
+    log = logging.getLogger(__name__)
+    sliced_count = 0
+    try:
+        with open_db(database_url, auth_token=auth_token) as db:
+            model_rows = db.execute(
+                """SELECT DISTINCT model_key
+                   FROM printers
+                   WHERE status NOT IN ('offline', 'maintenance')"""
+            ).fetchall()
+            model_keys: list[str] = []
+            seen_models: set[str] = set()
+            for (raw_key,) in model_rows:
+                norm = normalize_printer_name(str(raw_key or ""))
+                if norm in MACHINE_PRESETS and norm not in seen_models:
+                    seen_models.add(norm)
+                    model_keys.append(norm)
+
+            part_rows = db.execute(
+                "SELECT id, filename FROM print_submission_parts WHERE submission_id = ? ORDER BY position ASC",
+                (submission_id,),
+            ).fetchall()
+            for part_id_raw, filename_raw in part_rows:
+                if not str(filename_raw).lower().endswith(".stl"):
+                    continue
+                part_id = str(part_id_raw)
+                for model_key in model_keys:
+                    existing = db.execute(
+                        """SELECT 1 FROM part_slices
+                           WHERE part_id = ? AND printer_model_key = ?
+                             AND status = 'completed' AND gcode IS NOT NULL""",
+                        (part_id, model_key),
+                    ).fetchone()
+                    if existing is not None:
+                        continue
+                    try:
+                        slice_part_for_printer(db, part_id, model_key)
+                        sliced_count += 1
+                    except (
+                        UnsupportedJob,
+                        SlicerUnavailableError,
+                        ValueError,
+                        RuntimeError,
+                        OSError,
+                    ) as exc:
+                        log.warning(
+                            "Auto-slice skipped for part %s on %s: %s",
+                            part_id,
+                            model_key,
+                            exc,
+                        )
+    finally:
+        with open_db(database_url, auth_token=auth_token) as db:
+            db.execute(
+                """UPDATE print_submissions
+                   SET status = 'submitted', updated_at = ?
+                   WHERE id = ? AND status = 'slicing'""",
+                (_utc_iso(), submission_id),
+            )
+            db.commit()
+
+    dispatched: list[dict[str, Any]] = []
+    try:
+        dispatched = dispatch_worker.schedule_and_dispatch_printers(
+            database_url, auth_token=auth_token, start_print=True, force=False
+        )
+    except Exception as exc:  # noqa: BLE001
+        log.warning("Auto-schedule after approval failed for %s: %s", submission_id, exc)
+    return {"sliced": sliced_count, "dispatched": dispatched}
+
+
+@router.post("/operator/queue/schedule")
+def trigger_auto_schedule(
+    request: Request,
+    _operator: Annotated[dict[str, Any], Depends(mutation_operator)],
+) -> dict[str, Any]:
+    """Force zero-slice batching & dispatch across idle printers regardless of pending approvals."""
+    from . import dispatch_worker
+
+    db_url, auth_token = _database_config(request)
+    dispatched = dispatch_worker.schedule_and_dispatch_printers(
+        db_url, auth_token=auth_token, start_print=True, force=True
+    )
+    return {"dispatched": dispatched, "server_time": _utc_iso()}
+
+
+@router.post("/operator/queue/{submission_id}/cancel")
+def cancel_queued_submission(
+    submission_id: str,
+    request: Request,
+    operator: Annotated[dict[str, Any], Depends(mutation_operator)],
+    body: CancelQueuedSubmissionRequest | None = None,
+) -> dict[str, Any]:
+    """Cancel a queued or pending submission before it starts printing."""
+    db_url, auth_token = _database_config(request)
+    now_iso = _utc_iso()
+    reason = body.reason.strip() if (body and body.reason and body.reason.strip()) else None
+
+    with open_db(db_url, auth_token=auth_token) as db:
+        sub = _dict_one(
+            db.execute(
+                "SELECT id, title, status, approval_status FROM print_submissions WHERE id = ?",
+                (submission_id,),
+            )
+        )
+        if sub is None:
+            raise HTTPException(404, "Submission not found.")
+        if sub["status"] in ("canceled", "picked_up"):
+            raise HTTPException(
+                409, f"Submission cannot be canceled in status '{sub['status']}'."
+            )
+        active_hw_batch = db.execute(
+            """SELECT b.id
+               FROM dispatch_batches b
+               JOIN dispatch_batch_items dbi ON dbi.batch_id = b.id
+               JOIN print_submission_parts p ON p.id = dbi.part_id
+               WHERE p.submission_id = ?
+                 AND b.state IN ('printing', 'dispatch_pending', 'awaiting_clearance')
+               LIMIT 1""",
+            (submission_id,),
+        ).fetchone()
+        if active_hw_batch is not None:
+            raise HTTPException(
+                409,
+                "Submission is currently printing or awaiting clearance; cancel it from the active printer instead.",
+            )
+
+        ready_batches = db.execute(
+            """SELECT DISTINCT b.id
+               FROM dispatch_batches b
+               JOIN dispatch_batch_items dbi ON dbi.batch_id = b.id
+               JOIN print_submission_parts p ON p.id = dbi.part_id
+               WHERE p.submission_id = ? AND b.state = 'ready'""",
+            (submission_id,),
+        ).fetchall()
+        for (ready_batch_id,) in ready_batches:
+            db.execute(
+                """UPDATE dispatch_batches
+                   SET state = 'canceled', version = version + 1, updated_at = ?
+                   WHERE id = ? AND state = 'ready'""",
+                (now_iso, ready_batch_id),
+            )
+
+        db.execute(
+            """UPDATE print_submission_parts
+               SET lifecycle_status = 'canceled', version = version + 1, updated_at = ?
+               WHERE submission_id = ?
+                 AND lifecycle_status NOT IN ('ready_for_pickup', 'picked_up', 'canceled')""",
+            (now_iso, submission_id),
+        )
+        db.execute(
+            """UPDATE print_submissions
+               SET status = 'canceled', updated_at = ?
+               WHERE id = ?""",
+            (now_iso, submission_id),
+        )
+        db.execute(
+            """INSERT INTO audit_events (
+                   member_id, event_type, entity_type, entity_id, details, created_at
+               ) VALUES (?, 'submission_canceled', 'submission', ?, ?, ?)""",
+            (
+                operator["id"],
+                submission_id,
+                json.dumps(
+                    {
+                        "canceled_by": operator["display_name"],
+                        "reason": reason,
+                    }
+                ),
+                now_iso,
+            ),
+        )
+        db.commit()
+
+    return {
+        "submission_id": submission_id,
+        "status": "canceled",
         "server_time": now_iso,
     }
 
@@ -824,40 +1099,14 @@ def dispatch_approved_submission(
             raise HTTPException(404, "Submission not found.")
         if sub["approval_status"] != "approved":
             raise HTTPException(409, "Submission must be approved before dispatching to a printer.")
-        if sub["status"] in ("queued", "printing", "ready", "picked_up", "canceled"):
+        if sub["status"] in ("ready", "picked_up", "canceled"):
             raise HTTPException(
                 409, f"Submission cannot be dispatched in status '{sub['status']}'."
             )
-        existing_batch = _dict_one(
-            db.execute(
-                """SELECT b.id
-                   FROM dispatch_batches b
-                   JOIN dispatch_batch_items dbi ON dbi.batch_id = b.id
-                   JOIN print_submission_parts p ON p.id = dbi.part_id
-                   WHERE p.submission_id = ? AND b.state NOT IN ('failed', 'canceled')
-                   LIMIT 1""",
-                (submission_id,),
-            )
-        )
-        if existing_batch is not None:
-            raise HTTPException(409, "Submission already has an active dispatch batch.")
-
-        printer = _dict_one(
-            db.execute(
-                """SELECT id, name, model_key, status, held, active_batch_id
-                   FROM printers
-                   WHERE id = ?""",
-                (body.printer_id,),
-            )
-        )
-        if printer is None:
-            raise HTTPException(404, "Target printer not found.")
-        if printer["status"] != "available" or printer["held"] or printer["active_batch_id"]:
-            raise HTTPException(409, "Target printer is unavailable for dispatch.")
 
         parts = _dicts(
             db.execute(
-                """SELECT id, filename, material, color, profile
+                """SELECT id, filename, material, color, profile, copies
                    FROM print_submission_parts
                    WHERE submission_id = ?
                    ORDER BY position ASC""",
@@ -874,7 +1123,53 @@ def dispatch_approved_submission(
             )
         part = parts[0]
 
+        if body.printer_id is not None:
+            printer = _dict_one(
+                db.execute(
+                    """SELECT id, name, model_key, status, held, active_batch_id, bed_x_mm, bed_y_mm
+                       FROM printers
+                       WHERE id = ?""",
+                    (body.printer_id,),
+                )
+            )
+            if printer is None:
+                raise HTTPException(404, "Target printer not found.")
+            if body.start_print:
+                if printer["status"] != "available" or printer["held"] or printer["active_batch_id"]:
+                    raise HTTPException(409, "Target printer is unavailable for dispatch.")
+            elif printer["status"] in ("maintenance", "offline"):
+                raise HTTPException(409, "Target printer is offline or in maintenance.")
+            selected_printer_id = str(printer["id"])
+            assign_printer = True
+        else:
+            printer = _select_best_printer(
+                db,
+                material=str(part["material"]),
+                color=str(part["color"]),
+                start_print=body.start_print,
+            )
+            if printer is None:
+                raise HTTPException(409, "No compatible printers are available.")
+            selected_printer_id = str(printer["id"])
+            assign_printer = body.start_print
+
         part_id = str(part["id"])
+        copies = int(part.get("copies") or 1)
+        rem_copies = remaining_copy_indices(db, part_id, copies)
+        if copies == 1:
+            if sub["status"] in ("queued", "printing"):
+                raise HTTPException(
+                    409, f"Submission cannot be dispatched in status '{sub['status']}'."
+                )
+            if not rem_copies:
+                raise HTTPException(409, "Submission already has an active dispatch batch.")
+        elif not rem_copies:
+            if sub["status"] in ("queued", "printing"):
+                raise HTTPException(
+                    409, f"Submission cannot be dispatched in status '{sub['status']}'."
+                )
+            raise HTTPException(409, "Submission already has an active dispatch batch.")
+
         model_key = str(printer["model_key"])
         slice_row = _dict_one(
             db.execute(
@@ -920,7 +1215,7 @@ def dispatch_approved_submission(
         claimed_part = db.execute(
             """UPDATE print_submission_parts
                SET lifecycle_status = 'queued', version = version + 1, updated_at = ?
-               WHERE id = ? AND lifecycle_status IN ('submitted', 'requeued')""",
+               WHERE id = ? AND lifecycle_status IN ('submitted', 'requeued', 'printing')""",
             (now_iso, part_id),
         )
         part_claimed = claimed_part.rowcount == 1
@@ -971,6 +1266,34 @@ def dispatch_approved_submission(
             _restore_submission_claim()
             raise HTTPException(502, f"Slicing failed: {exc}") from exc
 
+    packable = [
+        PackableCopy(
+            submission_id=submission_id,
+            part_id=part_id,
+            copy_index=copy_idx,
+            slice_id=slice_id or "",
+            filename=str(part["filename"]),
+            title=str(sub["title"]),
+            material=str(part["material"]),
+            color=str(part["color"]),
+            profile=str(part["profile"]),
+            gcode_bytes=gcode_bytes,
+            duration_s=duration_s,
+            filament_mm=filament_mm,
+            created_at=str(sub["created_at"]),
+        )
+        for copy_idx in rem_copies
+    ]
+    packed = pack_single_plate(
+        packable,
+        model_key,
+        bed_x_mm=printer["bed_x_mm"],
+        bed_y_mm=printer["bed_y_mm"],
+    )
+    gcode_bytes = packed.gcode_bytes
+    duration_s = packed.duration_s
+    filament_mm = packed.filament_mm
+
     stem = "".join(
         ch if (ch.isalnum() or ch in ("-", "_")) else "_"
         for ch in Path(str(part["filename"])).stem
@@ -985,7 +1308,7 @@ def dispatch_approved_submission(
                 """UPDATE printers
                    SET status = 'printing', active_batch_id = ?, updated_at = ?
                    WHERE id = ? AND status = 'available' AND held = 0 AND active_batch_id IS NULL""",
-                (batch_id, now_iso, body.printer_id),
+                (batch_id, now_iso, selected_printer_id),
             )
             printer_claimed = claimed.rowcount == 1
             if printer_claimed:
@@ -1003,46 +1326,56 @@ def dispatch_approved_submission(
                 """UPDATE printers
                    SET status = 'available', active_batch_id = NULL, updated_at = ?
                    WHERE id = ? AND active_batch_id = ?""",
-                (_utc_iso(), body.printer_id, batch_id),
+                (_utc_iso(), selected_printer_id, batch_id),
             )
             db.commit()
 
-    try:
-        adapter = printer_gateway.get_adapter_for_printer(
-            body.printer_id, db_url, auth_token=auth_token
-        )
-    except PrinterError as exc:
-        _release_printer_claim()
-        _restore_part_claim()
-        _restore_submission_claim()
-        raise HTTPException(400, str(exc)) from exc
-    except Exception:
-        _release_printer_claim()
-        _restore_part_claim()
-        _restore_submission_claim()
-        raise
+    if not body.start_print and (
+        not assign_printer
+        or printer["status"] != "available"
+        or printer["held"]
+        or printer["active_batch_id"]
+    ):
+        remote_path: str | None = None
+        started = False
+    else:
+        try:
+            adapter = printer_gateway.get_adapter_for_printer(
+                selected_printer_id, db_url, auth_token=auth_token
+            )
+        except PrinterError as exc:
+            _release_printer_claim()
+            _restore_part_claim()
+            _restore_submission_claim()
+            raise HTTPException(400, str(exc)) from exc
+        except Exception:
+            _release_printer_claim()
+            _restore_part_claim()
+            _restore_submission_claim()
+            raise
 
-    try:
-        upload_res = adapter.upload_gcode(
-            gcode_filename, gcode_bytes, start_print=body.start_print
-        )
-    except PrinterError as exc:
-        _release_printer_claim()
-        _restore_part_claim()
-        _restore_submission_claim()
-        raise HTTPException(502, f"Printer upload failed: {exc}") from exc
-    except Exception:
-        _release_printer_claim()
-        _restore_part_claim()
-        _restore_submission_claim()
-        raise
-    finally:
-        close_fn = getattr(adapter, "close", None)
-        if callable(close_fn):
-            close_fn()
+        try:
+            upload_res = adapter.upload_gcode(
+                gcode_filename, gcode_bytes, start_print=body.start_print
+            )
+            remote_path = upload_res.remote_path
+            started = upload_res.started
+        except PrinterError as exc:
+            _release_printer_claim()
+            _restore_part_claim()
+            _restore_submission_claim()
+            raise HTTPException(502, f"Printer upload failed: {exc}") from exc
+        except Exception:
+            _release_printer_claim()
+            _restore_part_claim()
+            _restore_submission_claim()
+            raise
+        finally:
+            close_fn = getattr(adapter, "close", None)
+            if callable(close_fn):
+                close_fn()
 
     batch_state = "printing" if body.start_print else "ready"
-    sub_status = "printing" if body.start_print else "queued"
     part_status = "printing" if body.start_print else "queued"
     with open_db(db_url, auth_token=auth_token) as db:
         db.execute(
@@ -1053,7 +1386,7 @@ def dispatch_approved_submission(
                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 batch_id,
-                body.printer_id,
+                selected_printer_id if assign_printer else None,
                 model_key,
                 sub["title"],
                 part["material"],
@@ -1069,17 +1402,31 @@ def dispatch_approved_submission(
                 now_iso,
             ),
         )
-        db.execute(
-            """INSERT INTO dispatch_batch_items (
-                   batch_id, part_id, copy_index, part_slice_id, width_mm, height_mm, rotated_90
-               ) VALUES (?, ?, 0, ?, 0, 0, 0)""",
-            (batch_id, part_id, slice_id),
-        )
+        for placed in packed.items:
+            db.execute(
+                """INSERT INTO dispatch_batch_items (
+                       batch_id, part_id, copy_index, part_slice_id,
+                       placement_x_mm, placement_y_mm, width_mm, height_mm, rotated_90
+                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    batch_id,
+                    part_id,
+                    placed.item.copy_index,
+                    slice_id,
+                    placed.x_mm,
+                    placed.y_mm,
+                    float(placed.width_mm),
+                    float(placed.height_mm),
+                    1 if placed.rotated_90 else 0,
+                ),
+            )
+        rem_after = remaining_submission_copies(db, submission_id)
+        effective_sub_status = "printing" if (body.start_print and rem_after == 0) else "queued"
         db.execute(
             """UPDATE print_submissions
                SET status = ?, updated_at = ?
                WHERE id = ?""",
-            (sub_status, now_iso, submission_id),
+            (effective_sub_status, now_iso, submission_id),
         )
         db.execute(
             """UPDATE print_submission_parts
@@ -1096,10 +1443,11 @@ def dispatch_approved_submission(
                 json.dumps(
                     {
                         "reviewed_by": operator["display_name"],
-                        "printer_id": body.printer_id,
+                        "printer_id": selected_printer_id if assign_printer else None,
+                        "printer_model_key": model_key,
                         "batch_id": batch_id,
-                        "remote_path": upload_res.remote_path,
-                        "started": upload_res.started,
+                        "remote_path": remote_path,
+                        "started": started,
                     }
                 ),
                 now_iso,
@@ -1108,7 +1456,7 @@ def dispatch_approved_submission(
         if body.start_print:
             printer_gateway.sync_printer_loaded_filament(
                 db,
-                body.printer_id,
+                selected_printer_id,
                 part["material"],
                 part["color"],
                 now_iso,
@@ -1124,17 +1472,19 @@ def dispatch_approved_submission(
     if body.start_print:
         background_tasks.add_task(flush_notification_outbox, db_url, auth_token)
 
-    try:
-        printer_gateway.refresh_printer(body.printer_id, db_url, auth_token=auth_token)
-    except PrinterError as exc:
-        logging.getLogger(__name__).warning("Post-dispatch refresh skipped: %s", exc)
+    if assign_printer:
+        try:
+            printer_gateway.refresh_printer(selected_printer_id, db_url, auth_token=auth_token)
+        except PrinterError as exc:
+            logging.getLogger(__name__).warning("Post-dispatch refresh skipped: %s", exc)
 
     return {
         "batch_id": batch_id,
-        "printer_id": body.printer_id,
-        "printer_name": printer["name"],
-        "remote_path": upload_res.remote_path,
-        "started": upload_res.started,
+        "printer_id": selected_printer_id if assign_printer else None,
+        "printer_name": printer["name"] if assign_printer else None,
+        "printer_model_key": model_key,
+        "remote_path": remote_path,
+        "started": started,
         "duration_s": duration_s,
         "filament_mm": filament_mm,
         "server_time": now_iso,

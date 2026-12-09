@@ -58,6 +58,8 @@ class ParsedGcode:
     duration_s: float | None
     filament_mm: float | None
     source: str = ""
+    relative_e: bool = True
+    uses_relative_xyz: bool = False
 
     @property
     def layer_heights(self) -> list[float]:
@@ -98,14 +100,37 @@ def parse_duration(text: str) -> float | None:
     return seconds if found else None
 
 
-def _scan_footprint_and_mode(lines: list[str]) -> tuple[tuple[float, float, float, float] | None, bool]:
-    """Bounding box over XY of extrusion moves (E > 0). Returns (bbox, relative_e)."""
+def _scan_footprint_and_mode(
+    lines: list[str],
+    initial_lines: list[str] | None = None,
+) -> tuple[tuple[float, float, float, float] | None, bool, bool]:
+    """Bounding box over XY of extrusion moves (E > 0). Returns (bbox, relative_e, uses_relative_xyz)."""
 
     min_x = min_y = float("inf")
     max_x = max_y = float("-inf")
     found = False
     relative_e = True  # Orca profiles use M83; refined while scanning
+    relative_xyz = False
+    uses_relative_xyz = False
     last_abs_e = 0.0
+
+    for line in initial_lines or ():
+        code = line.split(";", 1)[0].strip()
+        if code == "M83":
+            relative_e = True
+        elif code == "M82":
+            relative_e = False
+        elif code == "G90":
+            relative_xyz = False
+        elif code == "G91":
+            relative_xyz = True
+        elif code.startswith("G92"):
+            g92_params = _parse_params(code)
+            if "E" in g92_params:
+                last_abs_e = g92_params["E"]
+
+    cur_x: float | None = None
+    cur_y: float | None = None
     for line in lines:
         code = line.split(";", 1)[0].strip()
         if code == "M83":
@@ -114,6 +139,12 @@ def _scan_footprint_and_mode(lines: list[str]) -> tuple[tuple[float, float, floa
         if code == "M82":
             relative_e = False
             continue
+        if code == "G90":
+            relative_xyz = False
+            continue
+        if code == "G91":
+            relative_xyz = True
+            continue
         if code.startswith("G92"):
             g92_params = _parse_params(code)
             if "E" in g92_params:
@@ -121,7 +152,14 @@ def _scan_footprint_and_mode(lines: list[str]) -> tuple[tuple[float, float, floa
             continue
         if not _MOTION_RE.match(line):
             continue
+        if relative_xyz:
+            uses_relative_xyz = True
         params = _parse_params(line)
+        prev_x, prev_y = cur_x, cur_y
+        if "X" in params:
+            cur_x = (cur_x or 0.0) + params["X"] if relative_xyz else params["X"]
+        if "Y" in params:
+            cur_y = (cur_y or 0.0) + params["Y"] if relative_xyz else params["Y"]
         if "E" not in params:
             continue
         if relative_e:
@@ -131,18 +169,19 @@ def _scan_footprint_and_mode(lines: list[str]) -> tuple[tuple[float, float, floa
             last_abs_e = params["E"]
         if not extruding or ("X" not in params and "Y" not in params):
             continue
-        x = params.get("X", float("nan"))
-        y = params.get("Y", float("nan"))
-        if "X" in params:
-            min_x = min(min_x, x)
-            max_x = max(max_x, x)
-        if "Y" in params:
-            min_y = min(min_y, y)
-            max_y = max(max_y, y)
-        found = True
-    if not found:
-        return None, relative_e
-    return (min_x, min_y, max_x, max_y), relative_e
+        for px in (prev_x, cur_x):
+            if px is not None:
+                min_x = min(min_x, px)
+                max_x = max(max_x, px)
+                found = True
+        for py in (prev_y, cur_y):
+            if py is not None:
+                min_y = min(min_y, py)
+                max_y = max(max_y, py)
+                found = True
+    if not found or min_x == float("inf") or min_y == float("inf"):
+        return None, relative_e, uses_relative_xyz
+    return (min_x, min_y, max_x, max_y), relative_e, uses_relative_xyz
 
 
 def parse_gcode(text: str, source: str = "") -> ParsedGcode:
@@ -176,8 +215,17 @@ def parse_gcode(text: str, source: str = "") -> ParsedGcode:
     )
     if custom_end is not None:
         end_start = custom_end
-        while end_start > last_layer_idx and body[end_start - 1].strip().startswith("M106"):
-            end_start -= 1
+        while end_start > last_layer_idx:
+            prev_ln = body[end_start - 1].strip()
+            cmd = prev_ln.split(";", 1)[0].strip()
+            is_fan_off = cmd == "M107" or bool(re.match(r"^M106\b.*\bS0(?:\.0*)?\b", cmd))
+            is_benign_comment = prev_ln.startswith(";") and not (
+                prev_ln == LAYER_MARKER or prev_ln.startswith((";Z:", "; stop printing"))
+            )
+            if prev_ln == "" or is_fan_off or is_benign_comment:
+                end_start -= 1
+            else:
+                break
     else:
         last_motion = -1
         for i, ln in enumerate(body):
@@ -238,7 +286,8 @@ def parse_gcode(text: str, source: str = "") -> ParsedGcode:
         kept = cur_lines[: last_mot + 1]
         carry_m106: list[str] = []
         for ln in cur_lines[last_mot + 1 :]:
-            if ln.split(";", 1)[0].strip().startswith("M106"):
+            cmd = ln.split(";", 1)[0].strip()
+            if cmd.startswith(("M106", "M107")):
                 carry_m106.append(ln)
             else:
                 kept.append(ln)
@@ -253,7 +302,9 @@ def parse_gcode(text: str, source: str = "") -> ParsedGcode:
                 next_lines[:insert_at] + carry_m106 + next_lines[insert_at:]
             )
 
-    footprint, _ = _scan_footprint_and_mode(body)
+    footprint, relative_e, uses_relative_xyz = _scan_footprint_and_mode(
+        body, initial_lines=start_lines
+    )
 
     duration_s: float | None = None
     for ln in lines:
@@ -281,6 +332,8 @@ def parse_gcode(text: str, source: str = "") -> ParsedGcode:
         duration_s=duration_s,
         filament_mm=filament_mm,
         source=source,
+        relative_e=relative_e,
+        uses_relative_xyz=uses_relative_xyz,
     )
 
 
@@ -373,11 +426,30 @@ def first_xy_index(lines: list[str]) -> int | None:
     return None
 
 
-def first_xy(lines: list[str]) -> tuple[float, float] | None:
-    """First X/Y target of a (already translated) line list, if any."""
+def first_xy_axes(lines: list[str]) -> tuple[float | None, float | None] | None:
+    """First X and Y coordinates seen in motion lines, without fabricating 0.0."""
 
     idx = first_xy_index(lines)
     if idx is None:
         return None
-    params = _parse_params(lines[idx])
-    return (params.get("X", 0.0), params.get("Y", 0.0))
+    x: float | None = None
+    y: float | None = None
+    for ln in lines[idx:]:
+        if _MOTION_RE.match(ln):
+            params = _parse_params(ln)
+            if x is None and "X" in params:
+                x = params["X"]
+            if y is None and "Y" in params:
+                y = params["Y"]
+            if x is not None and y is not None:
+                break
+    return (x, y)
+
+
+def first_xy(lines: list[str]) -> tuple[float, float] | None:
+    """First X/Y target of a (already translated) line list, if both axes are present."""
+
+    axes = first_xy_axes(lines)
+    if axes is None or axes[0] is None or axes[1] is None:
+        return None
+    return (axes[0], axes[1])

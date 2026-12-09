@@ -87,6 +87,7 @@ def _prepare_slice_configs(
     filament_profile: dict[str, Any],
     supports: str | None = None,
     support_angle: int | None = None,
+    infill_percent: int | None = None,
 ) -> tuple[str, str, str]:
     profiles_dir = default_profiles_dir()
     machine_file = profiles_dir / machine_preset_for_printer(printer)
@@ -105,6 +106,9 @@ def _prepare_slice_configs(
         proc_modified = True
     if support_angle is not None:
         proc_data["support_threshold_angle"] = str(int(support_angle))
+        proc_modified = True
+    if infill_percent is not None:
+        proc_data["sparse_infill_density"] = f"{int(infill_percent)}%"
         proc_modified = True
     if filament_profile.get("bed_type") and proc_data.get("curr_bed_type") != filament_profile["bed_type"]:
         proc_data["curr_bed_type"] = filament_profile["bed_type"]
@@ -150,12 +154,16 @@ def _printer(printer: str) -> str:
 
 
 def _validate_part(filename: str, settings: dict) -> PartSettings:
-    part = PartSettings.model_validate(settings)
+    raw_copies = settings.get("copies", 1)
+    if not isinstance(raw_copies, int) or isinstance(raw_copies, bool) or raw_copies < 1 or raw_copies > 100:
+        raise UnsupportedJob("copies must be between 1 and 100")
+    normalized = dict(settings)
+    normalized["copies"] = 1
+    part = PartSettings.model_validate(normalized)
+    part = part.model_copy(update={"copies": raw_copies})
     unsupported = []
     if Path(filename).suffix.lower() != ".stl":
         unsupported.append("only STL is supported")
-    if part.copies != 1:
-        unsupported.append("only one copy is supported")
     if part.material.strip().lower() != "pla":
         unsupported.append("only PLA is supported by the pinned profiles")
     if part.supports != "operator" or part.supportAngle is not None:
@@ -256,12 +264,15 @@ def slice_part_for_printer(
     part_id: str,
     printer_model_key: str,
     *,
-    slicer=slice_stl,
+    slicer=None,
+    claim_token: str | None = None,
 ) -> dict[str, Any]:
     """Slice one part (with operator transforms & support overrides) and cache in part_slices."""
+    if slicer is None:
+        slicer = slice_stl
     printer = _printer(printer_model_key)
     row = db.execute(
-        """SELECT filename, profile, material, color, supports, support_angle,
+        """SELECT filename, profile, material, color, supports, support_angle, infill_percent,
                   units, scale_percent, copies, mirror, rotation, model
            FROM print_submission_parts
            WHERE id = ?""",
@@ -276,6 +287,7 @@ def slice_part_for_printer(
         _color,
         supports,
         support_angle,
+        infill_percent,
         units,
         scale_percent,
         _copies,
@@ -326,6 +338,7 @@ def slice_part_for_printer(
             filament_profile=filament_profile,
             supports=supports,
             support_angle=support_angle,
+            infill_percent=infill_percent,
         )
 
         output = _invoke_slicer(
@@ -363,35 +376,71 @@ def slice_part_for_printer(
             (part_id, printer),
         ).fetchone()
         if existing:
-            db.execute(
-                """UPDATE part_slices
-                   SET status = 'completed',
-                       gcode = ?,
-                       gcode_sha256 = ?,
-                       duration_s = ?,
-                       filament_mm = ?,
-                       footprint_min_x = ?,
-                       footprint_min_y = ?,
-                       footprint_max_x = ?,
-                       footprint_max_y = ?,
-                       layer_count = ?,
-                       error = NULL,
-                       updated_at = ?
-                   WHERE id = ?""",
-                (
-                    gcode,
-                    gcode_sha,
-                    float(duration),
-                    float(filament_mm),
-                    min_x,
-                    min_y,
-                    max_x,
-                    max_y,
-                    len(parsed.layers),
-                    now_iso,
-                    existing[0],
-                ),
-            )
+            if claim_token is not None:
+                cur = db.execute(
+                    """UPDATE part_slices
+                       SET status = 'completed',
+                           gcode = ?,
+                           gcode_sha256 = ?,
+                           duration_s = ?,
+                           filament_mm = ?,
+                           footprint_min_x = ?,
+                           footprint_min_y = ?,
+                           footprint_max_x = ?,
+                           footprint_max_y = ?,
+                           layer_count = ?,
+                           claim_token = NULL,
+                           lease_until = NULL,
+                           error = NULL,
+                           updated_at = ?
+                       WHERE id = ? AND claim_token = ?""",
+                    (
+                        gcode,
+                        gcode_sha,
+                        float(duration),
+                        float(filament_mm),
+                        min_x,
+                        min_y,
+                        max_x,
+                        max_y,
+                        len(parsed.layers),
+                        now_iso,
+                        existing[0],
+                        claim_token,
+                    ),
+                )
+                if cur.rowcount != 1:
+                    raise UnsupportedJob("Slice lease was lost before completion")
+            else:
+                db.execute(
+                    """UPDATE part_slices
+                       SET status = 'completed',
+                           gcode = ?,
+                           gcode_sha256 = ?,
+                           duration_s = ?,
+                           filament_mm = ?,
+                           footprint_min_x = ?,
+                           footprint_min_y = ?,
+                           footprint_max_x = ?,
+                           footprint_max_y = ?,
+                           layer_count = ?,
+                           error = NULL,
+                           updated_at = ?
+                       WHERE id = ?""",
+                    (
+                        gcode,
+                        gcode_sha,
+                        float(duration),
+                        float(filament_mm),
+                        min_x,
+                        min_y,
+                        max_x,
+                        max_y,
+                        len(parsed.layers),
+                        now_iso,
+                        existing[0],
+                    ),
+                )
         else:
             db.execute(
                 """INSERT INTO part_slices (
@@ -416,6 +465,12 @@ def slice_part_for_printer(
                     now_iso,
                 ),
             )
+        db.execute(
+            """UPDATE print_submission_parts
+               SET bbox_x_mm = ?, bbox_y_mm = ?, bbox_z_mm = ?, updated_at = ?
+               WHERE id = ?""",
+            (x, y, z, now_iso, part_id),
+        )
         db.commit()
         return {
             "gcode": gcode,
@@ -499,7 +554,9 @@ def process_one(
     try:
         if apply_transforms:
             with open_db(database_url, auth_token=auth_token) as db:
-                slice_part_for_printer(db, str(part_id), printer, slicer=slicer)
+                slice_part_for_printer(
+                    db, str(part_id), printer, slicer=slicer, claim_token=token
+                )
             return UUID(submission_id)
 
         with open_db(database_url, auth_token=auth_token) as db:
@@ -510,7 +567,7 @@ def process_one(
             if count != 1:
                 raise UnsupportedJob("only submissions with one part are supported")
             row = db.execute(
-                """SELECT filename, profile, material, color, supports, support_angle,
+                """SELECT filename, profile, material, color, supports, support_angle, infill_percent,
                           units, scale_percent, copies, mirror, rotation, model
                    FROM print_submission_parts
                    WHERE id = ?""",
@@ -526,6 +583,7 @@ def process_one(
             color,
             supports,
             support_angle,
+            infill_percent,
             units,
             scale_percent,
             copies,
@@ -574,6 +632,7 @@ def process_one(
                 profile=part.profile,
                 material=part.material,
                 filament_profile=filament_profile,
+                infill_percent=infill_percent,
             )
             output = _invoke_slicer(
                 slicer,
@@ -698,7 +757,7 @@ def eligibility(
     printer = _printer(printer)
     with open_db(database_url, auth_token=auth_token) as db:
         rows = db.execute(
-            """SELECT s.id, s.created_at, ps.duration_s
+            """SELECT s.id, s.created_at, ps.duration_s * p.copies
                FROM part_slices ps
                JOIN print_submission_parts p ON p.id = ps.part_id
                JOIN print_submissions s ON s.id = p.submission_id
