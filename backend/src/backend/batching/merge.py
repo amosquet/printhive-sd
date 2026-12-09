@@ -16,9 +16,19 @@ cannot be interleaved and are rejected by :func:`merge_parts`.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 
-from .gcode import ParsedGcode, first_xy, first_xy_index, parse_gcode, translate_layer
+from .gcode import (
+    _MOTION_RE,
+    GcodeFormatError,
+    ParsedGcode,
+    _parse_params,
+    first_xy_axes,
+    first_xy_index,
+    parse_gcode,
+    translate_layer,
+)
 
 _Z_KEY_EPS = 1e-6
 
@@ -72,6 +82,54 @@ def _layer_grid(layers_zs: list[list[float]]) -> list[float]:
     return grid
 
 
+def _is_stripped_batch_cmd(line: str) -> bool:
+    cmd = line.split(";", 1)[0].strip()
+    return bool(re.match(r"^M(?:486|73)\b", cmd))
+
+
+def _combined_placed_bbox(parts: list[PlacedPart]) -> tuple[float, float, float, float] | None:
+    min_x = min_y = float("inf")
+    max_x = max_y = float("-inf")
+    found = False
+    for p in parts:
+        fp = p.parsed.footprint
+        if fp is None:
+            continue
+        f_min_x, f_min_y, f_max_x, f_max_y = fp
+        if p.rotated:
+            w = f_max_y - f_min_y
+            h = f_max_x - f_min_x
+            x0, y0 = f_min_x + p.dx, f_min_y + p.dy
+            x1, y1 = x0 + w, y0 + h
+        else:
+            x0, y0 = f_min_x + p.dx, f_min_y + p.dy
+            x1, y1 = f_max_x + p.dx, f_max_y + p.dy
+        min_x = min(min_x, x0)
+        min_y = min(min_y, y0)
+        max_x = max(max_x, x1)
+        max_y = max(max_y, y1)
+        found = True
+    if not found:
+        return None
+    return (min_x, min_y, max_x, max_y)
+
+
+def _format_travel_line(
+    target: tuple[float | None, float | None],
+    travel_feedrate: float,
+    part_name: str,
+) -> str | None:
+    tx, ty = target
+    coords: list[str] = []
+    if tx is not None:
+        coords.append(f"X{tx:.3f}")
+    if ty is not None:
+        coords.append(f"Y{ty:.3f}")
+    if not coords:
+        return None
+    return f"G1 {' '.join(coords)} F{travel_feedrate:.0f} ; travel to {part_name}"
+
+
 def merge_parts(
     parts: list[PlacedPart],
     travel_feedrate: float = 7200.0,
@@ -81,6 +139,15 @@ def merge_parts(
 
     if not parts:
         raise ValueError("no parts to merge")
+    for p in parts:
+        if not p.parsed.relative_e:
+            raise GcodeFormatError(
+                f"{p.name}: absolute extrusion (M82) is not supported for batch merging; requires M83"
+            )
+        if p.parsed.uses_relative_xyz:
+            raise GcodeFormatError(
+                f"{p.name}: relative XYZ positioning (G91) is not supported for batch merging"
+            )
     grid = _layer_grid([p.parsed.layer_heights for p in parts])
 
     out: list[str] = []
@@ -96,35 +163,149 @@ def merge_parts(
     out.append("")
     out.append("; EXECUTABLE_BLOCK_START")
 
-    start_lines = parts[0].parsed.start_lines
+    comb_bbox = _combined_placed_bbox(parts)
+    start_lines: list[str] = []
+    has_g90 = False
+    has_m83 = False
+    for ln in parts[0].parsed.start_lines:
+        cmd = ln.split(";", 1)[0].strip()
+        if re.match(r"^M486\b", cmd):
+            continue
+        if cmd == "G90":
+            has_g90 = True
+        elif cmd == "M83":
+            has_m83 = True
+        if cmd.startswith("M555 ") and comb_bbox is not None:
+            x0 = max(0.0, comb_bbox[0])
+            y0 = max(0.0, comb_bbox[1])
+            w = max(0.0, comb_bbox[2] - x0)
+            h = max(0.0, comb_bbox[3] - y0)
+            ln = f"M555 X{x0:.3f} Y{y0:.3f} W{w:.3f} H{h:.3f} ; define print area"
+        start_lines.append(ln)
+    if not has_g90:
+        start_lines.append("G90 ; use absolute coordinates")
+    if not has_m83:
+        start_lines.append("M83 ; use relative distances for extrusion")
     out.extend(start_lines)
     out.append(f"M486 T{len(parts)} ; total printable objects on this plate")
     out.append("")
+
+    is_retracted = False
+    last_part_index: int | None = None
+    part_last_feedrate: dict[int, float] = {}
+
+    def _track_line(ln: str, part_idx: int) -> None:
+        nonlocal is_retracted
+        cmd = ln.split(";", 1)[0].strip()
+        if cmd == "G10":
+            is_retracted = True
+            return
+        if cmd == "G11":
+            is_retracted = False
+            return
+        if _MOTION_RE.match(ln):
+            params = _parse_params(ln)
+            if "F" in params:
+                part_last_feedrate[part_idx] = params["F"]
+            if "E" in params:
+                if params["E"] < 0:
+                    is_retracted = True
+                elif params["E"] > 0:
+                    is_retracted = False
 
     for z in grid:
         for part in parts:
             layer = next((l for l in part.parsed.layers if abs(l.z - z) <= _Z_KEY_EPS), None)
             if layer is None:
                 continue
-            translated = translate_layer(
-                layer,
-                part.dx,
-                part.dy,
-                rotated=part.rotated,
-                footprint=part.parsed.footprint,
-            )
-            target = first_xy(translated)
+            translated = [
+                ln
+                for ln in translate_layer(
+                    layer,
+                    part.dx,
+                    part.dy,
+                    rotated=part.rotated,
+                    footprint=part.parsed.footprint,
+                )
+                if not _is_stripped_batch_cmd(ln)
+            ]
+            target = first_xy_axes(translated)
             split_idx = first_xy_index(translated)
             if split_idx is None:
                 split_idx = len(translated)
-            out.extend(translated[:split_idx])
-            out.append(f"M486 S{part.index} ; {part.name}")
-            if target is not None:
-                out.append(f"G1 X{target[0]:.3f} Y{target[1]:.3f} F{travel_feedrate:.0f} ; travel to {part.name}")
-            out.extend(translated[split_idx:])
+            prefix = translated[:split_idx]
+            rest = translated[split_idx:]
+            travel_line = _format_travel_line(target, travel_feedrate, part.name) if target is not None else None
+
+            if last_part_index is not None and last_part_index != part.index:
+                retract_lines: list[str] = []
+                z_lines: list[str] = []
+                other_prefix: list[str] = []
+                for ln in prefix:
+                    cmd = ln.split(";", 1)[0].strip()
+                    if cmd == "G10":
+                        retract_lines.append(ln)
+                    elif _MOTION_RE.match(ln):
+                        p = _parse_params(ln)
+                        if "E" in p and p["E"] < 0 and "Z" not in p:
+                            retract_lines.append(ln)
+                        elif "Z" in p:
+                            z_lines.append(ln)
+                        else:
+                            other_prefix.append(ln)
+                    else:
+                        other_prefix.append(ln)
+
+                for ln in other_prefix:
+                    out.append(ln)
+                    _track_line(ln, part.index)
+                for ln in retract_lines:
+                    out.append(ln)
+                    _track_line(ln, part.index)
+
+                injected_retract = False
+                if not is_retracted:
+                    out.append("G1 E-0.8 F2400 ; retract before part switch")
+                    is_retracted = True
+                    injected_retract = True
+
+                out.append(f"M486 S{part.index} ; {part.name}")
+                if travel_line is not None:
+                    out.append(travel_line)
+                for ln in z_lines:
+                    out.append(ln)
+                    _track_line(ln, part.index)
+                if injected_retract:
+                    out.append("G1 E0.8 F2400 ; unretract after part switch")
+                    is_retracted = False
+
+                first_mot = next((ln for ln in rest if _MOTION_RE.match(ln)), None)
+                if (
+                    travel_line is not None
+                    and first_mot is not None
+                    and "F" not in _parse_params(first_mot)
+                    and part.index in part_last_feedrate
+                ):
+                    out.append(f"G1 F{part_last_feedrate[part.index]:.0f} ; restore feedrate")
+                for ln in rest:
+                    out.append(ln)
+                    _track_line(ln, part.index)
+            else:
+                for ln in prefix:
+                    out.append(ln)
+                    _track_line(ln, part.index)
+                out.append(f"M486 S{part.index} ; {part.name}")
+                if travel_line is not None:
+                    out.append(travel_line)
+                for ln in rest:
+                    out.append(ln)
+                    _track_line(ln, part.index)
+
+            last_part_index = part.index
         out.append("")
 
-    out.extend(parts[0].parsed.end_lines)
+    tallest = max(parts, key=lambda p: p.parsed.layer_heights[-1] if p.parsed.layer_heights else 0.0)
+    out.extend(tallest.parsed.end_lines)
     out.append("; EXECUTABLE_BLOCK_END")
 
     total_filament = sum(p.parsed.filament_mm or 0.0 for p in parts)

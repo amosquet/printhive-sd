@@ -587,3 +587,95 @@ def test_dashboard_empty_tasks_and_no_shift(operator_database):
         assert payload["shift"] is None
         printers = client.get("/api/operator/printers").json()["printers"]
         assert all(p["current_job_title"] is None and p["last_job_title"] is None for p in printers)
+
+
+def test_partial_clearance_per_copy_index(operator_database):
+    plate_id = str(uuid4())
+    now_iso = _utc_iso(datetime.now(UTC))
+
+    with open_db(operator_database) as db:
+        sub_id, (part_id,) = _insert_submission_with_parts(
+            db,
+            title="Two copies",
+            email="student@purdue.edu",
+            filenames=["widget.stl"],
+        )
+        db.execute("UPDATE print_submissions SET approval_status = 'approved' WHERE id = ?", (sub_id,))
+        db.execute("UPDATE print_submission_parts SET copies = 2 WHERE id = ?", (part_id,))
+        db.execute(
+            """INSERT INTO dispatch_batches
+                   (id, printer_id, printer_model_key, title, material, color,
+                    profile, state, version, duration_s, submitted_at)
+               VALUES (?, 'bambu-h2d-pro', 'bambu-h2d-pro', 'Two copies',
+                       'PLA', 'Black', 'standard', 'awaiting_clearance', 1, 600, ?)""",
+            (plate_id, now_iso),
+        )
+        db.execute(
+            """INSERT INTO dispatch_batch_items (batch_id, part_id, copy_index)
+               VALUES (?, ?, 0), (?, ?, 1)""",
+            (plate_id, part_id, plate_id, part_id),
+        )
+        db.commit()
+
+    with TestClient(create_app(), base_url="http://testserver") as client:
+        _login_organizer(client)
+        headers = {"Origin": "http://testserver", "X-CSRF-Token": client.cookies["printhive_csrf"]}
+
+        r0 = client.patch(
+            f"/api/operator/clearance-tasks/{plate_id}/parts/{part_id}",
+            json={
+                "expected_version": 1,
+                "outcome": "success",
+                "cubby_code": "A-01",
+                "copy_index": 0,
+            },
+            headers=headers,
+        )
+        assert r0.status_code == 200, r0.text
+        ver = r0.json()["version"]
+
+        r1 = client.patch(
+            f"/api/operator/clearance-tasks/{plate_id}/parts/{part_id}",
+            json={
+                "expected_version": ver,
+                "outcome": "bed_adhesion",
+                "copy_index": 1,
+            },
+            headers=headers,
+        )
+        assert r1.status_code == 200, r1.text
+        ver = r1.json()["version"]
+
+        comp = client.post(
+            f"/api/operator/clearance-tasks/{plate_id}/complete",
+            json={
+                "expected_version": ver,
+                "idempotency_key": f"idem-{plate_id}",
+                "checklist": {
+                    "parts_removed": True,
+                    "plate_seated": True,
+                    "door_closed": True,
+                },
+                "printer_action": "hold",
+            },
+            headers=headers,
+        )
+        assert comp.status_code == 200, comp.text
+
+    with open_db(operator_database) as db:
+        part_row = db.execute(
+            "SELECT lifecycle_status, current_cubby_code FROM print_submission_parts WHERE id = ?",
+            (part_id,),
+        ).fetchone()
+        assert part_row is not None
+        assert part_row[0] == "requeued"
+        assert part_row[1] == "A-01"
+        sub_row = db.execute(
+            "SELECT status FROM print_submissions WHERE id = ?", (sub_id,)
+        ).fetchone()
+        assert sub_row is not None
+        assert sub_row[0] != "ready"
+        notif_count = db.execute(
+            "SELECT count(*) FROM notification_outbox WHERE part_id = ?", (part_id,)
+        ).fetchone()[0]
+        assert notif_count == 1

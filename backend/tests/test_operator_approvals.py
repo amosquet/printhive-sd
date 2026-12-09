@@ -683,6 +683,78 @@ def test_part_modification_rejects_blank_material_and_color():
     assert mod.color == "black"
 
 
+def test_dispatch_approved_submission_merges_multiple_copies(approval_env, monkeypatch, tmp_path):
+    from pathlib import Path
+
+    from fixture_slicer import fixture_slice_stl
+
+    from backend import printer_gateway
+    from backend.batching.gcode import parse_gcode
+    from backend.printers.base import UploadResult
+
+    stl_path = Path(__file__).resolve().parent / "stl" / "cube_20mm.stl"
+    gcode_bytes = fixture_slice_stl(stl_path, tmp_path / "out").read_bytes()
+    parsed = parse_gcode(gcode_bytes.decode("utf-8"))
+
+    sub_id, part_id = _seed_submission(approval_env, with_completed_slice=True)
+    with open_db(approval_env) as db:
+        db.execute("UPDATE print_submissions SET approval_status = 'approved' WHERE id = ?", (sub_id,))
+        db.execute("UPDATE print_submission_parts SET copies = 2 WHERE id = ?", (part_id,))
+        db.execute(
+            """UPDATE part_slices
+               SET gcode = ?, gcode_sha256 = ?, duration_s = ?, filament_mm = ?,
+                   footprint_min_x = ?, footprint_min_y = ?, footprint_max_x = ?, footprint_max_y = ?,
+                   layer_count = ?
+               WHERE part_id = ?""",
+            (
+                gcode_bytes,
+                sha256(gcode_bytes).hexdigest(),
+                float(parsed.duration_s or 120.0),
+                float(parsed.filament_mm or 500.0),
+                *parsed.footprint,
+                len(parsed.layers),
+                part_id,
+            ),
+        )
+        db.commit()
+
+    uploaded: list[bytes] = []
+
+    class FakeAdapter:
+        def upload_gcode(self, filename, gcode, *, start_print=False):
+            uploaded.append(gcode)
+            return UploadResult(remote_path=f"/usb/{filename}", started=start_print, raw={})
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(
+        printer_gateway,
+        "get_adapter_for_printer",
+        lambda _pid, _db_url, auth_token=None: FakeAdapter(),
+    )
+
+    with TestClient(create_app()) as client:
+        headers = {"X-CSRF-Token": _login_operator(client), "Origin": "http://testserver"}
+        resp = client.post(
+            f"/api/operator/approvals/{sub_id}/dispatch",
+            json={"printer_id": "prusa-core-one+", "start_print": True},
+            headers=headers,
+        )
+        assert resp.status_code == 200, resp.text
+        batch_id = resp.json()["batch_id"]
+        assert len(uploaded) == 1
+        assert b"M486 T2" in uploaded[0]
+
+    with open_db(approval_env) as db:
+        rows = db.execute(
+            "SELECT copy_index, width_mm, height_mm FROM dispatch_batch_items WHERE batch_id = ? ORDER BY copy_index",
+            (batch_id,),
+        ).fetchall()
+        assert [r[0] for r in rows] == [0, 1]
+        assert all(r[1] > 0 and r[2] > 0 for r in rows)
+
+
 def test_operator_queue_endpoint_lists_active_items_and_filters(approval_env):
     printing_sub, printing_part = _seed_submission(
         approval_env, title="Active Bracket", with_completed_slice=True
@@ -779,3 +851,441 @@ def test_operator_queue_endpoint_lists_active_items_and_filters(approval_env):
 
         dash = client.get("/api/operator/dashboard").json()
         assert dash["queue_count"] == 3
+
+
+def test_operator_can_set_infill_percent_and_invalidate_slices(approval_env):
+    from pydantic import ValidationError
+
+    from backend.operator_approvals import PartModification
+
+    with pytest.raises(ValidationError):
+        PartModification(part_id="p1", infill_percent=-1)
+    with pytest.raises(ValidationError):
+        PartModification(part_id="p1", infill_percent=101)
+
+    sub_id, part_id = _seed_submission(approval_env, with_completed_slice=True)
+    with TestClient(create_app()) as client:
+        headers = {"X-CSRF-Token": _login_operator(client), "Origin": "http://testserver"}
+        res = client.post(
+            f"/api/operator/approvals/{sub_id}/approve",
+            json={"parts": [{"part_id": part_id, "infill_percent": 35}]},
+            headers=headers,
+        )
+        assert res.status_code == 200, res.text
+        assert res.json()["invalidated_slices"] == 1
+
+        listed = client.get("/api/operator/approvals?status=approved").json()
+        sub = next(item for item in listed["submissions"] if item["id"] == sub_id)
+        assert sub["parts"][0]["infill_percent"] == 35
+
+    with open_db(approval_env) as db:
+        row = db.execute(
+            "SELECT infill_percent FROM print_submission_parts WHERE id = ?",
+            (part_id,),
+        ).fetchone()
+        assert row is not None and row[0] == 35
+
+
+def test_dispatch_queues_ready_batch_onto_busy_printer_when_start_print_false(
+    approval_env, monkeypatch
+):
+    from backend import printer_gateway
+
+    sub_id, part_id = _seed_submission(approval_env, with_completed_slice=True)
+
+    def unexpected_adapter(*args, **kwargs):
+        pytest.fail("Should not upload live when queuing onto a busy printer")
+
+    monkeypatch.setattr(printer_gateway, "get_adapter_for_printer", unexpected_adapter)
+
+    with open_db(approval_env) as db:
+        db.execute(
+            "UPDATE print_submissions SET approval_status = 'approved' WHERE id = ?",
+            (sub_id,),
+        )
+        db.execute(
+            "UPDATE printers SET status = 'printing', active_batch_id = 'existing-batch' WHERE id = 'prusa-core-one+'"
+        )
+        db.commit()
+
+    with TestClient(create_app()) as client:
+        headers = {"X-CSRF-Token": _login_operator(client), "Origin": "http://testserver"}
+        res = client.post(
+            f"/api/operator/approvals/{sub_id}/dispatch",
+            json={"printer_id": "prusa-core-one+", "start_print": False},
+            headers=headers,
+        )
+        assert res.status_code == 200, res.text
+        body = res.json()
+        assert body["started"] is False
+        assert body["remote_path"] is None
+        batch_id = body["batch_id"]
+
+    with open_db(approval_env) as db:
+        batch = db.execute(
+            "SELECT state, merged_gcode FROM dispatch_batches WHERE id = ?",
+            (batch_id,),
+        ).fetchone()
+        assert batch is not None
+        assert batch[0] == "ready"
+        assert bytes(batch[1]) == b"; GCODE"
+        printer = db.execute(
+            "SELECT status, active_batch_id FROM printers WHERE id = 'prusa-core-one+'"
+        ).fetchone()
+        assert printer is not None
+        assert printer[0] == "printing"
+        assert printer[1] == "existing-batch"
+        part = db.execute(
+            "SELECT lifecycle_status FROM print_submission_parts WHERE id = ?",
+            (part_id,),
+        ).fetchone()
+        assert part is not None
+        assert part[0] == "queued"
+
+
+def test_dispatch_without_printer_id_queues_and_starts_dynamically(approval_env, monkeypatch):
+    from backend import printer_gateway
+    from backend.printers.base import UploadResult
+
+    sub_queue, _ = _seed_submission(approval_env, with_completed_slice=True)
+    sub_start, _ = _seed_submission(approval_env, with_completed_slice=True)
+
+    uploaded: list[tuple[str, bool]] = []
+
+    class FakeAdapter:
+        def upload_gcode(self, filename, gcode, *, start_print=False):
+            uploaded.append((filename, start_print))
+            return UploadResult(remote_path=f"/usb/{filename}", started=start_print, raw={})
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(
+        printer_gateway,
+        "get_adapter_for_printer",
+        lambda _pid, _db_url, auth_token=None: FakeAdapter(),
+    )
+
+    with open_db(approval_env) as db:
+        db.execute(
+            "UPDATE print_submissions SET approval_status = 'approved' WHERE id IN (?, ?)",
+            (sub_queue, sub_start),
+        )
+        # Put all printers into printing; mark prusa-core-one+ with matching loaded filament
+        # so dynamic selection picks it over other models.
+        db.execute("UPDATE printers SET status = 'printing', active_batch_id = 'busy-batch'")
+        db.execute(
+            "UPDATE printers SET loaded_material = 'PLA', loaded_color = 'black' WHERE id = 'prusa-core-one+'"
+        )
+        db.commit()
+
+    with TestClient(create_app()) as client:
+        headers = {"X-CSRF-Token": _login_operator(client), "Origin": "http://testserver"}
+        q_resp = client.post(
+            f"/api/operator/approvals/{sub_queue}/dispatch",
+            json={"start_print": False},
+            headers=headers,
+        )
+        assert q_resp.status_code == 200, q_resp.text
+        q_body = q_resp.json()
+        assert q_body["started"] is False
+        assert q_body["printer_id"] is None
+        assert q_body["printer_model_key"] is not None
+        assert len(uploaded) == 0
+
+        with open_db(approval_env) as db:
+            b = db.execute(
+                "SELECT printer_id, printer_model_key, state FROM dispatch_batches WHERE id = ?",
+                (q_body["batch_id"],),
+            ).fetchone()
+            assert b is not None
+            assert b[0] is None
+            assert b[1] == q_body["printer_model_key"]
+            assert b[2] == "ready"
+            db.execute(
+                "UPDATE printers SET status = 'available', active_batch_id = NULL WHERE id = 'prusa-core-one+'"
+            )
+            db.commit()
+
+        s_resp = client.post(
+            f"/api/operator/approvals/{sub_start}/dispatch",
+            json={"start_print": True},
+            headers=headers,
+        )
+        assert s_resp.status_code == 200, s_resp.text
+        s_body = s_resp.json()
+        assert s_body["started"] is True
+        assert s_body["printer_id"] == "prusa-core-one+"
+        assert len(uploaded) == 1
+        assert uploaded[0][1] is True
+
+
+def test_approve_automatically_slices_for_all_makerspace_printers(
+    approval_env, monkeypatch
+):
+    from pathlib import Path
+
+    from fixture_slicer import fixture_slice_stl
+
+    from backend import slice_worker
+
+    stl_bytes = (Path(__file__).resolve().parent / "stl" / "cube_20mm.stl").read_bytes()
+    sub_id, part_id = _seed_submission(approval_env, with_completed_slice=False)
+    with open_db(approval_env) as db:
+        db.execute(
+            "UPDATE print_submission_parts SET model = ? WHERE id = ?",
+            (stl_bytes, part_id),
+        )
+        db.commit()
+
+    def fake_slice_stl(
+        stl_path,
+        output_dir,
+        *,
+        profile="standard",
+        printer="prusa-mk4",
+        material="PLA",
+        settings=None,
+        datadir=None,
+        filaments=None,
+        working_dir=None,
+    ):
+        return fixture_slice_stl(stl_path, output_dir)
+
+    monkeypatch.setattr(slice_worker, "slice_stl", fake_slice_stl)
+
+    with TestClient(create_app()) as client:
+        headers = {"X-CSRF-Token": _login_operator(client), "Origin": "http://testserver"}
+        resp = client.post(
+            f"/api/operator/approvals/{sub_id}/approve",
+            json={"parts": []},
+            headers=headers,
+        )
+        assert resp.status_code == 200, resp.text
+
+    with open_db(approval_env) as db:
+        models = {
+            row[0]
+            for row in db.execute(
+                "SELECT printer_model_key FROM part_slices WHERE part_id = ? AND status = 'completed'",
+                (part_id,),
+            ).fetchall()
+        }
+        assert "prusa-core-one+" in models
+        assert "bambu-h2d-pro" in models
+
+
+def test_cancel_queued_submission_removes_from_queue(approval_env):
+    sub_id, part_id = _seed_submission(approval_env, with_completed_slice=True)
+    with open_db(approval_env) as db:
+        db.execute(
+            "UPDATE print_submissions SET approval_status = 'approved', status = 'queued' WHERE id = ?",
+            (sub_id,),
+        )
+        db.commit()
+
+    with TestClient(create_app()) as client:
+        headers = {"X-CSRF-Token": _login_operator(client), "Origin": "http://testserver"}
+        q_before = client.get("/api/operator/queue").json()["items"]
+        assert any(item["id"] == sub_id for item in q_before)
+
+        res = client.post(
+            f"/api/operator/queue/{sub_id}/cancel",
+            json={"reason": "Student requested removal"},
+            headers=headers,
+        )
+        assert res.status_code == 200, res.text
+        assert res.json()["status"] == "canceled"
+
+        q_after = client.get("/api/operator/queue").json()["items"]
+        assert not any(item["id"] == sub_id for item in q_after)
+
+        # Second cancel returns 409
+        dup = client.post(
+            f"/api/operator/queue/{sub_id}/cancel",
+            json={"reason": "Again"},
+            headers=headers,
+        )
+        assert dup.status_code == 409
+
+    with open_db(approval_env) as db:
+        part = db.execute(
+            "SELECT lifecycle_status FROM print_submission_parts WHERE id = ?",
+            (part_id,),
+        ).fetchone()
+        assert part == ("canceled",)
+
+
+def test_approve_waits_for_empty_approval_list_and_force_dispatch_overrides(
+    approval_env, monkeypatch, tmp_path
+):
+    from pathlib import Path
+
+    from fixture_slicer import fixture_slice_stl
+
+    from backend import printer_gateway, slice_worker
+    from backend.batching.gcode import parse_gcode
+    from backend.printers.base import UploadResult
+
+    stl_path = Path(__file__).resolve().parent / "stl" / "cube_20mm.stl"
+    stl_bytes = stl_path.read_bytes()
+    gcode_bytes = fixture_slice_stl(stl_path, tmp_path / "out").read_bytes()
+    parsed = parse_gcode(gcode_bytes.decode("utf-8"))
+
+    sub_a, part_a = _seed_submission(approval_env, with_completed_slice=False)
+    sub_b, part_b = _seed_submission(approval_env, with_completed_slice=False)
+    with open_db(approval_env) as db:
+        db.execute(
+            "UPDATE print_submission_parts SET model = ? WHERE id IN (?, ?)",
+            (stl_bytes, part_a, part_b),
+        )
+        db.execute(
+            "INSERT INTO printer_connections (printer_id, provider, transport, config, credentials, enabled, updated_at) "
+            "VALUES ('prusa-core-one+', 'prusa_link', 'direct', '{\"base_url\":\"http://127.0.0.1\"}', '{\"api_key\":\"k\"}', 1, '2026-12-08T00:00:00Z')"
+        )
+        db.commit()
+
+    def fake_slice_stl(stl_p, output_dir, **_kwargs):
+        return fixture_slice_stl(stl_p, output_dir)
+
+    uploaded: list[bytes] = []
+
+    class FakeAdapter:
+        def upload_gcode(self, filename, gcode, *, start_print=False):
+            uploaded.append(gcode)
+            return UploadResult(remote_path=f"/usb/{filename}", started=start_print, raw={})
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(slice_worker, "slice_stl", fake_slice_stl)
+    monkeypatch.setattr(
+        printer_gateway,
+        "get_adapter_for_printer",
+        lambda _pid, _db_url, auth_token=None: FakeAdapter(),
+    )
+    monkeypatch.setattr(
+        printer_gateway,
+        "refresh_printer",
+        lambda _pid, _db_url, auth_token=None: None,
+    )
+    assert parsed.footprint is not None
+
+    with TestClient(create_app()) as client:
+        headers = {"X-CSRF-Token": _login_operator(client), "Origin": "http://testserver"}
+        # Approve A while B is still pending -> slices A, does NOT dispatch yet
+        r1 = client.post(
+            f"/api/operator/approvals/{sub_a}/approve",
+            json={"parts": []},
+            headers=headers,
+        )
+        assert r1.status_code == 200, r1.text
+        assert len(uploaded) == 0
+
+        # Force dispatch while B is still pending -> dispatches A immediately
+        rf = client.post("/api/operator/queue/schedule", headers=headers)
+        assert rf.status_code == 200, rf.text
+        assert len(rf.json()["dispatched"]) == 1
+        assert rf.json()["dispatched"][0]["submission_id"] == sub_a
+        assert len(uploaded) == 1
+
+        # Reset printer to available, then approve B (last pending) -> auto-dispatches B
+        with open_db(approval_env) as db:
+            db.execute(
+                "UPDATE printers SET status = 'available', active_batch_id = NULL WHERE id = 'prusa-core-one+'"
+            )
+            db.commit()
+        r2 = client.post(
+            f"/api/operator/approvals/{sub_b}/approve",
+            json={"parts": []},
+            headers=headers,
+        )
+        assert r2.status_code == 200, r2.text
+        assert len(uploaded) == 2
+
+
+def test_schedule_waits_while_another_submission_is_slicing(
+    approval_env, monkeypatch, tmp_path
+):
+    from pathlib import Path
+
+    from fixture_slicer import fixture_slice_stl
+
+    from backend import dispatch_worker, printer_gateway
+    from backend.batching.gcode import parse_gcode
+    from backend.printers.base import UploadResult
+
+    stl_path = Path(__file__).resolve().parent / "stl" / "cube_20mm.stl"
+    gcode_bytes = fixture_slice_stl(stl_path, tmp_path / "out").read_bytes()
+    parsed = parse_gcode(gcode_bytes.decode("utf-8"))
+
+    sub_ready, part_ready = _seed_submission(approval_env, with_completed_slice=True)
+    sub_slicing, _part_slicing = _seed_submission(approval_env, with_completed_slice=False)
+
+    with open_db(approval_env) as db:
+        db.execute(
+            "UPDATE print_submissions SET approval_status = 'approved', status = 'submitted' WHERE id = ?",
+            (sub_ready,),
+        )
+        db.execute(
+            "UPDATE print_submissions SET approval_status = 'approved', status = 'slicing' WHERE id = ?",
+            (sub_slicing,),
+        )
+        db.execute(
+            """UPDATE part_slices
+               SET gcode = ?, gcode_sha256 = ?, duration_s = ?, filament_mm = ?,
+                   footprint_min_x = ?, footprint_min_y = ?, footprint_max_x = ?, footprint_max_y = ?,
+                   layer_count = ?
+               WHERE part_id = ?""",
+            (
+                gcode_bytes,
+                sha256(gcode_bytes).hexdigest(),
+                float(parsed.duration_s or 120.0),
+                float(parsed.filament_mm or 500.0),
+                *parsed.footprint,
+                len(parsed.layers),
+                part_ready,
+            ),
+        )
+        db.execute(
+            "INSERT INTO printer_connections (printer_id, provider, transport, config, credentials, enabled, updated_at) "
+            "VALUES ('prusa-core-one+', 'prusa_link', 'direct', '{\"base_url\":\"http://127.0.0.1\"}', '{\"api_key\":\"k\"}', 1, '2026-12-08T00:00:00Z')"
+        )
+        db.commit()
+
+    uploaded: list[bytes] = []
+
+    class FakeAdapter:
+        def upload_gcode(self, filename, gcode, *, start_print=False):
+            uploaded.append(gcode)
+            return UploadResult(remote_path=f"/usb/{filename}", started=start_print, raw={})
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(
+        printer_gateway,
+        "get_adapter_for_printer",
+        lambda _pid, _db_url, auth_token=None: FakeAdapter(),
+    )
+    monkeypatch.setattr(
+        printer_gateway,
+        "refresh_printer",
+        lambda _pid, _db_url, auth_token=None: None,
+    )
+
+    # While sub_slicing is still in status='slicing', force=False must NOT dispatch sub_ready.
+    res = dispatch_worker.schedule_and_dispatch_printers(approval_env, force=False)
+    assert res == []
+    assert len(uploaded) == 0
+
+    # Once sub_slicing finishes slicing (status='submitted'), schedule_and_dispatch_printers dispatches.
+    with open_db(approval_env) as db:
+        db.execute(
+            "UPDATE print_submissions SET status = 'submitted' WHERE id = ?",
+            (sub_slicing,),
+        )
+        db.commit()
+    res2 = dispatch_worker.schedule_and_dispatch_printers(approval_env, force=False)
+    assert len(res2) == 1
+    assert len(uploaded) == 1

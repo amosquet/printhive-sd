@@ -134,8 +134,10 @@ def test_validate_part_accepts_supported_and_rejects_unsupported():
 
     with pytest.raises(UnsupportedJob, match="only STL"):
         _validate_part("model.obj", _base_settings())
-    with pytest.raises(UnsupportedJob, match="one copy"):
-        _validate_part("model.stl", _base_settings(copies=2))
+    assert _validate_part("model.stl", _base_settings(copies=2)).copies == 2
+    assert _validate_part("model.stl", _base_settings(copies=10)).copies == 10
+    with pytest.raises(UnsupportedJob, match="copies"):
+        _validate_part("model.stl", _base_settings(copies=0))
     with pytest.raises(UnsupportedJob, match="only PLA"):
         _validate_part("model.stl", _base_settings(material="PETG"))
     for supports in ("none", "tree", "normal"):
@@ -512,3 +514,20 @@ def test_slice_worker_uses_material_filament_profile_overrides(
     assert fil["filament_max_volumetric_speed"] == ["12.5"]
     assert fil["filament_flow_ratio"] == ["0.97"]
     assert proc["curr_bed_type"] == "Textured PEI Plate"
+
+
+def test_prepare_slice_configs_applies_infill_percent_override(tmp_path):
+    from backend.batching.slicer import resolve_filament_profile
+    from backend.slice_worker import _prepare_slice_configs
+
+    _datadir, settings_arg, _fil = _prepare_slice_configs(
+        tmp_path,
+        printer="prusa-core-one+",
+        profile="standard",
+        material="PLA",
+        filament_profile=resolve_filament_profile("PLA", None),
+        infill_percent=35,
+    )
+    custom_proc_path = Path(settings_arg.split(";")[-1])
+    proc = json.loads(custom_proc_path.read_text(encoding="utf-8"))
+    assert proc["sparse_infill_density"] == "35%"

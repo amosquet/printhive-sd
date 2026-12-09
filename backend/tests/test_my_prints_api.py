@@ -556,3 +556,85 @@ def test_public_queue_falls_back_to_active_batch_filament_and_ignores_random_col
         )
         assert printer["loaded_material"] == "PETG"
         assert printer["loaded_color"] is None
+
+
+def test_finished_awaiting_clearance_print_reports_100_percent(my_prints_db):
+    now_iso = _utc_iso(datetime.now(UTC))
+    with open_db(my_prints_db) as db:
+        sub_id, part_id = _insert_submission(
+            db,
+            title="Finished Plate",
+            email="student@purdue.edu",
+            created_at=now_iso,
+        )
+        slice_id = str(uuid4())
+        db.execute(
+            """INSERT INTO part_slices (id, part_id, printer_model_key, status, duration_s)
+               VALUES (?, ?, 'prusa-core-one+', 'completed', 600.0)""",
+            (slice_id, part_id),
+        )
+        batch_id = str(uuid4())
+        db.execute(
+            """INSERT INTO dispatch_batches
+                   (id, printer_id, printer_model_key, title, material, color,
+                    profile, state, submitted_at, started_at, finished_at)
+               VALUES (?, 'prusa-core-one+', 'prusa-core-one+', 'Finished Plate', 'PLA', 'black',
+                       'standard', 'awaiting_clearance', ?, ?, ?)""",
+            (batch_id, now_iso, now_iso, now_iso),
+        )
+        db.execute(
+            """INSERT INTO dispatch_batch_items (batch_id, part_id, copy_index, part_slice_id)
+               VALUES (?, ?, 0, ?)""",
+            (batch_id, part_id, slice_id),
+        )
+        db.execute(
+            """UPDATE printers
+               SET status = 'finished_needs_clearing', progress_pct = NULL, active_batch_id = ?
+               WHERE id = 'prusa-core-one+'""",
+            (batch_id,),
+        )
+        db.commit()
+
+    with TestClient(create_app()) as client:
+        res = client.get(f"/api/my-prints?ids={sub_id}")
+        assert res.status_code == 200
+        rec = res.json()["prints"][0]
+        assert rec["progress"] == 100
+
+
+def test_batched_submission_uses_batch_duration_seconds(my_prints_db):
+    now_iso = _utc_iso(datetime.now(UTC))
+    with open_db(my_prints_db) as db:
+        sub_id, part_id = _insert_submission(
+            db,
+            title="Batched Part",
+            email="student@purdue.edu",
+            created_at=now_iso,
+        )
+        slice_id = str(uuid4())
+        db.execute(
+            """INSERT INTO part_slices (id, part_id, printer_model_key, status, duration_s)
+               VALUES (?, ?, 'prusa-core-one+', 'completed', 600.0)""",
+            (slice_id, part_id),
+        )
+        batch_id = str(uuid4())
+        db.execute(
+            """INSERT INTO dispatch_batches
+                   (id, printer_id, printer_model_key, title, material, color,
+                    profile, state, duration_s, submitted_at, started_at)
+               VALUES (?, 'prusa-core-one+', 'prusa-core-one+', 'Batched Part (+1 more)',
+                       'PLA', 'black', 'standard', 'printing', 3600.0, ?, ?)""",
+            (batch_id, now_iso, now_iso),
+        )
+        db.execute(
+            """INSERT INTO dispatch_batch_items (batch_id, part_id, copy_index, part_slice_id)
+               VALUES (?, ?, 0, ?)""",
+            (batch_id, part_id, slice_id),
+        )
+        db.commit()
+
+    with TestClient(create_app()) as client:
+        res = client.get(f"/api/my-prints?ids={sub_id}")
+        assert res.status_code == 200
+        rec = res.json()["prints"][0]
+        assert rec["est_duration_seconds"] == 3600

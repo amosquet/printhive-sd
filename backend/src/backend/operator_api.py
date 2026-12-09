@@ -153,6 +153,7 @@ class PartOutcomeRequest(BaseModel):
     outcome: Literal["success", "bed_adhesion", "filament", "model", "other"]
     cubby_code: str | None = Field(default=None, max_length=20)
     failure_note: str | None = Field(default=None, max_length=1000)
+    copy_index: int | None = Field(default=None, ge=0)
 
 
 class Checklist(BaseModel):
@@ -605,7 +606,7 @@ def dashboard(
             placeholders = ",".join("?" for _ in task_ids)
             for row in _dicts(
                 db.execute(
-                    f"""SELECT bi.batch_id, bi.part_id, sp.filename, s.title, s.email,
+                    f"""SELECT bi.batch_id, bi.part_id, bi.copy_index, sp.filename, s.title, s.email,
                                sp.material, sp.color
                         FROM dispatch_batch_items bi
                         JOIN print_submission_parts sp ON sp.id = bi.part_id
@@ -973,6 +974,8 @@ def clearance_task(
                           b.created_at,
                           pr.name AS printer_name,
                           pr.status AS printer_state,
+                          pr.bed_x_mm AS plate_width_mm,
+                          pr.bed_y_mm AS plate_depth_mm,
                           pr.telemetry,
                           pr.relay_connected
                    FROM dispatch_batches b
@@ -988,6 +991,7 @@ def clearance_task(
         parts = _dicts(
             db.execute(
                 """SELECT bi.part_id,
+                          bi.copy_index,
                           COALESCE(bi.placement_x_mm, 0) AS x_mm,
                           COALESCE(bi.placement_y_mm, 0) AS y_mm,
                           bi.width_mm,
@@ -1002,6 +1006,7 @@ def clearance_task(
                           sp.color,
                           sp.supports,
                           sp.support_angle,
+                          sp.infill_percent,
                           sp.units,
                           sp.scale_percent,
                           sp.copies,
@@ -1027,6 +1032,7 @@ def clearance_task(
                 "color": part.pop("color"),
                 "supports": part.pop("supports"),
                 "supportAngle": part.pop("support_angle"),
+                "infillPercent": part.pop("infill_percent"),
                 "units": part.pop("units"),
                 "scalePercent": part.pop("scale_percent"),
                 "copies": part.pop("copies"),
@@ -1105,20 +1111,37 @@ def set_part_outcome(
             ).fetchone()
         ):
             raise HTTPException(422, "Choose an active pickup cubby.")
-        updated = db.execute(
-            """UPDATE dispatch_batch_items
-               SET outcome = ?, cubby_code = ?, failure_note = ?, removed_at = ?
-               WHERE batch_id = ? AND part_id = ?
-               RETURNING part_id""",
-            (
-                payload.outcome,
-                cubby,
-                payload.failure_note,
-                now_iso,
-                batch_id,
-                part_id_str,
-            ),
-        ).fetchone()
+        if payload.copy_index is not None:
+            updated = db.execute(
+                """UPDATE dispatch_batch_items
+                   SET outcome = ?, cubby_code = ?, failure_note = ?, removed_at = ?
+                   WHERE batch_id = ? AND part_id = ? AND copy_index = ?
+                   RETURNING part_id""",
+                (
+                    payload.outcome,
+                    cubby,
+                    payload.failure_note,
+                    now_iso,
+                    batch_id,
+                    part_id_str,
+                    payload.copy_index,
+                ),
+            ).fetchone()
+        else:
+            updated = db.execute(
+                """UPDATE dispatch_batch_items
+                   SET outcome = ?, cubby_code = ?, failure_note = ?, removed_at = ?
+                   WHERE batch_id = ? AND part_id = ?
+                   RETURNING part_id""",
+                (
+                    payload.outcome,
+                    cubby,
+                    payload.failure_note,
+                    now_iso,
+                    batch_id,
+                    part_id_str,
+                ),
+            ).fetchone()
         if updated is None:
             raise HTTPException(404, "Part is not on this plate.")
         bumped = db.execute(
@@ -1179,7 +1202,7 @@ def _sync_submission_status(db, submission_id: str, now_iso: str) -> None:
             next_status = "canceled"
         elif statuses <= {"picked_up", "canceled"} and "picked_up" in statuses:
             next_status = "picked_up"
-        elif "ready_for_pickup" in statuses:
+        elif statuses <= {"ready_for_pickup", "picked_up", "canceled"} and "ready_for_pickup" in statuses:
             next_status = "ready"
         elif "needs_student_action" in statuses and not (
             statuses & {"submitted", "slicing", "queued", "requeued"}
@@ -1259,48 +1282,98 @@ def complete_clearance(
 
         parts = _dicts(
             db.execute(
-                """SELECT bi.part_id, bi.outcome, bi.cubby_code, bi.failure_note,
-                          sp.submission_id
+                """SELECT bi.part_id, bi.copy_index, bi.outcome, bi.cubby_code, bi.failure_note,
+                          sp.submission_id, sp.copies
                    FROM dispatch_batch_items bi
                    JOIN print_submission_parts sp ON sp.id = bi.part_id
-                   WHERE bi.batch_id = ?""",
+                   WHERE bi.batch_id = ?
+                   ORDER BY sp.position, bi.copy_index""",
                 (batch_id,),
             )
         )
-        for part in parts:
-            if part["outcome"] == "success":
-                state = "ready_for_pickup"
-            elif part["outcome"] == "model":
-                state = "needs_student_action"
-            else:
-                state = "requeued"
-            db.execute(
-                """UPDATE print_submission_parts
-                   SET lifecycle_status = ?,
-                       current_cubby_code = ?,
-                       retry_count = retry_count + ?,
-                       updated_at = ?,
-                       version = version + 1
-                   WHERE id = ?""",
-                (
-                    state,
-                    part["cubby_code"],
-                    0 if state == "ready_for_pickup" else 1,
-                    now_iso,
-                    part["part_id"],
-                ),
+        items_by_part: dict[str, list[dict[str, Any]]] = {}
+        for item in parts:
+            items_by_part.setdefault(str(item["part_id"]), []).append(item)
+
+        for part_id_str, part_items in items_by_part.items():
+            total_copies = max(1, int(part_items[0].get("copies") or 1))
+            all_item_rows = db.execute(
+                """SELECT dbi.batch_id, dbi.copy_index, b.state, dbi.outcome
+                   FROM dispatch_batch_items dbi
+                   JOIN dispatch_batches b ON b.id = dbi.batch_id
+                   WHERE dbi.part_id = ?""",
+                (part_id_str,),
+            ).fetchall()
+            succeeded_copies: set[int] = set()
+            active_states: set[str] = set()
+            for r_batch_id, r_copy_idx, r_state, r_outcome in all_item_rows:
+                c_idx = int(r_copy_idx or 0)
+                eff_state = "completed" if str(r_batch_id) == batch_id else str(r_state or "")
+                eff_out = None if r_outcome is None else str(r_outcome)
+                if eff_state == "completed" and eff_out == "success":
+                    succeeded_copies.add(c_idx)
+                elif eff_state in ("ready", "dispatch_pending", "printing", "awaiting_clearance"):
+                    active_states.add(eff_state)
+
+            has_model_fail = any(p["outcome"] == "model" for p in part_items)
+            requeue_failures = sum(
+                1 for p in part_items if p["outcome"] not in ("success", "model")
             )
+            new_cubby = next(
+                (p["cubby_code"] for p in part_items if p["outcome"] == "success" and p["cubby_code"]),
+                None,
+            )
+            failure_note = next(
+                (p["failure_note"] for p in part_items if p["failure_note"]),
+                None,
+            )
+
+            if has_model_fail:
+                state = "needs_student_action"
+            elif len(succeeded_copies) >= total_copies:
+                state = "ready_for_pickup"
+            elif "awaiting_clearance" in active_states:
+                state = "awaiting_clearance"
+            elif "printing" in active_states:
+                state = "printing"
+            elif active_states:
+                state = "queued"
+            elif requeue_failures > 0:
+                state = "requeued"
+            else:
+                state = "submitted"
+
+            if len(succeeded_copies) == 0 and not has_model_fail and requeue_failures > 0:
+                db.execute(
+                    """UPDATE print_submission_parts
+                       SET lifecycle_status = ?,
+                           current_cubby_code = NULL,
+                           retry_count = retry_count + ?,
+                           updated_at = ?,
+                           version = version + 1
+                       WHERE id = ?""",
+                    (state, requeue_failures, now_iso, part_id_str),
+                )
+            else:
+                db.execute(
+                    """UPDATE print_submission_parts
+                       SET lifecycle_status = ?,
+                           current_cubby_code = COALESCE(?, current_cubby_code),
+                           retry_count = retry_count + ?,
+                           updated_at = ?,
+                           version = version + 1
+                       WHERE id = ?""",
+                    (state, new_cubby, requeue_failures, now_iso, part_id_str),
+                )
             db.execute(
                 """INSERT INTO notification_outbox
                        (id, part_id, event_type, payload, created_at)
                    VALUES (?, ?, ?, ?, ?)""",
                 (
                     str(uuid4()),
-                    part["part_id"],
+                    part_id_str,
                     "ready_for_pickup" if state == "ready_for_pickup" else state,
-                    json.dumps(
-                        {"cubby": part["cubby_code"], "reason": part["failure_note"]}
-                    ),
+                    json.dumps({"cubby": new_cubby, "reason": failure_note}),
                     now_iso,
                 ),
             )
@@ -1503,9 +1576,16 @@ def complete_clearance(
                 now_iso,
             ),
         )
+    from . import dispatch_worker
     from .email_service import flush_notification_outbox
 
     background_tasks.add_task(flush_notification_outbox, db_url, auth_token)
+    if payload.printer_action == "start_next" and next_plate is None:
+        background_tasks.add_task(
+            dispatch_worker.schedule_and_dispatch_printers,
+            db_url,
+            auth_token=auth_token,
+        )
     return result
 
 

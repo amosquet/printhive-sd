@@ -346,6 +346,7 @@ class PrusaLinkAdapter(BasePrinterAdapter):
         """Upload a G-code file to PrusaLink storage via ``PUT /api/v1/files/{storage}/{name}``."""
         safe_name = sanitize_filename(filename)
         encoded_name = quote(safe_name, safe="")
+        upload_timeout = max(self._timeout_s, 300.0, len(gcode) / 10_000.0 + 30.0)
         response = self._request(
             "PUT",
             f"/api/v1/files/{self._storage}/{encoded_name}",
@@ -355,6 +356,7 @@ class PrusaLinkAdapter(BasePrinterAdapter):
                 "Print-After-Upload": "?1" if start_print else "?0",
                 "Overwrite": "?1",
             },
+            timeout=upload_timeout,
         )
         return UploadResult(
             remote_path=f"/{self._storage}/{safe_name}",

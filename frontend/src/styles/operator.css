@@ -81,8 +81,8 @@
 .step-chip { border-radius: 999px; background: var(--gray-soft); padding: 7px 13px; font-size: 13px; font-weight: 600; }
 .step-chip.active { background: var(--yellow); }
 .step-chip.done { background: var(--green-soft); color: var(--green); }
-.plate-map { position: relative; min-height: 390px; border: 1px dashed var(--muted); border-radius: 8px; background: #d9dbd0; overflow: hidden; }
-.plate-part { position: absolute; display: grid; place-items: center; min-width: 130px; min-height: 100px; padding: 15px; border: 2px solid var(--ink); border-radius: 8px; background: var(--yellow); text-align: center; font-weight: 700; }
+.plate-map { position: relative; width: 100%; min-height: 240px; border: 1px dashed var(--muted); border-radius: 8px; background: #d9dbd0; overflow: hidden; }
+.plate-part { position: absolute; display: grid; place-items: center; padding: 4px; border: 2px solid var(--ink); border-radius: 6px; background: var(--yellow); text-align: center; font-weight: 700; font-size: 0.78rem; line-height: 1.15; overflow: hidden; box-sizing: border-box; }
 .part-list { display: flex; flex-direction: column; gap: 14px; }
 .part-card { border: 1px solid var(--line); border-radius: 8px; background: var(--surface); padding: 20px; }
 .part-card.done { border: 2px solid var(--green); }
