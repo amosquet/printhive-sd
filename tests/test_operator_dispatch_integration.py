@@ -31,7 +31,7 @@ def test_pending_pre_sliced_plate_is_hidden_from_edge_and_gateway(
         journal_file = prior / "meta" / "_journal.json"
         journal = json.loads(journal_file.read_text())
         journal["entries"] = [
-            entry for entry in journal["entries"] if entry["tag"] != "0004_print_approval"
+            entry for entry in journal["entries"] if entry["idx"] <= 3
         ]
         journal_file.write_text(json.dumps(journal))
         prior_migrations = str(prior)
