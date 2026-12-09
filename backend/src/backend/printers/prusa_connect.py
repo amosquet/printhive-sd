@@ -30,6 +30,7 @@ from backend.printers.base import (
     fetch_http_snapshot,
     normalize_camera_content_type,
     normalize_command,
+    normalize_filament_name,
     require_str,
     sanitize_filename,
     validate_camera_url,
@@ -405,6 +406,12 @@ class PrusaConnectAdapter(BasePrinterAdapter):
             dig(data, "job", "path"),
         )
 
+        loaded_material = (
+            normalize_filament_name(dig(data, "telemetry", "material"))
+            or normalize_filament_name(data.get("material"))
+            or normalize_filament_name(dig(data, "telemetry", "filament"))
+        )
+
         return Telemetry(
             state=state,
             progress_pct=progress_pct,
@@ -415,6 +422,7 @@ class PrusaConnectAdapter(BasePrinterAdapter):
             time_remaining_s=time_remaining_s,
             time_elapsed_s=time_elapsed_s,
             current_file=current_file,
+            loaded_material=loaded_material,
             raw=data,
         )
 

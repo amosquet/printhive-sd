@@ -191,6 +191,10 @@ import OperatorLayout from "../../layouts/OperatorLayout.astro";
 									<input type="number" id="mod-support-angle" min="0" max="90" step="1" placeholder="Auto" />
 								</label>
 								<label>
+									<span>Infill (%)</span>
+									<input type="number" id="mod-infill-percent" min="0" max="100" step="1" placeholder="Preset" />
+								</label>
+								<label>
 									<span>Scale (%)</span>
 									<input type="number" id="mod-scale" min="1" max="1000" step="1" value="100" />
 								</label>
@@ -207,17 +211,10 @@ import OperatorLayout from "../../layouts/OperatorLayout.astro";
 
 						<div id="dispatch-box" class="dispatch-box" hidden>
 							<div class="modification-header">
-								<h3>Send to printer</h3>
+								<h3>Automatic batching</h3>
 								<a id="dispatch-watch-link" href="/operators/printers" class="dispatch-watch-link" hidden>Watch on Printers →</a>
 							</div>
-							<div class="dispatch-controls">
-								<select id="dispatch-printer" aria-label="Target printer"></select>
-								<label class="dispatch-start-check">
-									<input type="checkbox" id="dispatch-start" checked />
-									<span>Start now</span>
-								</label>
-								<button type="button" id="dispatch-btn" class="button primary">Slice &amp; send</button>
-							</div>
+							<p class="operator-muted">Approved prints are automatically sliced for all makerspace printers and batched onto the best available printer once pending approvals are cleared.</p>
 						</div>
 
 						<div class="screening-actions">

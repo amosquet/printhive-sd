@@ -1,0 +1,1 @@
+ALTER TABLE `print_submission_parts` ADD `infill_percent` integer;

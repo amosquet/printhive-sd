@@ -235,6 +235,14 @@ def dispatch_next_for_printer(
                WHERE id = ?""",
             (part_status, now_iso, part_id),
         )
+        if start_print:
+            printer_gateway.sync_printer_loaded_filament(
+                db,
+                printer_id,
+                candidate["material"],
+                candidate["color"],
+                now_iso,
+            )
         db.execute(
             """INSERT INTO audit_events (
                    member_id, event_type, entity_type, entity_id, details, created_at

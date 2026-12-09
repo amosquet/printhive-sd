@@ -90,25 +90,20 @@ function printerBadge(status: string): { cls: string; label: string } {
 	return { cls: 'badge-gray', label: '● Offline' };
 }
 
-function renderPrinters(printers: PublicPrinter[]): void {
-	const grid = document.querySelector<HTMLElement>('#printers .printer-grid');
-	if (!grid) return;
-	if (!printers.length) {
-		grid.innerHTML = `<article class="printer-card"><p class="job-title">No printers configured</p><p class="job-meta">Operators can add printers from the Operator Dashboard.</p></article>`;
-		return;
-	}
-	grid.innerHTML = printers
-		.map((printer) => {
-			const badge = printerBadge(printer.status);
-			const hasVolume =
-				typeof printer.bed_x_mm === 'number' &&
-				typeof printer.bed_y_mm === 'number' &&
-				typeof printer.bed_z_mm === 'number';
-			const volume = hasVolume
-				? `${Math.round(printer.bed_x_mm!)} × ${Math.round(printer.bed_y_mm!)} × ${Math.round(printer.bed_z_mm!)} mm`
-				: '—';
-			const filament = [printer.loaded_material, printer.loaded_color].filter(Boolean).join(' ') || '—';
-			return `<article class="printer-card">
+export function renderPrinterCard(printer: PublicPrinter): string {
+	const badge = printerBadge(printer.status);
+	const hasVolume =
+		typeof printer.bed_x_mm === 'number' &&
+		typeof printer.bed_y_mm === 'number' &&
+		typeof printer.bed_z_mm === 'number';
+	const volume = hasVolume
+		? `${Math.round(printer.bed_x_mm!)} × ${Math.round(printer.bed_y_mm!)} × ${Math.round(printer.bed_z_mm!)} mm`
+		: '—';
+	const filament = [printer.loaded_material, printer.loaded_color]
+		.map((part) => (typeof part === 'string' ? part.trim() : ''))
+		.filter(Boolean)
+		.join(' ');
+	return `<article class="printer-card">
   <div class="printer-top">
     <div>
       <p class="printer-lab">${esc(printer.manufacturer)}</p>
@@ -118,11 +113,19 @@ function renderPrinters(printers: PublicPrinter[]): void {
   </div>
   <dl class="printer-specs">
     <div><dt>Build volume</dt><dd>${esc(volume)}</dd></div>
-    <div><dt>Loaded filament</dt><dd>${esc(filament)}</dd></div>
+    ${filament ? `<div><dt>Loaded filament</dt><dd>${esc(filament)}</dd></div>` : ''}
   </dl>
 </article>`;
-		})
-		.join('');
+}
+
+function renderPrinters(printers: PublicPrinter[]): void {
+	const grid = document.querySelector<HTMLElement>('#printers .printer-grid');
+	if (!grid) return;
+	if (!printers.length) {
+		grid.innerHTML = `<article class="printer-card"><p class="job-title">No printers configured</p><p class="job-meta">Operators can add printers from the Operator Dashboard.</p></article>`;
+		return;
+	}
+	grid.innerHTML = printers.map(renderPrinterCard).join('');
 }
 
 function renderPublicQueue(data: PublicQueuePayload): void {

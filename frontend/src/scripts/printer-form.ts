@@ -12,6 +12,8 @@ export interface PrinterCreatePayload {
 	display_name: string;
 	manufacturer: string;
 	model_key: string;
+	loaded_material?: string | null;
+	loaded_color?: string | null;
 	camera_stream_url: string | null;
 	connection: PrinterConnectionPayload;
 }
@@ -23,6 +25,8 @@ export interface PrinterUpdatePayload {
 	build_width_mm?: number;
 	build_depth_mm?: number;
 	build_height_mm?: number;
+	loaded_material?: string | null;
+	loaded_color?: string | null;
 	camera_stream_url: string | null;
 	connection: PrinterConnectionPayload;
 }
@@ -77,12 +81,16 @@ export function buildPrinterPayload(fd: FormData): PrinterCreatePayload {
 		if (accessToken) credentials.access_token = accessToken;
 	}
 	const rawId = field(fd, "id");
+	const loadedMaterial = field(fd, "loaded_material");
+	const loadedColor = field(fd, "loaded_color");
 	const cameraUrl = field(fd, "camera_stream_url");
 	return {
 		id: rawId || null,
 		display_name: field(fd, "display_name"),
 		manufacturer: field(fd, "manufacturer"),
 		model_key: field(fd, "model_key") || "custom",
+		loaded_material: loadedMaterial || null,
+		loaded_color: loadedColor || null,
 		camera_stream_url: cameraUrl || null,
 		connection: {
 			provider: effectiveProvider,
@@ -115,6 +123,8 @@ export function buildPrinterUpdatePayload(fd: FormData): PrinterUpdatePayload {
 		build_width_mm: optionalPositive(fd, "build_width_mm"),
 		build_depth_mm: optionalPositive(fd, "build_depth_mm"),
 		build_height_mm: optionalPositive(fd, "build_height_mm"),
+		loaded_material: base.loaded_material ?? null,
+		loaded_color: base.loaded_color ?? null,
 		camera_stream_url: base.camera_stream_url,
 		connection: {
 			...base.connection,

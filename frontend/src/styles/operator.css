@@ -47,8 +47,25 @@
 .signin h1 { font-size: 34px; margin-bottom: 20px; }
 .field { display: flex; flex-direction: column; gap: 7px; margin-bottom: 15px; font-size: 13px; font-weight: 600; }
 .field input, .field select { width: 100%; border: 1px solid var(--line-soft); border-radius: 5px; background: var(--surface); padding: 12px; font: inherit; }
-.add-printer-panel { margin-bottom: 22px; }
-.add-printer-panel summary { cursor: pointer; list-style: none; }
+.printers-heading-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.printer-header-actions { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+.printer-config-trigger { display: inline-flex; align-items: center; justify-content: center; width: 26px; height: 26px; padding: 0; border: 1px solid var(--line-soft); border-radius: 5px; background: var(--surface); color: var(--muted); font-size: 15px; line-height: 1; cursor: pointer; }
+.printer-config-trigger:hover, .printer-config-trigger:focus-visible { border-color: var(--ink); background: var(--gray-soft); color: var(--ink); }
+.printer-config-popover { padding: 6px; border: 1px solid var(--line); border-radius: 7px; background: var(--surface); box-shadow: 0 10px 28px rgb(29 31 25 / 14%); min-width: 210px; }
+.state-legend-popover { width: min(320px, calc(100vw - 24px)); padding: 10px 12px; }
+.state-legend-title { margin: 0 0 4px; font-size: 12px; font-weight: 700; color: var(--ink); }
+.state-legend-text { margin: 0; font-size: 12px; line-height: 1.45; }
+.printer-config-popover:is(:popover-open, .\:popover-open) { display: flex; flex-direction: column; gap: 2px; }
+@supports (position-area: block-end) {
+	.printer-config-popover { inset: auto; margin: 4px 0 0; position-area: block-end span-inline-start; position-try-fallbacks: flip-block, flip-inline, flip-block flip-inline; }
+}
+@supports not (position-area: block-end) {
+	.printer-config-popover { position: fixed; inset: auto; margin: 0; }
+}
+.printer-menu-item { display: flex; align-items: center; width: 100%; padding: 7px 10px; border: 0; border-radius: 5px; background: transparent; color: var(--ink); font-size: 12px; font-weight: 600; text-align: left; cursor: pointer; }
+.printer-menu-item:hover, .printer-menu-item:focus-visible { background: var(--gray-soft); }
+.printer-menu-item.danger { color: var(--red); }
+.printer-menu-item.danger:hover, .printer-menu-item.danger:focus-visible { background: var(--red-soft); }
 .add-printer-form { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; margin-top: 16px; }
 .add-printer-form .full-span { grid-column: 1 / -1; }
 @media (max-width: 800px) {
@@ -244,9 +261,12 @@
 
 .reject-dialog { max-width: 500px; width: calc(100% - 32px); border: 1px solid var(--line); border-radius: 8px; padding: 18px; background: var(--surface); color: var(--ink); }
 .reject-dialog h2 { margin-top: 0; font-size: 18px; }
-.edit-printer-dialog { max-width: 680px; width: calc(100% - 32px); border: 1px solid var(--line); border-radius: 8px; padding: 20px; background: var(--surface); color: var(--ink); }
+.edit-printer-dialog { max-width: 680px; width: calc(100% - 32px); border: 1px solid var(--line); border-radius: 8px; padding: 0; background: var(--surface); color: var(--ink); }
+.edit-printer-dialog .add-printer-form { margin-top: 0; padding: 20px; }
 .edit-printer-header { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; flex-wrap: wrap; }
 .edit-printer-header h2 { margin: 0; font-size: 18px; }
+.edit-printer-actions { align-items: center; }
+.edit-printer-actions .remove-printer { margin-inline-end: auto; }
 
 /* Operator queue sidebar & object detail inspector */
 .queue-refresh-btn { min-height: 28px; padding: 4px 10px; font-size: 12px; }

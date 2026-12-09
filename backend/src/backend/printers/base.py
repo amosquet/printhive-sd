@@ -59,6 +59,16 @@ class PrinterCommandError(PrinterError):
     """Raised when a printer command or file upload is invalid or rejected."""
 
 
+def normalize_filament_name(value: Any) -> str | None:
+    """Return a trimmed filament material/color name, ignoring placeholder strings."""
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip()
+    if not cleaned or cleaned.lower() in {"---", "none", "null", "unknown", "n/a"}:
+        return None
+    return cleaned
+
+
 @dataclass(frozen=True)
 class Telemetry:
     """Normalized printer telemetry shared across all printer providers."""
@@ -73,11 +83,13 @@ class Telemetry:
     time_elapsed_s: float | None = None
     current_file: str | None = None
     current_plate_id: str | None = None
+    loaded_material: str | None = None
+    loaded_color: str | None = None
     raw: dict[str, Any] = field(default_factory=dict)
 
     def to_db_payload(self) -> dict[str, Any]:
         """Serialize normalized telemetry for storage in ``printers.telemetry``."""
-        return {
+        payload: dict[str, Any] = {
             "nozzle_c": self.nozzle_c,
             "bed_c": self.bed_c,
             "nozzle_target_c": self.nozzle_target_c,
@@ -88,10 +100,15 @@ class Telemetry:
             "current_file": self.current_file,
             "raw": self.raw,
         }
+        if self.loaded_material is not None:
+            payload["loaded_material"] = self.loaded_material
+        if self.loaded_color is not None:
+            payload["loaded_color"] = self.loaded_color
+        return payload
 
     def to_wire_dict(self) -> dict[str, Any]:
         """Serialize telemetry for JSON transport across the edge relay tunnel."""
-        return {
+        payload: dict[str, Any] = {
             "state": self.state,
             "progress_pct": self.progress_pct,
             "nozzle_c": self.nozzle_c,
@@ -104,6 +121,11 @@ class Telemetry:
             "current_plate_id": self.current_plate_id,
             "raw": self.raw,
         }
+        if self.loaded_material is not None:
+            payload["loaded_material"] = self.loaded_material
+        if self.loaded_color is not None:
+            payload["loaded_color"] = self.loaded_color
+        return payload
 
     @classmethod
     def from_wire_dict(cls, data: dict[str, Any]) -> Telemetry:
@@ -119,6 +141,8 @@ class Telemetry:
             time_elapsed_s=as_float(data.get("time_elapsed_s")),
             current_file=data.get("current_file"),
             current_plate_id=data.get("current_plate_id"),
+            loaded_material=normalize_filament_name(data.get("loaded_material")),
+            loaded_color=normalize_filament_name(data.get("loaded_color")),
             raw=data.get("raw") if isinstance(data.get("raw"), dict) else {},
         )
 

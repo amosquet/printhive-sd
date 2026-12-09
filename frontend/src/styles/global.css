@@ -236,7 +236,7 @@ h1, h2, h3, .wordmark { font-family: 'Space Grotesk', 'DM Sans', sans-serif; }
 .printer-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; margin-bottom: 18px; }
 .printer-lab { margin: 0 0 6px; font-size: 11px; font-weight: 600; letter-spacing: .08em; color: var(--muted); text-transform: uppercase; }
 .printer-name { margin: 0; font-size: 20px; font-weight: 500; color: var(--ink); }
-.printer-specs { margin: 0; display: grid; grid-template-columns: 1fr 1fr; gap: 14px 20px; background: var(--gray-soft); border: 1px solid var(--line); border-radius: 6px; padding: 16px; }
+.printer-specs { margin: 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 14px 20px; background: var(--gray-soft); border: 1px solid var(--line); border-radius: 6px; padding: 16px; }
 .printer-specs dt { margin: 0 0 3px; font-size: 10px; font-weight: 600; letter-spacing: .08em; color: var(--muted); text-transform: uppercase; }
 .printer-specs dd { margin: 0; font-size: 13px; font-weight: 600; color: var(--ink); }
 

@@ -36,6 +36,7 @@ from .base import (
     clamp_progress,
     fetch_camera_url,
     normalize_command,
+    normalize_filament_name,
     require_str,
     sanitize_filename,
     validate_camera_url,
@@ -615,6 +616,64 @@ def _parse_timeout(value: Any, default: float) -> float:
     return num
 
 
+_BAMBU_COLOR_NAMES: dict[str, str] = {
+    "000000": "Black",
+    "ffffff": "White",
+    "808080": "Gray",
+    "c0c0c0": "Silver",
+    "ff0000": "Red",
+    "00ff00": "Green",
+    "0000ff": "Blue",
+    "ffff00": "Yellow",
+    "ffa500": "Orange",
+    "800080": "Purple",
+}
+
+
+def _extract_bambu_filament(print_data: dict[str, Any]) -> tuple[str | None, str | None]:
+    """Extract loaded filament material and known color from Bambu MQTT status."""
+    ams = print_data.get("ams") if isinstance(print_data.get("ams"), dict) else {}
+    tray_now = str(print_data.get("tray_now") or ams.get("tray_now") or "").strip()
+    active_tray: dict[str, Any] | None = None
+    if tray_now == "254":
+        vt = print_data.get("vt_tray")
+        if isinstance(vt, dict):
+            active_tray = vt
+    elif tray_now.isdigit() and tray_now != "255":
+        units = ams.get("ams")
+        if isinstance(units, list):
+            for unit in units:
+                if not isinstance(unit, dict):
+                    continue
+                unit_id = str(unit.get("id") or "0")
+                trays = unit.get("tray")
+                if not isinstance(trays, list):
+                    continue
+                for tray in trays:
+                    if not isinstance(tray, dict):
+                        continue
+                    tid = str(tray.get("id") or "")
+                    if tid == tray_now or (
+                        unit_id.isdigit()
+                        and tid.isdigit()
+                        and str(int(unit_id) * 4 + int(tid)) == tray_now
+                    ):
+                        active_tray = tray
+                        break
+                if active_tray is not None:
+                    break
+    if active_tray is None and tray_now != "255":
+        vt = print_data.get("vt_tray")
+        if isinstance(vt, dict):
+            active_tray = vt
+    if active_tray is None:
+        return None, None
+    material = normalize_filament_name(active_tray.get("tray_type"))
+    raw_color = str(active_tray.get("tray_color") or "").strip().lower().lstrip("#")
+    color = _BAMBU_COLOR_NAMES.get(raw_color[:6]) if len(raw_color) >= 6 else None
+    return material, color
+
+
 def _non_empty_str(value: Any) -> str | None:
     if isinstance(value, str):
         stripped = value.strip()
@@ -880,6 +939,7 @@ class BambuAdapter(BasePrinterAdapter):
         current_file = _non_empty_str(print_data.get("gcode_file")) or _non_empty_str(
             print_data.get("subtask_name")
         )
+        loaded_material, loaded_color = _extract_bambu_filament(print_data)
 
         return Telemetry(
             state=state,
@@ -890,6 +950,8 @@ class BambuAdapter(BasePrinterAdapter):
             bed_target_c=as_float(print_data.get("bed_target_temper")),
             time_remaining_s=time_remaining_s,
             current_file=current_file,
+            loaded_material=loaded_material,
+            loaded_color=loaded_color,
             raw=report,
         )
 

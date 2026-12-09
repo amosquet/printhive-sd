@@ -505,7 +505,21 @@ def public_queue(request: Request, response: Response) -> dict[str, Any]:
             db.execute(
                 """SELECT p.id, p.name, p.model_key, p.manufacturer,
                           p.bed_x_mm, p.bed_y_mm, p.bed_z_mm,
-                          p.loaded_material, p.loaded_color, p.status
+                          COALESCE(
+                              NULLIF(TRIM(p.loaded_material), ''),
+                              (SELECT cb.material FROM dispatch_batches cb
+                                WHERE cb.id = p.active_batch_id)
+                          ) AS loaded_material,
+                          COALESCE(
+                              NULLIF(TRIM(p.loaded_color), ''),
+                              (SELECT CASE
+                                        WHEN LOWER(TRIM(cb.color)) = 'random' THEN NULL
+                                        ELSE cb.color
+                                      END
+                                 FROM dispatch_batches cb
+                                WHERE cb.id = p.active_batch_id)
+                          ) AS loaded_color,
+                          p.status
                    FROM printers p
                    WHERE EXISTS (
                        SELECT 1 FROM printer_connections pc
