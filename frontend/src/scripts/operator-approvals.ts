@@ -30,6 +30,7 @@ interface ApprovalPart {
   color_code: string;
   supports: "operator" | "none" | "tree" | "normal";
   support_angle: number | null;
+  infill_percent: number | null;
   units: ModelUnits;
   scale_percent: number;
   copies: number;
@@ -81,6 +82,7 @@ interface PartDraft {
   profile: "draft" | "standard" | "high_strength";
   supports: "operator" | "none" | "tree" | "normal";
   support_angle: number | null;
+  infill_percent: number | null;
   copies: number;
 }
 
@@ -88,7 +90,6 @@ export async function initApprovalsPage() {
   let currentFilter: "pending" | "approved" | "rejected" = "pending";
   let submissions: ApprovalSubmission[] = [];
   let materials: MaterialOption[] = [];
-  let printers: PrinterOption[] = [];
   let selectedId: string | null = new URLSearchParams(window.location.search).get("id");
   let selectedPartIndex = 0;
   const drafts = new Map<string, PartDraft>();
@@ -106,6 +107,7 @@ export async function initApprovalsPage() {
   const modProfile = document.querySelector<HTMLSelectElement>("#mod-profile")!;
   const modSupports = document.querySelector<HTMLSelectElement>("#mod-supports")!;
   const modSupportAngle = document.querySelector<HTMLInputElement>("#mod-support-angle")!;
+  const modInfillPercent = document.querySelector<HTMLInputElement>("#mod-infill-percent")!;
   const modScale = document.querySelector<HTMLInputElement>("#mod-scale")!;
   const modCopies = document.querySelector<HTMLInputElement>("#mod-copies")!;
   const modNote = document.querySelector<HTMLTextAreaElement>("#mod-note")!;
@@ -118,31 +120,7 @@ export async function initApprovalsPage() {
   const rejectMsg = document.querySelector<HTMLTextAreaElement>("#reject-message")!;
   const rejectError = document.querySelector<HTMLElement>("#reject-error")!;
   const dispatchBox = document.querySelector<HTMLElement>("#dispatch-box")!;
-  const dispatchPrinter = document.querySelector<HTMLSelectElement>("#dispatch-printer")!;
-  const dispatchStart = document.querySelector<HTMLInputElement>("#dispatch-start")!;
-  const dispatchBtn = document.querySelector<HTMLButtonElement>("#dispatch-btn")!;
   const dispatchWatchLink = document.querySelector<HTMLAnchorElement>("#dispatch-watch-link")!;
-
-  function populatePrintersSelect() {
-    const prev = dispatchPrinter.value;
-    dispatchPrinter.innerHTML = "";
-    const sorted = [...printers].sort((a, b) => {
-      const aConn = a.connection?.enabled ? 0 : 1;
-      const bConn = b.connection?.enabled ? 0 : 1;
-      return aConn - bConn;
-    });
-    for (const p of sorted) {
-      const opt = document.createElement("option");
-      opt.value = p.id;
-      const label = p.display_name || p.name || p.id;
-      const connTag = p.connection?.enabled ? "connected" : "offline/unconfigured";
-      opt.textContent = `${label} (${connTag})`;
-      dispatchPrinter.appendChild(opt);
-    }
-    if (prev && sorted.some((p) => p.id === prev)) {
-      dispatchPrinter.value = prev;
-    }
-  }
 
   function activeSubmission(): ApprovalSubmission | null {
     return submissions.find((s) => s.id === selectedId) ?? null;
@@ -165,6 +143,7 @@ export async function initApprovalsPage() {
       profile: part.profile,
       supports: part.supports,
       support_angle: part.support_angle,
+      infill_percent: part.infill_percent ?? null,
       copies: part.copies,
     };
   }
@@ -180,6 +159,7 @@ export async function initApprovalsPage() {
       draft.profile !== part.profile ||
       draft.supports !== part.supports ||
       draft.support_angle !== part.support_angle ||
+      draft.infill_percent !== (part.infill_percent ?? null) ||
       draft.copies !== part.copies
     );
   }
@@ -358,7 +338,6 @@ export async function initApprovalsPage() {
     const locked = !sub || isApproved || busy;
     approveBtn.disabled = locked;
     rejectOpenBtn.disabled = locked;
-    dispatchBtn.disabled = !isApproved || busy || printers.length === 0;
   }
 
   async function loadPartIntoWorkbench(sub: ApprovalSubmission, part: ApprovalPart) {
@@ -373,6 +352,7 @@ export async function initApprovalsPage() {
     modProfile.value = draft.profile;
     modSupports.value = draft.supports;
     modSupportAngle.value = draft.support_angle !== null ? String(draft.support_angle) : "";
+    modInfillPercent.value = draft.infill_percent !== null ? String(draft.infill_percent) : "";
     modScale.value = String(draft.scale_percent);
     modCopies.value = String(draft.copies);
 
@@ -383,6 +363,7 @@ export async function initApprovalsPage() {
       modProfile,
       modSupports,
       modSupportAngle,
+      modInfillPercent,
       modScale,
       modCopies,
       modNote,
@@ -507,10 +488,7 @@ export async function initApprovalsPage() {
   }
 
   async function refreshList() {
-    const [data, printerData] = await Promise.all([
-      api(`/api/operator/approvals?status=${currentFilter}`),
-      api("/api/operator/printers").catch(() => ({ printers: [] })),
-    ]);
+    const data = await api(`/api/operator/approvals?status=${currentFilter}`);
     submissions = data.submissions ?? [];
     for (const sub of submissions) {
       if (sub.approval_status === "approved") {
@@ -519,8 +497,6 @@ export async function initApprovalsPage() {
       }
     }
     materials = data.materials ?? [];
-    printers = printerData?.printers ?? [];
-    populatePrintersSelect();
     const counts = data.counts ?? { pending: 0, approved: 0, rejected: 0 };
     document.querySelector<HTMLElement>("#count-pending")!.textContent = String(counts.pending ?? 0);
     document.querySelector<HTMLElement>("#count-approved")!.textContent = String(counts.approved ?? 0);
@@ -592,6 +568,14 @@ export async function initApprovalsPage() {
     });
   });
 
+  modInfillPercent.addEventListener("input", () => {
+    const raw = modInfillPercent.value.trim();
+    const parsed = raw === "" ? null : Math.max(0, Math.min(100, Math.round(Number(raw))));
+    applyDraftChange((draft) => {
+      draft.infill_percent = Number.isFinite(parsed as number) ? parsed : null;
+    });
+  });
+
   modScale.addEventListener("input", () => {
     const val = Math.max(1, Math.min(1000, Number(modScale.value) || 100));
     applyDraftChange((draft) => {
@@ -650,6 +634,7 @@ export async function initApprovalsPage() {
           profile: draft.profile,
           supports: draft.supports,
           support_angle: draft.support_angle,
+          infill_percent: draft.infill_percent,
           copies: draft.copies,
         };
       });
@@ -662,15 +647,9 @@ export async function initApprovalsPage() {
       });
       noteDrafts.delete(sub.id);
       for (const part of sub.parts) drafts.delete(part.id);
-      currentFilter = "approved";
-      selectedId = sub.id;
-      document.querySelectorAll<HTMLButtonElement>(".filter-tab").forEach((t) => {
-        const active = t.dataset.filter === "approved";
-        t.classList.toggle("active", active);
-        t.setAttribute("aria-selected", active ? "true" : "false");
-      });
+      selectedId = null;
       await refreshList();
-      feedbackEl.textContent = "Approved — ready to slice & send to printer.";
+      feedbackEl.textContent = "Approved — queued for slicing.";
     } catch (err) {
       feedbackEl.textContent = err instanceof Error ? err.message : "Approval failed.";
     } finally {
@@ -720,31 +699,6 @@ export async function initApprovalsPage() {
     } catch (err) {
       rejectError.textContent = err instanceof Error ? err.message : "Rejection failed.";
       rejectError.hidden = false;
-    } finally {
-      busy = false;
-      syncActionButtons();
-    }
-  });
-
-  dispatchBtn.addEventListener("click", async () => {
-    const sub = activeSubmission();
-    const printerId = dispatchPrinter.value;
-    if (!sub || !printerId || busy) return;
-    busy = true;
-    dispatchBtn.disabled = true;
-    feedbackEl.textContent = "Slicing with OrcaSlicer & uploading to printer…";
-    try {
-      const res = await api(`/api/operator/approvals/${encodeURIComponent(sub.id)}/dispatch`, {
-        method: "POST",
-        body: JSON.stringify({
-          printer_id: printerId,
-          start_print: dispatchStart.checked,
-        }),
-      });
-      dispatchWatchLink.hidden = false;
-      feedbackEl.textContent = `Sent to ${res.printer_name} (${res.remote_path})${res.started ? " — printing started!" : " — uploaded."}`;
-    } catch (err) {
-      feedbackEl.textContent = err instanceof Error ? err.message : "Dispatch failed.";
     } finally {
       busy = false;
       syncActionButtons();

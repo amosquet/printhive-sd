@@ -144,7 +144,6 @@ export async function initOperatorQueuePage() {
   let searchQuery = "";
   let items: QueueItem[] = [];
   let materials: MaterialOption[] = [];
-  let printers: PrinterOption[] = [];
   let selectedId: string | null = new URLSearchParams(window.location.search).get("id");
   let selectedPartIndex = 0;
   const fileCache = new Map<string, File>();
@@ -153,16 +152,14 @@ export async function initOperatorQueuePage() {
 
   const listEl = document.querySelector<HTMLElement>("#queue-list")!;
   const searchInput = document.querySelector<HTMLInputElement>("#queue-search")!;
+  const forceDispatchBtn = document.querySelector<HTMLButtonElement>("#queue-force-dispatch-btn")!;
   const refreshBtn = document.querySelector<HTMLButtonElement>("#queue-refresh-btn")!;
   const emptyEl = document.querySelector<HTMLElement>("#queue-empty")!;
   const workbenchEl = document.querySelector<HTMLElement>("#queue-workbench")!;
   const partSelectorEl = document.querySelector<HTMLElement>("#part-selector")!;
   const detailDl = document.querySelector<HTMLElement>("#queue-detail-dl")!;
   const slicesListEl = document.querySelector<HTMLElement>("#queue-slices-list")!;
-  const dispatchBox = document.querySelector<HTMLElement>("#q-dispatch-box")!;
-  const dispatchPrinter = document.querySelector<HTMLSelectElement>("#q-dispatch-printer")!;
-  const dispatchStart = document.querySelector<HTMLInputElement>("#q-dispatch-start")!;
-  const dispatchBtn = document.querySelector<HTMLButtonElement>("#q-dispatch-btn")!;
+  const autoBatchNote = document.querySelector<HTMLElement>("#q-auto-batch-note")!;
   const screenLink = document.querySelector<HTMLAnchorElement>("#q-screen-link")!;
   const watchLink = document.querySelector<HTMLAnchorElement>("#q-watch-link")!;
   const cancelBtn = document.querySelector<HTMLButtonElement>("#q-cancel-btn")!;
@@ -187,27 +184,6 @@ export async function initOperatorQueuePage() {
     const mat = materials.find((m) => m.name.toLowerCase() === materialName.toLowerCase());
     const col = mat?.colors.find((c) => c.name.toLowerCase() === colorName.toLowerCase());
     return col?.code ?? previewColor(colorName);
-  }
-
-  function populatePrintersSelect() {
-    const prev = dispatchPrinter.value;
-    dispatchPrinter.innerHTML = "";
-    const sorted = [...printers].sort((a, b) => {
-      const aConn = a.connection?.enabled ? 0 : 1;
-      const bConn = b.connection?.enabled ? 0 : 1;
-      return aConn - bConn;
-    });
-    for (const p of sorted) {
-      const opt = document.createElement("option");
-      opt.value = p.id;
-      const label = p.display_name || p.name || p.id;
-      const connTag = p.connection?.enabled ? "connected" : "offline/unconfigured";
-      opt.textContent = `${label} (${connTag})`;
-      dispatchPrinter.appendChild(opt);
-    }
-    if (prev && sorted.some((p) => p.id === prev)) {
-      dispatchPrinter.value = prev;
-    }
   }
 
   function ensurePreview(): PrintPreview {
@@ -402,21 +378,25 @@ export async function initOperatorQueuePage() {
     const part = activePart()!;
     renderPartDetails(item, part);
 
-    const canDispatch =
+    const isAutoQueued =
       item.approval_status === "approved" &&
       item.queue_state !== "printing" &&
       !item.batch_id &&
-      !item.assigned_printer_id &&
-      item.parts.length === 1;
-    dispatchBox.hidden = !canDispatch;
-    dispatchBtn.disabled = busy || printers.length === 0;
+      !item.assigned_printer_id;
+    autoBatchNote.hidden = !isAutoQueued;
 
     screenLink.href = `/operators/approvals?id=${encodeURIComponent(item.id)}`;
     screenLink.hidden = false;
     screenLink.textContent =
       item.approval_status === "pending" ? "Review & approve →" : "Open in screening →";
     watchLink.hidden = !item.assigned_printer_id;
-    cancelBtn.hidden = !(item.queue_state === "printing" && item.assigned_printer_id);
+    const canCancelActive = item.queue_state === "printing" && Boolean(item.assigned_printer_id);
+    const canCancelQueued =
+      item.queue_state !== "printing" &&
+      item.status !== "canceled" &&
+      item.status !== "picked_up" &&
+      item.status !== "ready";
+    cancelBtn.hidden = !(canCancelActive || canCancelQueued);
     cancelBtn.disabled = busy;
 
     syncPreview(part);
@@ -484,14 +464,9 @@ export async function initOperatorQueuePage() {
   }
 
   async function refreshQueue() {
-    const [data, printerData] = await Promise.all([
-      api(`/api/operator/queue?status=${currentFilter}`),
-      api("/api/operator/printers").catch(() => ({ printers: [] })),
-    ]);
+    const data = await api(`/api/operator/queue?status=${currentFilter}`);
     items = data.items ?? [];
     materials = data.materials ?? [];
-    printers = printerData?.printers ?? [];
-    populatePrintersSelect();
 
     const counts = data.counts ?? { all: 0, printing: 0, queued: 0, pending_approval: 0 };
     document.querySelector<HTMLElement>("#q-count-all")!.textContent = String(counts.all ?? 0);
@@ -519,6 +494,27 @@ export async function initOperatorQueuePage() {
     void renderSelectedItem();
   });
 
+  forceDispatchBtn.addEventListener("click", async () => {
+    if (busy) return;
+    busy = true;
+    forceDispatchBtn.disabled = true;
+    feedbackEl.textContent = "Batching & dispatching to idle printers…";
+    try {
+      const res = await api("/api/operator/queue/schedule", { method: "POST" });
+      const count = Array.isArray(res.dispatched) ? res.dispatched.length : 0;
+      feedbackEl.textContent =
+        count > 0
+          ? `Dispatched ${count} batch${count === 1 ? "" : "es"} to available printer${count === 1 ? "" : "s"}.`
+          : "No idle printers or compatible queued prints to dispatch.";
+      await refreshQueue();
+    } catch (err) {
+      feedbackEl.textContent = err instanceof Error ? err.message : "Force dispatch failed.";
+    } finally {
+      busy = false;
+      forceDispatchBtn.disabled = false;
+    }
+  });
+
   refreshBtn.addEventListener("click", () => {
     void refreshQueue();
   });
@@ -537,48 +533,27 @@ export async function initOperatorQueuePage() {
     });
   });
 
-  dispatchBtn.addEventListener("click", async () => {
-    const item = activeItem();
-    const printerId = dispatchPrinter.value;
-    if (!item || !printerId || busy) return;
-    busy = true;
-    dispatchBtn.disabled = true;
-    feedbackEl.textContent = "Slicing & sending to printer…";
-    try {
-      const res = await api(`/api/operator/approvals/${encodeURIComponent(item.id)}/dispatch`, {
-        method: "POST",
-        body: JSON.stringify({
-          printer_id: printerId,
-          start_print: dispatchStart.checked,
-        }),
-      });
-      feedbackEl.textContent = res.started
-        ? `Sent & started on ${res.printer_name ?? "printer"}.`
-        : `Uploaded to ${res.printer_name ?? "printer"}.`;
-      await refreshQueue();
-    } catch (err) {
-      feedbackEl.textContent = err instanceof Error ? err.message : "Dispatch failed.";
-    } finally {
-      busy = false;
-      dispatchBtn.disabled = false;
-    }
-  });
-
   cancelBtn.addEventListener("click", async () => {
     const item = activeItem();
-    if (!item || !item.assigned_printer_id || busy) return;
-    const printerLabel = item.assigned_printer_name || item.assigned_printer_id;
-    const reason = prompt(`Cancel “${item.title}” on ${printerLabel}? Reason (optional):`, "Canceled by operator");
+    if (!item || busy) return;
+    const isActivePrint = item.queue_state === "printing" && Boolean(item.assigned_printer_id);
+    const promptMsg = isActivePrint
+      ? `Cancel “${item.title}” on ${item.assigned_printer_name || item.assigned_printer_id}? Reason (optional):`
+      : `Remove “${item.title}” from the queue? Reason (optional):`;
+    const reason = prompt(promptMsg, "Canceled by operator");
     if (reason === null) return;
     busy = true;
     cancelBtn.disabled = true;
-    feedbackEl.textContent = "Canceling active print…";
+    feedbackEl.textContent = isActivePrint ? "Canceling active print…" : "Removing from queue…";
     try {
-      await api(`/api/operator/printers/${encodeURIComponent(item.assigned_printer_id)}/cancel`, {
+      const endpoint = isActivePrint
+        ? `/api/operator/printers/${encodeURIComponent(item.assigned_printer_id!)}/cancel`
+        : `/api/operator/queue/${encodeURIComponent(item.id)}/cancel`;
+      await api(endpoint, {
         method: "POST",
         body: JSON.stringify({ reason: reason.trim() || null }),
       });
-      feedbackEl.textContent = "Print canceled.";
+      feedbackEl.textContent = isActivePrint ? "Print canceled." : "Removed from queue.";
       await refreshQueue();
     } catch (err) {
       feedbackEl.textContent = err instanceof Error ? err.message : "Could not cancel print.";

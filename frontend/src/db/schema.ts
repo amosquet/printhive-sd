@@ -145,6 +145,7 @@ export const printSubmissionParts = sqliteTable(
     color: text('color').notNull(),
     supports: text('supports', { enum: ['operator', 'none', 'tree', 'normal'] }).notNull(),
     supportAngle: integer('support_angle'),
+    infillPercent: integer('infill_percent'),
     units: text('units', { enum: ['mm', 'm', 'in'] }).notNull(),
     scalePercent: real('scale_percent').notNull(),
     copies: integer('copies').notNull().default(1),

@@ -22,6 +22,7 @@ import OperatorLayout from "../../layouts/OperatorLayout.astro";
 				<button type="button" class="filter-tab" data-filter="pending_approval" role="tab" aria-selected="false">
 					Awaiting approval <span id="q-count-pending" class="filter-count">0</span>
 				</button>
+				<button type="button" id="queue-force-dispatch-btn" class="button primary queue-refresh-btn" title="Batch and dispatch queued prints now, even if approvals are still pending">Force dispatch</button>
 				<button type="button" id="queue-refresh-btn" class="button secondary queue-refresh-btn">Refresh</button>
 			</div>
 		</div>
@@ -157,18 +158,11 @@ import OperatorLayout from "../../layouts/OperatorLayout.astro";
 							<div id="queue-slices-list" class="queue-slices-list"></div>
 						</div>
 
-						<div id="q-dispatch-box" class="dispatch-box" hidden>
+						<div id="q-auto-batch-note" class="dispatch-box" hidden>
 							<div class="modification-header">
-								<h3>Send to printer</h3>
+								<h3>Automatic batching</h3>
 							</div>
-							<div class="dispatch-controls">
-								<select id="q-dispatch-printer" aria-label="Target printer"></select>
-								<label class="dispatch-start-check">
-									<input type="checkbox" id="q-dispatch-start" checked />
-									<span>Start now</span>
-								</label>
-								<button type="button" id="q-dispatch-btn" class="button primary">Slice &amp; send</button>
-							</div>
+							<p class="operator-muted">Approved prints are automatically sliced for all makerspace printers and batched onto the best available printer to minimize downtime.</p>
 						</div>
 
 						<div class="screening-actions">
