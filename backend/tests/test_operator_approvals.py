@@ -206,7 +206,9 @@ def test_approve_with_modifications_invalidates_slices_and_records_audit(approva
         assert json.loads(outbox[1])["recipient"] == "student@purdue.edu"
 
 
-def test_reject_requires_message_blocks_eligibility_and_surfaces_in_my_prints(approval_env):
+def test_reject_requires_message_blocks_eligibility_and_surfaces_in_my_prints(
+    approval_env, member_sign_in
+):
     sub_id, _part_id = _seed_submission(approval_env, with_completed_slice=True)
 
     with TestClient(create_app()) as client:
@@ -230,6 +232,8 @@ def test_reject_requires_message_blocks_eligibility_and_surfaces_in_my_prints(ap
         assert sub["status"] == "canceled"
         assert sub["rejection_message"] == "Wall thickness under 0.8mm will not survive printing."
 
+    with TestClient(create_app()) as client:
+        member_sign_in(approval_env, client)
         my_prints = client.get(f"/api/my-prints?ids={sub_id}")
         assert my_prints.status_code == 200
         prints = my_prints.json()["prints"]

@@ -219,12 +219,14 @@ def pack_single_plate(
             placed_pairs.append((cand, cand_pg, pl))
 
     if len(placed_pairs) == 1:
+        fp = anchor_pg.footprint
+        assert fp is not None
         return PackedPlateResult(
             items=[
                 PlacedBatchItem(
                     item=anchor,
-                    x_mm=anchor_placement.x,
-                    y_mm=anchor_placement.y,
+                    x_mm=fp[0],
+                    y_mm=fp[1],
                     width_mm=anchor_w,
                     height_mm=anchor_h,
                     rotated_90=False,

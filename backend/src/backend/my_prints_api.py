@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import hmac
 import json
 from typing import Annotated, Any
@@ -205,6 +206,8 @@ def _build_print_record(db, sub: dict[str, Any]) -> dict[str, Any]:
                            p.name AS printer_name,
                            p.status AS printer_status,
                            p.progress_pct AS progress_pct,
+                           p.nozzle_temp_c,
+                           p.bed_temp_c,
                            p.telemetry AS telemetry
                     FROM dispatch_batch_items i
                     JOIN dispatch_batches b ON b.id = i.batch_id
@@ -289,6 +292,7 @@ def _build_print_record(db, sub: dict[str, Any]) -> dict[str, Any]:
         if latest_batch and latest_batch.get("printer_name")
         else "Pending printer assignment"
     )
+    temperature_batch = latest_batch
     if effective_status in {"ready", "picked_up"}:
         progress = 100
     elif effective_status == "printing":
@@ -296,6 +300,7 @@ def _build_print_record(db, sub: dict[str, Any]) -> dict[str, Any]:
             (b for b in batch_rows if b["batch_state"] in {"printing", "awaiting_clearance"}),
             latest_batch,
         )
+        temperature_batch = printing_batch
         if printing_batch and (
             printing_batch.get("batch_state") == "awaiting_clearance"
             or printing_batch.get("printer_status") == "finished_needs_clearing"
@@ -324,6 +329,8 @@ def _build_print_record(db, sub: dict[str, Any]) -> dict[str, Any]:
         "printer": printer_name,
         "cubby": cubby,
         "progress": progress,
+        "nozzle_temp_c": temperature_batch["nozzle_temp_c"] if temperature_batch else None,
+        "bed_temp_c": temperature_batch["bed_temp_c"] if temperature_batch else None,
         "est_duration_seconds": est_duration_seconds,
         "part_count": len(parts),
         "total_copies": sum(int(p.get("copies") or 1) for p in parts),
@@ -351,24 +358,21 @@ def list_my_prints(
 
     with open_db(db_url, auth_token=auth_token) as db:
         member_id, member_emails = _member_identity(db, token)
-        clauses: list[str] = []
-        params: list[Any] = []
-        if member_id:
-            clauses.append("member_id = ?")
-            params.append(member_id)
-        if member_emails:
-            placeholders = ",".join("?" for _ in member_emails)
-            clauses.append(f"lower(trim(email)) IN ({placeholders})")
-            params.extend(member_emails)
-        if requested_ids:
-            placeholders = ",".join("?" for _ in requested_ids)
-            clauses.append(f"id IN ({placeholders})")
-            params.extend(requested_ids)
-
-        if not clauses:
+        if not member_id or (ids is not None and not requested_ids):
             return {"prints": []}
 
-        where_sql = " OR ".join(clauses)
+        ownership_sql = "member_id = ?"
+        params: list[Any] = [member_id]
+        if member_emails:
+            placeholders = ",".join("?" for _ in member_emails)
+            ownership_sql += f" OR (member_id IS NULL AND lower(trim(email)) IN ({placeholders}))"
+            params.extend(member_emails)
+        where_sql = f"({ownership_sql})"
+        if requested_ids:
+            placeholders = ",".join("?" for _ in requested_ids)
+            where_sql += f" AND id IN ({placeholders})"
+            params.extend(requested_ids)
+
         submissions = _dicts(
             db.execute(
                 f"""SELECT id, member_id, title, email, status, cubby,
@@ -382,6 +386,10 @@ def list_my_prints(
             )
         )
         return {"prints": [_build_print_record(db, sub) for sub in submissions]}
+
+
+def _public_queue_id(kind: str, raw_id: str) -> str:
+    return hashlib.sha256(f"{kind}:{raw_id}".encode()).hexdigest()[:12]
 
 
 @router.get("/queue")
@@ -409,7 +417,7 @@ def public_queue(request: Request, response: Response) -> dict[str, Any]:
         )
         printing = [
             {
-                "id": row["id"],
+                "id": _public_queue_id("batch", row["id"]),
                 "title": row["title"],
                 "printer": row.get("printer_name") or "Assigned printer",
                 "material": row.get("material") or "PLA",
@@ -445,7 +453,7 @@ def public_queue(request: Request, response: Response) -> dict[str, Any]:
         for row in pending_batches:
             queued.append(
                 {
-                    "id": row["id"],
+                    "id": _public_queue_id("batch", row["id"]),
                     "title": row["title"],
                     "printer": row.get("printer_name") or "Pending printer assignment",
                     "material": row.get("material") or "PLA",
@@ -515,7 +523,7 @@ def public_queue(request: Request, response: Response) -> dict[str, Any]:
             )
             queued.append(
                 {
-                    "id": sub["id"],
+                    "id": _public_queue_id("submission", sub["id"]),
                     "title": title,
                     "printer": "Pending printer assignment",
                     "material": first_part["material"] if first_part else "PLA",
@@ -569,9 +577,14 @@ def public_queue(request: Request, response: Response) -> dict[str, Any]:
 def my_print_camera_snapshot(
     submission_id: str,
     request: Request,
+    token: Annotated[str | None, Cookie(alias=SESSION_COOKIE)] = None,
 ) -> Response:
     from .printer_gateway import fetch_printer_camera_snapshot
     from .printers import PrinterAuthError, PrinterConfigError, PrinterUnavailableError
+
+    member = get_current_member(request, token)
+    if member is None:
+        raise HTTPException(401, "Sign in to view the printer camera.")
 
     try:
         normalized_id = str(UUID(submission_id))
@@ -582,12 +595,17 @@ def my_print_camera_snapshot(
     with open_db(db_url, auth_token=auth_token) as db:
         sub = _dict_one(
             db.execute(
-                "SELECT id, status FROM print_submissions WHERE id = ?",
+                "SELECT id, status, member_id, email FROM print_submissions WHERE id = ?",
                 (normalized_id,),
             )
         )
         if sub is None:
             raise HTTPException(404, "Print submission not found.")
+
+        if sub["member_id"] != member["id"] and not member.get("organizer"):
+            _, member_emails = _member_identity(db, token)
+            if sub["member_id"] is not None or (sub["email"] or "").strip().lower() not in member_emails:
+                raise HTTPException(403, "You can only view cameras for your own prints.")
 
         batch = _dict_one(
             db.execute(

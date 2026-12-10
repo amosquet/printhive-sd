@@ -454,19 +454,15 @@ def fetch_http_snapshot(
         raise PrinterConfigError("HTTP snapshot URL must use http:// or https://.")
     try:
         with httpx.Client(
-            timeout=timeout_s, transport=transport, follow_redirects=not headers
+            timeout=timeout_s, transport=transport, follow_redirects=False
         ) as client:
-            if not headers:
-                with client.stream("GET", validated, auth=auth) as resp:
-                    return _read_snapshot_frame(resp)
-            # Custom headers (e.g. X-Api-Key) must not be forwarded to a
-            # cross-origin redirect target, so resolve redirects manually and
-            # strip them when the origin changes.
+            # Keep camera credentials scoped to the original origin.
             current_url = validated
-            current_headers = dict(headers)
+            current_headers = dict(headers or {})
+            current_auth = auth
             for _ in range(_MAX_CAMERA_REDIRECTS):
                 with client.stream(
-                    "GET", current_url, headers=current_headers, auth=auth
+                    "GET", current_url, headers=current_headers, auth=current_auth
                 ) as resp:
                     location = resp.headers.get("location")
                     if resp.is_redirect and location:
@@ -484,6 +480,7 @@ def fetch_http_snapshot(
                             urlparse(current_url).netloc.lower(),
                         ):
                             current_headers = {}
+                            current_auth = None
                         current_url = next_url
                         continue
                     return _read_snapshot_frame(resp)

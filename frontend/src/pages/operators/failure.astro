@@ -11,14 +11,17 @@ import OperatorLayout from "../../layouts/OperatorLayout.astro";
 		const params = new URLSearchParams(location.search);
 		const plateId = params.get("plate") ?? params.get("id");
 		const partId = params.get("part");
+		const copyIndex = Number(params.get("copy") ?? 0);
 
 		if (!plateId) {
 			root.innerHTML = `<section class="operator-panel"><h1>No clearance task selected</h1><p class="operator-muted">Open a clearance task from the action inbox before reporting a failed part.</p><div class="inline-actions"><a class="button secondary" href="/operators">Return to inbox</a></div></section>`;
 		} else {
 			try {
 				const task = await api(`/api/operator/clearance-tasks/${encodeURIComponent(plateId)}`);
-				const index = partId ? task.parts.findIndex((item: any) => item.part_id === partId) : 0;
-				const part = index >= 0 ? task.parts[index] : task.parts[0];
+				const index = partId
+					? task.parts.findIndex((item: any) => item.part_id === partId && Number(item.copy_index ?? 0) === copyIndex)
+					: 0;
+				const part = task.parts[index];
 				if (!part) {
 					root.innerHTML = `<section class="operator-panel"><h1>No failed part to report</h1><div class="inline-actions"><a class="button secondary" href="/operators/clearance?id=${encodeURIComponent(plateId)}">Back to clearance</a></div></section>`;
 				} else {
@@ -93,6 +96,7 @@ import OperatorLayout from "../../layouts/OperatorLayout.astro";
 									outcome: selected,
 									cubby_code: null,
 									failure_note: note || label,
+									copy_index: Number(part.copy_index ?? 0),
 								}),
 							});
 							version = result.version;

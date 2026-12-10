@@ -21,11 +21,13 @@ STL_DIR = Path(__file__).parent / "stl"
 def member_sign_in():
     """Seed a verified member + session row and set the session cookie on a client.
 
-    Returns a callable ``(db_url, client, *, email=...) -> member_id`` so tests
+    Returns a callable ``(db_url, client, *, email=..., organizer=False) -> member_id`` so tests
     that hit endpoints requiring sign-in can authenticate without the OIDC flow.
     """
 
-    def _sign_in(db_url: str, client, *, email: str = "student@purdue.edu") -> str:
+    def _sign_in(
+        db_url: str, client, *, email: str = "student@purdue.edu", organizer: bool = False
+    ) -> str:
         from backend.db import open_db
         from backend.operator_api import SESSION_COOKIE, _digest_hex, _utc_iso
 
@@ -38,17 +40,18 @@ def member_sign_in():
             )
             db.execute(
                 """INSERT INTO member_identities
-                   (provider, subject, member_id, verified_email, active)
-                   VALUES ('purduehackers', ?, ?, ?, 1)""",
-                (email, member_id, email),
+                   (provider, subject, member_id, verified_email, organizer, active)
+                   VALUES ('purduehackers', ?, ?, ?, ?, 1)""",
+                (email, member_id, email, int(organizer)),
             )
             db.execute(
                 """INSERT INTO member_sessions
                    (token_hash, provider, subject, organizer, csrf_hash, expires_at)
-                   VALUES (?, 'purduehackers', ?, 0, ?, ?)""",
+                   VALUES (?, 'purduehackers', ?, ?, ?, ?)""",
                 (
                     _digest_hex(token),
                     email,
+                    int(organizer),
                     _digest_hex(token),
                     _utc_iso(datetime.now(UTC) + timedelta(days=1)),
                 ),

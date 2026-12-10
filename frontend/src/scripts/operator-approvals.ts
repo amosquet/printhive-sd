@@ -234,7 +234,7 @@ export async function initApprovalsPage() {
       positions: modelState?.positions ?? null,
       sliceFilamentMm: !modified ? part.slice_summary?.filament_mm : null,
       material: draft.material,
-      infill: profile.infill,
+      infill: draft.infill_percent ?? profile.infill,
       walls: profile.walls,
       layerHeight: profile.layerHeight,
       supports: draft.supports,
@@ -289,7 +289,7 @@ export async function initApprovalsPage() {
       colorName: draft.color,
       copies: draft.copies,
       units: draft.units,
-      infill: profile.infill,
+      infill: draft.infill_percent ?? profile.infill,
       walls: profile.walls,
       layerHeight: profile.layerHeight,
       supports: draft.supports,
@@ -502,12 +502,6 @@ export async function initApprovalsPage() {
     document.querySelector<HTMLElement>("#count-approved")!.textContent = String(counts.approved ?? 0);
     document.querySelector<HTMLElement>("#count-rejected")!.textContent = String(counts.rejected ?? 0);
 
-    for (const sub of submissions) {
-      if (sub.approval_status === "approved") {
-        noteDrafts.delete(sub.id);
-        for (const part of sub.parts) drafts.delete(part.id);
-      }
-    }
     if (!submissions.some((s) => s.id === selectedId)) {
       selectedId = submissions[0]?.id ?? null;
       selectedPartIndex = 0;

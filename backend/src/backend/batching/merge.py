@@ -140,7 +140,7 @@ def merge_parts(
     if not parts:
         raise ValueError("no parts to merge")
     for p in parts:
-        if not p.parsed.relative_e:
+        if not p.parsed.relative_e or p.parsed.uses_absolute_e:
             raise GcodeFormatError(
                 f"{p.name}: absolute extrusion (M82) is not supported for batch merging; requires M83"
             )
@@ -190,12 +190,17 @@ def merge_parts(
     out.append(f"M486 T{len(parts)} ; total printable objects on this plate")
     out.append("")
 
+    current_z = 0.0
+    for ln in start_lines:
+        if _MOTION_RE.match(ln):
+            current_z = _parse_params(ln).get("Z", current_z)
+
     is_retracted = False
     last_part_index: int | None = None
     part_last_feedrate: dict[int, float] = {}
 
     def _track_line(ln: str, part_idx: int) -> None:
-        nonlocal is_retracted
+        nonlocal current_z, is_retracted
         cmd = ln.split(";", 1)[0].strip()
         if cmd == "G10":
             is_retracted = True
@@ -205,6 +210,7 @@ def merge_parts(
             return
         if _MOTION_RE.match(ln):
             params = _parse_params(ln)
+            current_z = params.get("Z", current_z)
             if "F" in params:
                 part_last_feedrate[part_idx] = params["F"]
             if "E" in params:
@@ -238,8 +244,11 @@ def merge_parts(
             travel_line = _format_travel_line(target, travel_feedrate, part.name) if target is not None else None
 
             if last_part_index is not None and last_part_index != part.index:
+                out.append(f"M486 S{part.index} ; {part.name}")
                 retract_lines: list[str] = []
                 z_lines: list[str] = []
+                highest_z = current_z
+                z_split = 0
                 other_prefix: list[str] = []
                 for ln in prefix:
                     cmd = ln.split(";", 1)[0].strip()
@@ -251,6 +260,9 @@ def merge_parts(
                             retract_lines.append(ln)
                         elif "Z" in p:
                             z_lines.append(ln)
+                            if p["Z"] >= highest_z:
+                                highest_z = p["Z"]
+                                z_split = len(z_lines)
                         else:
                             other_prefix.append(ln)
                     else:
@@ -269,10 +281,15 @@ def merge_parts(
                     is_retracted = True
                     injected_retract = True
 
-                out.append(f"M486 S{part.index} ; {part.name}")
+                # Travel at the highest point of the prefix and preserve the
+                # original Z sequence, including any intermediate hops.
+                z_up_lines, z_down_lines = z_lines[:z_split], z_lines[z_split:]
+                for ln in z_up_lines:
+                    out.append(ln)
+                    _track_line(ln, part.index)
                 if travel_line is not None:
                     out.append(travel_line)
-                for ln in z_lines:
+                for ln in z_down_lines:
                     out.append(ln)
                     _track_line(ln, part.index)
                 if injected_retract:
@@ -305,6 +322,7 @@ def merge_parts(
         out.append("")
 
     tallest = max(parts, key=lambda p: p.parsed.layer_heights[-1] if p.parsed.layer_heights else 0.0)
+    out.append("M486 S-1 ; end printable objects")
     out.extend(tallest.parsed.end_lines)
     out.append("; EXECUTABLE_BLOCK_END")
 

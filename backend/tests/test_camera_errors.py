@@ -199,7 +199,8 @@ def test_refresh_printer_preserves_maintenance_and_redacts_camera_url(tmp_path, 
         assert status == "maintenance"
 
 
-def test_fetch_http_snapshot_strips_custom_headers_on_cross_origin_redirect():
+@pytest.mark.parametrize("headers", [None, {"X-Api-Key": "camera-key"}])
+def test_fetch_http_snapshot_strips_credentials_on_cross_origin_redirect(headers):
     seen_headers: list[dict[str, str]] = []
 
     def redirect_transport(request: httpx.Request) -> httpx.Response:
@@ -212,11 +213,14 @@ def test_fetch_http_snapshot_strips_custom_headers_on_cross_origin_redirect():
 
     frame = fetch_http_snapshot(
         "http://cam.local/snap.jpg",
-        headers={"X-Api-Key": "moon-secret"},
+        headers=headers,
+        auth=httpx.BasicAuth("camera", "secret"),
         transport=httpx.MockTransport(redirect_transport),
     )
     assert frame is not None and frame.content == b"\xff\xd8\xff\xd9"
-    assert seen_headers[0].get("x-api-key") == "moon-secret"
+    assert seen_headers[0]["authorization"].startswith("Basic ")
+    assert seen_headers[0].get("x-api-key") == ("camera-key" if headers else None)
+    assert "authorization" not in seen_headers[1]
     assert "x-api-key" not in seen_headers[1]
 
 
@@ -232,10 +236,12 @@ def test_fetch_http_snapshot_keeps_headers_on_same_origin_redirect():
     frame = fetch_http_snapshot(
         "http://cam.local/snap.jpg",
         headers={"X-Api-Key": "moon-secret"},
+        auth=httpx.BasicAuth("camera", "secret"),
         transport=httpx.MockTransport(same_origin_transport),
     )
     assert frame is not None
     assert seen_headers[-1].get("x-api-key") == "moon-secret"
+    assert seen_headers[-1]["authorization"] == seen_headers[0]["authorization"]
 
 
 def test_refresh_printer_handles_adapter_construction_config_error(tmp_path, monkeypatch):

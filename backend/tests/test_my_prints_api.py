@@ -76,7 +76,7 @@ def _insert_submission(
     return sub_id, part_id
 
 
-def test_unauthenticated_empty_and_ids_lifecycle_derivation(my_prints_db):
+def test_ids_require_authentication_and_return_lifecycle_states(my_prints_db, member_sign_in):
     base_time = datetime.now(UTC)
     with open_db(my_prints_db) as db:
         sub_submitted, _ = _insert_submission(
@@ -124,7 +124,8 @@ def test_unauthenticated_empty_and_ids_lifecycle_derivation(my_prints_db):
         batch_printing = str(uuid4())
         db.execute(
             """UPDATE printers
-               SET status = 'printing', progress_pct = 62.4, telemetry = ?
+               SET status = 'printing', progress_pct = 62.4, telemetry = ?,
+                   nozzle_temp_c = 211.5, bed_temp_c = 58.25
                WHERE id = 'prusa-core-one+'""",
             (json.dumps({"progress_pct": 62.4}),),
         )
@@ -188,6 +189,8 @@ def test_unauthenticated_empty_and_ids_lifecycle_derivation(my_prints_db):
         assert empty.json() == {"prints": []}
 
         ids_param = f"{sub_submitted},{sub_slicing},{sub_queued},{sub_printing},{sub_ready},{sub_failed}"
+        assert client.get(f"/api/my-prints?ids={ids_param}").json() == {"prints": []}
+        member_sign_in(my_prints_db, client)
         res = client.get(f"/api/my-prints?ids={ids_param}")
         assert res.status_code == 200
         by_id = {p["id"]: p for p in res.json()["prints"]}
@@ -198,6 +201,9 @@ def test_unauthenticated_empty_and_ids_lifecycle_derivation(my_prints_db):
         assert by_id[sub_queued]["est_duration_seconds"] == 1800
         assert by_id[sub_printing]["status"] == "printing"
         assert by_id[sub_printing]["progress"] == 62
+        assert by_id[sub_printing]["nozzle_temp_c"] == 211.5
+        assert by_id[sub_printing]["bed_temp_c"] == 58.25
+        assert by_id[sub_submitted]["nozzle_temp_c"] is None
         assert by_id[sub_printing]["printer"] == "Prusa Core ONE+"
         assert by_id[sub_ready]["status"] == "ready"
         assert by_id[sub_ready]["cubby"] == "A-03"
@@ -236,23 +242,30 @@ def test_authenticated_session_returns_member_submissions(my_prints_db):
             email="member@purdue.edu",
             member_id=member_id,
         )
-        _insert_submission(
-            db,
-            title="Somebody else",
-            email="other@purdue.edu",
-            member_id=None,
+        other_member = str(uuid4())
+        db.execute("INSERT INTO members (id) VALUES (?)", (other_member,))
+        linked_elsewhere, _ = _insert_submission(
+            db, title="Linked elsewhere", email="member@purdue.edu", member_id=other_member
         )
+        legacy_owned, _ = _insert_submission(
+            db, title="Legacy owned", email=" Member@Purdue.edu "
+        )
+        unrelated, _ = _insert_submission(db, title="Unrelated", email="other@purdue.edu")
 
     with TestClient(create_app()) as client:
         client.cookies.set("printhive_operator", session_token)
         res = client.get("/api/my-prints")
         assert res.status_code == 200
-        prints = res.json()["prints"]
-        assert [p["id"] for p in prints] == [sub_owned]
+        assert {p["id"] for p in res.json()["prints"]} == {sub_owned, legacy_owned}
+        filtered = client.get(
+            "/api/my-prints", params={"ids": f"{legacy_owned},{linked_elsewhere},{unrelated}"}
+        )
+        assert [p["id"] for p in filtered.json()["prints"]] == [legacy_owned]
+        assert client.get("/api/my-prints?ids=invalid").json() == {"prints": []}
 
 
 def test_my_print_camera_snapshot_returns_frame_when_printing(
-    my_prints_db, monkeypatch
+    my_prints_db, monkeypatch, member_sign_in
 ) -> None:
     from backend import printer_gateway
     from backend.printers import CameraFrame
@@ -295,12 +308,23 @@ def test_my_print_camera_snapshot_returns_frame_when_printing(
     )
 
     with TestClient(create_app()) as client:
+        snapshot_url = f"/api/my-prints/{printing_sub}/camera/snapshot"
+        assert client.get(snapshot_url).status_code == 401
+        member_sign_in(my_prints_db, client, email="q@purdue.edu")
+        other_token = client.cookies["printhive_operator"]
+        assert client.get(snapshot_url).status_code == 403
+        member_sign_in(my_prints_db, client, email="staff@purdue.edu", organizer=True)
+        assert client.get(snapshot_url).status_code == 200
+
         missing = client.get("/api/my-prints/not-a-uuid/camera/snapshot")
         assert missing.status_code == 404
 
+        client.cookies.set("printhive_operator", other_token)
         not_printing = client.get(f"/api/my-prints/{queued_sub}/camera/snapshot")
         assert not_printing.status_code == 204
 
+        member_sign_in(my_prints_db, client, email="p@purdue.edu")
+        owner_token = client.cookies["printhive_operator"]
         live = client.get(f"/api/my-prints/{printing_sub}/camera/snapshot")
         assert live.status_code == 200
         assert live.headers["content-type"].startswith("image/jpeg")
@@ -312,6 +336,7 @@ def test_my_print_camera_snapshot_returns_frame_when_printing(
         lambda printer_id, db_url, auth_token=None: None,
     )
     with TestClient(create_app()) as client:
+        client.cookies.set("printhive_operator", owner_token)
         no_feed = client.get(f"/api/my-prints/{printing_sub}/camera/snapshot")
         assert no_feed.status_code == 204
 
@@ -320,7 +345,7 @@ def test_public_queue_returns_printing_and_queued_jobs_without_pii(
     my_prints_db,
 ) -> None:
     with open_db(my_prints_db) as db:
-        _, queued_part = _insert_submission(
+        queued_id, queued_part = _insert_submission(
             db, title="Queued Bracket", email="secret@purdue.edu"
         )
         db.execute(
@@ -363,8 +388,10 @@ def test_public_queue_returns_printing_and_queued_jobs_without_pii(
         assert len(data["printing"]) == 1
         assert data["printing"][0]["title"] == "Active Print"
         assert data["printing"][0]["progress"] == 35
+        assert data["printing"][0]["id"] == sha256(f"batch:{batch_id}".encode()).hexdigest()[:12]
         assert len(data["queued"]) == 1
         assert data["queued"][0]["title"] == "Queued Bracket ×2"
+        assert data["queued"][0]["id"] == sha256(f"submission:{queued_id}".encode()).hexdigest()[:12]
         assert "secret@purdue.edu" not in res.text
         assert "secret2@purdue.edu" not in res.text
         assert len(data["printers"]) >= 1
@@ -487,7 +514,7 @@ def test_member_can_delete_own_non_printing_submission(my_prints_db) -> None:
         assert audit == ("submission_deleted",)
 
 
-def test_completed_part_not_stuck_as_printing_when_submission_status_stale(my_prints_db) -> None:
+def test_completed_part_not_stuck_as_printing_when_submission_status_stale(my_prints_db, member_sign_in) -> None:
     now_iso = _utc_iso()
     with open_db(my_prints_db) as db:
         sub_id, part_id = _insert_submission(
@@ -519,6 +546,7 @@ def test_completed_part_not_stuck_as_printing_when_submission_status_stale(my_pr
         )
 
     with TestClient(create_app()) as client:
+        member_sign_in(my_prints_db, client)
         res = client.get(f"/api/my-prints?ids={sub_id}")
         assert res.status_code == 200
         item = res.json()["prints"][0]
@@ -558,7 +586,7 @@ def test_public_queue_falls_back_to_active_batch_filament_and_ignores_random_col
         assert printer["loaded_color"] is None
 
 
-def test_finished_awaiting_clearance_print_reports_100_percent(my_prints_db):
+def test_finished_awaiting_clearance_print_reports_100_percent(my_prints_db, member_sign_in):
     now_iso = _utc_iso(datetime.now(UTC))
     with open_db(my_prints_db) as db:
         sub_id, part_id = _insert_submission(
@@ -596,13 +624,14 @@ def test_finished_awaiting_clearance_print_reports_100_percent(my_prints_db):
         db.commit()
 
     with TestClient(create_app()) as client:
+        member_sign_in(my_prints_db, client)
         res = client.get(f"/api/my-prints?ids={sub_id}")
         assert res.status_code == 200
         rec = res.json()["prints"][0]
         assert rec["progress"] == 100
 
 
-def test_batched_submission_uses_batch_duration_seconds(my_prints_db):
+def test_batched_submission_uses_batch_duration_seconds(my_prints_db, member_sign_in):
     now_iso = _utc_iso(datetime.now(UTC))
     with open_db(my_prints_db) as db:
         sub_id, part_id = _insert_submission(
@@ -634,6 +663,7 @@ def test_batched_submission_uses_batch_duration_seconds(my_prints_db):
         db.commit()
 
     with TestClient(create_app()) as client:
+        member_sign_in(my_prints_db, client)
         res = client.get(f"/api/my-prints?ids={sub_id}")
         assert res.status_code == 200
         rec = res.json()["prints"][0]

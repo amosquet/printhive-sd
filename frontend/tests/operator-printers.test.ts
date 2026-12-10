@@ -170,6 +170,9 @@ describe("operator printer API and setup page", () => {
 		expect(payload.connection.config).toEqual({ base_url: "http://172.20.10.42", auth_type: "api_key" });
 		expect(payload.connection.credentials).toEqual({});
 		expect(payload.connection.preserve_credentials).toBe(true);
+		expect(payload.connection.enabled).toBe(true);
+		fd.delete("enabled");
+		expect(buildPrinterUpdatePayload(fd).connection.enabled).toBe(false);
 		expect(describePrinterEndpoint(payload.connection)).toBe("http://172.20.10.42");
 		expect(describePrinterEndpoint({ provider: "bambu", config: { mode: "cloud", region: "us", serial: "01P" } })).toBe("Cloud (us) · 01P");
 	});

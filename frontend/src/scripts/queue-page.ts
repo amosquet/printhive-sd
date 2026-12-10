@@ -3,9 +3,8 @@
  * print queued), S6 (My print · Printing) and S7 (My print · Ready for
  * pickup).
  *
- * Reads live print status from GET /api/my-prints (by signed-in session or
- * locally stored submission UUIDs) and falls back to `localStorage` under
- * `printhive:myPrints` so receipts appear immediately after submitting.
+ * Reads live print status from GET /api/my-prints for the signed-in member.
+ * Local receipts can display while the first request is in flight.
  */
 
 import { resolveApiBase } from './operator-api-base';
@@ -31,6 +30,8 @@ export interface MyPrint {
 	estTime: string;
 	status: MyPrintStatus;
 	progress: number;
+	nozzle_temp_c?: number | null;
+	bed_temp_c?: number | null;
 	queuePosition: number;
 	startedAt: string;
 	estReady: string;
@@ -362,8 +363,8 @@ function renderPanelBody(print: MyPrint): string {
 </div>
 <div class="telemetry">
   <div class="tele-card"><span>Progress</span><strong>${print.progress}%</strong></div>
-  <div class="tele-card"><span>Nozzle</span><strong>220°C</strong></div>
-  <div class="tele-card"><span>Bed</span><strong>65°C</strong></div>
+  <div class="tele-card"><span>Nozzle</span><strong>${typeof print.nozzle_temp_c === 'number' ? print.nozzle_temp_c + '°C' : '—'}</strong></div>
+  <div class="tele-card"><span>Bed</span><strong>${typeof print.bed_temp_c === 'number' ? print.bed_temp_c + '°C' : '—'}</strong></div>
   <div class="tele-card"><span>Est. ready</span><strong>${esc(print.estReady || '—')}</strong></div>
 </div>
 <p class="panel-note">Printer status updates every 15 seconds. You’ll get an email when your print is ready.</p>`;
@@ -610,6 +611,8 @@ interface ServerPrintRecord {
 	printer: string;
 	cubby: string;
 	progress: number;
+	nozzle_temp_c?: number | null;
+	bed_temp_c?: number | null;
 	est_duration_seconds: number | null;
 	part_count: number;
 	total_copies: number;
@@ -625,10 +628,8 @@ interface ServerPrintRecord {
 function mergeServerPrints(local: MyPrint[], server: ServerPrintRecord[]): MyPrint[] {
 	const localById = new Map(local.map((item) => [item.ref, item]));
 	const merged: MyPrint[] = [];
-	const seenIds = new Set<string>();
 
 	for (const srv of server) {
-		seenIds.add(srv.id);
 		const existing = localById.get(srv.id);
 		const createdMs = Date.parse(srv.created_at);
 		merged.push({
@@ -642,6 +643,8 @@ function mergeServerPrints(local: MyPrint[], server: ServerPrintRecord[]): MyPri
 			estTime: formatDurationSeconds(srv.est_duration_seconds),
 			status: srv.status,
 			progress: srv.progress,
+			nozzle_temp_c: srv.nozzle_temp_c,
+			bed_temp_c: srv.bed_temp_c,
 			queuePosition: existing?.queuePosition ?? 0,
 			startedAt: formatTimeLabel(srv.started_at) || existing?.startedAt || '',
 			estReady: formatEstReady(srv.started_at, srv.est_duration_seconds) || existing?.estReady || '',
@@ -660,18 +663,12 @@ function mergeServerPrints(local: MyPrint[], server: ServerPrintRecord[]): MyPri
 		});
 	}
 
-	for (const item of local) {
-		if (!seenIds.has(item.ref)) merged.push(item);
-	}
 	return merged;
 }
 
 async function refreshFromBackend(): Promise<void> {
-	const local = loadMyPrints();
-	const ids = local.map((item) => item.ref).filter((ref) => UUID_RE.test(ref)).slice(0, 25);
-	const query = ids.length ? `?ids=${encodeURIComponent(ids.join(','))}` : '';
 	try {
-		const res = await fetch(`${apiBaseUrl()}/api/my-prints${query}`, {
+		const res = await fetch(`${apiBaseUrl()}/api/my-prints`, {
 			credentials: 'include',
 			cache: 'no-store',
 		});
