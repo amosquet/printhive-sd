@@ -116,5 +116,11 @@ export async function redeemHiveLink(
 }
 
 export async function signOut(): Promise<void> {
-	await authFetch<null>("/api/auth/logout", { method: "POST" });
+	try {
+		await authFetch<null>("/api/auth/logout", { method: "POST" });
+	} finally {
+		localStorage.removeItem("printhive:myPrints");
+		localStorage.removeItem("printhive:myPrint");
+		sessionStorage.removeItem("printhive_seen_pending_approvals");
+	}
 }

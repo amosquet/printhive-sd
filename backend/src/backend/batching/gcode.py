@@ -60,6 +60,7 @@ class ParsedGcode:
     source: str = ""
     relative_e: bool = True
     uses_relative_xyz: bool = False
+    uses_absolute_e: bool = False
 
     @property
     def layer_heights(self) -> list[float]:
@@ -103,8 +104,8 @@ def parse_duration(text: str) -> float | None:
 def _scan_footprint_and_mode(
     lines: list[str],
     initial_lines: list[str] | None = None,
-) -> tuple[tuple[float, float, float, float] | None, bool, bool]:
-    """Bounding box over XY of extrusion moves (E > 0). Returns (bbox, relative_e, uses_relative_xyz)."""
+) -> tuple[tuple[float, float, float, float] | None, bool, bool, bool]:
+    """Find the extrusion footprint and track positioning modes in the body."""
 
     min_x = min_y = float("inf")
     max_x = max_y = float("-inf")
@@ -112,6 +113,7 @@ def _scan_footprint_and_mode(
     relative_e = True  # Orca profiles use M83; refined while scanning
     relative_xyz = False
     uses_relative_xyz = False
+    uses_absolute_e = False
     last_abs_e = 0.0
 
     for line in initial_lines or ():
@@ -138,6 +140,7 @@ def _scan_footprint_and_mode(
             continue
         if code == "M82":
             relative_e = False
+            uses_absolute_e = True
             continue
         if code == "G90":
             relative_xyz = False
@@ -165,6 +168,7 @@ def _scan_footprint_and_mode(
         if relative_e:
             extruding = params["E"] > 0
         else:
+            uses_absolute_e = True
             extruding = params["E"] > last_abs_e
             last_abs_e = params["E"]
         if not extruding or ("X" not in params and "Y" not in params):
@@ -180,8 +184,8 @@ def _scan_footprint_and_mode(
                 max_y = max(max_y, py)
                 found = True
     if not found or min_x == float("inf") or min_y == float("inf"):
-        return None, relative_e, uses_relative_xyz
-    return (min_x, min_y, max_x, max_y), relative_e, uses_relative_xyz
+        return None, relative_e, uses_relative_xyz, uses_absolute_e
+    return (min_x, min_y, max_x, max_y), relative_e, uses_relative_xyz, uses_absolute_e
 
 
 def parse_gcode(text: str, source: str = "") -> ParsedGcode:
@@ -302,7 +306,7 @@ def parse_gcode(text: str, source: str = "") -> ParsedGcode:
                 next_lines[:insert_at] + carry_m106 + next_lines[insert_at:]
             )
 
-    footprint, relative_e, uses_relative_xyz = _scan_footprint_and_mode(
+    footprint, relative_e, uses_relative_xyz, uses_absolute_e = _scan_footprint_and_mode(
         body, initial_lines=start_lines
     )
 
@@ -333,6 +337,7 @@ def parse_gcode(text: str, source: str = "") -> ParsedGcode:
         filament_mm=filament_mm,
         source=source,
         relative_e=relative_e,
+        uses_absolute_e=uses_absolute_e,
         uses_relative_xyz=uses_relative_xyz,
     )
 

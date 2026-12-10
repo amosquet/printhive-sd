@@ -55,6 +55,26 @@ def _login(client: TestClient) -> dict[str, str]:
     return {"X-CSRF-Token": csrf, "Origin": "http://testserver"}
 
 
+def test_put_connection_preflight_and_demoted_operator_session(operator_db):
+    path = "/api/operator/printers/prusa-core-one+/connection"
+    with TestClient(create_app(), base_url="http://testserver") as client:
+        response = client.options(
+            path,
+            headers={
+                "Origin": "http://testserver",
+                "Access-Control-Request-Method": "PUT",
+                "Access-Control-Request-Headers": "x-csrf-token",
+            },
+        )
+        assert response.status_code == 200
+        assert "PUT" in response.headers["access-control-allow-methods"]
+        _login(client)
+        assert client.get(path).status_code == 200
+        with open_db(operator_db) as db:
+            db.execute("UPDATE member_identities SET organizer = 0 WHERE subject = 'op.user'")
+        assert client.get(path).status_code == 401
+
+
 def test_connection_endpoints_require_auth_and_csrf(operator_db):
     with TestClient(create_app(), base_url="http://testserver") as client:
         assert (
@@ -677,8 +697,6 @@ def test_operator_delete_printer(operator_db, monkeypatch):
             ).fetchone()
             assert audit == ("printer_deleted",)
 
-        # Deleting a printer succeeds even if a print/batch was marked active on it,
-        # without interrupting the physical machine; batches keep printer_id = NULL.
         with open_db(operator_db) as db:
             db.execute(
                 """INSERT INTO dispatch_batches
@@ -691,13 +709,25 @@ def test_operator_delete_printer(operator_db, monkeypatch):
             db.execute(
                 "UPDATE printers SET status = 'printing', active_batch_id = 'batch-active' WHERE id = 'prusa-core-one+'"
             )
-        deleted_active = client.delete("/api/operator/printers/prusa-core-one+", headers=headers)
-        assert deleted_active.status_code == 200, deleted_active.text
-        assert deleted_active.json() == {"ok": True, "deleted": "prusa-core-one+"}
+        for status, active_batch_id in (
+            ("printing", None),
+            ("dispatch_pending", None),
+            ("finished_needs_clearing", None),
+            ("available", "batch-active"),
+        ):
+            with open_db(operator_db) as db:
+                db.execute(
+                    "UPDATE printers SET status = ?, active_batch_id = ? WHERE id = 'prusa-core-one+'",
+                    (status, active_batch_id),
+                )
+            response = client.delete("/api/operator/printers/prusa-core-one+", headers=headers)
+            assert response.status_code == 409, response.text
         with open_db(operator_db) as db:
-            assert db.execute("SELECT 1 FROM printers WHERE id = 'prusa-core-one+'").fetchone() is None
+            assert db.execute("SELECT active_batch_id FROM printers WHERE id = 'prusa-core-one+'").fetchone() == (
+                "batch-active",
+            )
             assert db.execute("SELECT printer_id, state FROM dispatch_batches WHERE id = 'batch-active'").fetchone() == (
-                None,
+                "prusa-core-one+",
                 "printing",
             )
 

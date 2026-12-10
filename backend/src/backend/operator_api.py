@@ -338,6 +338,7 @@ def current_operator(
                    WHERE s.token_hash = ?
                      AND s.expires_at > ?
                      AND s.organizer = 1
+                     AND mi.organizer = 1
                      AND mi.active = 1""",
                 (_digest_hex(token), now_iso),
             )
@@ -805,6 +806,28 @@ def update_printer(
         except PrinterConfigError as error:
             raise HTTPException(422, str(error)) from error
 
+    if payload.connection is not None:
+        with open_db(db_url, auth_token=auth_token) as db:
+            if db.execute("SELECT 1 FROM printers WHERE id = ?", (printer_id,)).fetchone() is None:
+                raise HTTPException(404, "Printer not found.")
+        spec = PrinterConnectionSpec(
+            printer_id=printer_id,
+            provider=payload.connection.provider,
+            transport=payload.connection.transport,
+            config=payload.connection.config,
+            credentials=payload.connection.credentials,
+            enabled=payload.connection.enabled,
+        )
+        try:
+            upsert_connection_spec(
+                spec,
+                db_url,
+                auth_token=auth_token,
+                preserve_credentials=payload.connection.preserve_credentials,
+            )
+        except PrinterConfigError as error:
+            raise HTTPException(422, str(error)) from error
+
     with open_db(db_url, auth_token=auth_token) as db:
         existing = _dict_one(
             db.execute(
@@ -835,25 +858,6 @@ def update_printer(
             else existing["loaded_color"]
         )
         next_camera = camera_url if update_camera else existing["camera_stream_url"]
-
-        if payload.connection is not None:
-            spec = PrinterConnectionSpec(
-                printer_id=printer_id,
-                provider=payload.connection.provider,
-                transport=payload.connection.transport,
-                config=payload.connection.config,
-                credentials=payload.connection.credentials,
-                enabled=payload.connection.enabled,
-            )
-            try:
-                upsert_connection_spec(
-                    spec,
-                    db_url,
-                    auth_token=auth_token,
-                    preserve_credentials=payload.connection.preserve_credentials,
-                )
-            except PrinterConfigError as error:
-                raise HTTPException(422, str(error)) from error
 
         db.execute(
             """UPDATE printers
@@ -925,13 +929,18 @@ def delete_printer(
     with open_db(db_url, auth_token=auth_token) as db:
         printer = _dict_one(
             db.execute(
-                "SELECT id, name FROM printers WHERE id = ?",
+                """DELETE FROM printers
+                   WHERE id = ?
+                     AND status NOT IN ('printing', 'dispatch_pending', 'finished_needs_clearing')
+                     AND active_batch_id IS NULL
+                   RETURNING name""",
                 (printer_id,),
             )
         )
         if printer is None:
-            raise HTTPException(404, "Printer not found.")
-        db.execute("DELETE FROM printers WHERE id = ?", (printer_id,))
+            if db.execute("SELECT 1 FROM printers WHERE id = ?", (printer_id,)).fetchone() is None:
+                raise HTTPException(404, "Printer not found.")
+            raise HTTPException(409, "Cannot delete a printer with an active print or pending clearance.")
         db.execute(
             """INSERT INTO audit_events
                    (member_id, event_type, entity_type, entity_id, details, created_at)

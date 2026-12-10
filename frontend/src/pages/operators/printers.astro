@@ -206,7 +206,7 @@ import OperatorLayout from "../../layouts/OperatorLayout.astro";
 					const colors = new Set<string>();
 					for (const m of mats) {
 						for (const c of Array.isArray(m.colors) ? m.colors : []) {
-							const label = String(c?.color_name ?? "").trim();
+							const label = String(c?.name ?? "").trim();
 							if (label) colors.add(label);
 						}
 					}
@@ -285,7 +285,7 @@ import OperatorLayout from "../../layouts/OperatorLayout.astro";
 		const root = document.querySelector<HTMLElement>("#printer-list")!;
 		try {
 			const data = await api("/api/operator/printers");
-			const printers = data.printers.filter((p: any) => p.connection || p.state === "printing" || p.camera_stream_url);
+			const printers = Array.isArray(data.printers) ? data.printers : [];
 			const allConnected = printers.length > 0 && printers.every((p: any) => p.relay_connected);
 			const lastUpdate = printers.reduce((latest: string | null, p: any) => {
 				if (!p.last_telemetry_at) return latest;

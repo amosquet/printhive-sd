@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 from fixture_slicer import generate_gcode
 
-from backend.batching.gcode import parse_gcode
+from backend.batching.gcode import GcodeFormatError, parse_gcode
 from backend.batching.merge import IncompatibleLayersError, load_part, merge_parts
 from backend.batching.packing import Placement, Rect, pack_rectangles
 
@@ -221,7 +221,6 @@ def test_merge_selects_tallest_end_lines_and_strips_orca_m486_and_m73() -> None:
 
 
 def test_merge_rejects_m82_and_g91_and_preserves_modal_feedrate() -> None:
-    from backend.batching.gcode import GcodeFormatError
 
     m82_gcode = "M82\n;LAYER_CHANGE\n;Z:0.2\nG1 X10 Y10 E1.0\nM84\n"
     with pytest.raises(GcodeFormatError, match="M82"):
@@ -243,3 +242,70 @@ def test_merge_rejects_m82_and_g91_and_preserves_modal_feedrate() -> None:
     assert "G1 F900 ; restore feedrate" in merged
     assert "G1 E-0.8 F2400 ; retract before part switch" in merged
     assert "G1 E0.8 F2400 ; unretract after part switch" in merged
+
+
+
+@pytest.mark.parametrize(
+    "start,body",
+    [
+        ("M83", "M82\nM83\nG1 X20 Y20 E0.5"),
+        ("M82", "G1 X20 Y20 E1.0\nM83\nG1 X25 Y20 E0.5"),
+    ],
+)
+def test_merge_rejects_absolute_extrusion_even_when_body_ends_in_relative_mode(start, body):
+    gcode = f"{start}\n;LAYER_CHANGE\n;Z:0.2\nG1 X10 Y10\n{body}\nM84\n"
+    part = load_part(0, "mixed-mode", gcode, 0.0, 0.0)
+    assert part.parsed.relative_e
+    assert part.parsed.uses_absolute_e
+    with pytest.raises(GcodeFormatError, match="M82"):
+        merge_parts([part])
+
+
+def test_merge_tags_setup_and_travels_before_lowering_at_object_switch():
+    def source(prefix):
+        return (
+            "M83\n;LAYER_CHANGE\n;Z:0.2\n" + prefix
+            + "G1 X10 Y10\nG1 X20 Y20 E0.5\nM104 S0\nM84\n"
+        )
+
+    first = load_part(0, "first", source("G1 Z0.2\n"), 0.0, 0.0)
+    second = load_part(1, "second", source("M106 S128\nG1 Z0.6\nG1 Z0.2\n"), 40.0, 0.0)
+    merged = merge_parts([first, second])
+    switched = merged[merged.index("M486 S1 ; second"):]
+    ordered = [
+        "M486 S1 ; second",
+        "M106 S128",
+        "G1 E-0.8 F2400",
+        "G1 Z0.6",
+        "; travel to second",
+        "G1 Z0.2",
+        "G1 E0.8 F2400",
+        "M486 S-1 ; end printable objects\nM104 S0",
+    ]
+    positions = [switched.index(line) for line in ordered]
+    assert positions == sorted(positions)
+
+
+def test_single_print_clearance_coordinates_match_untranslated_gcode():
+    from backend.copy_tracking import PackableCopy, pack_single_plate
+
+    gcode = b"M83\n;LAYER_CHANGE\n;Z:0.2\nG1 X32 Y46\nG1 X42 Y56 E0.5\nM84\n"
+    item = PackableCopy(
+        submission_id="submission",
+        part_id="part",
+        copy_index=0,
+        slice_id="slice",
+        filename="part.stl",
+        title="Part",
+        material="PLA",
+        color="black",
+        profile="standard",
+        gcode_bytes=gcode,
+        duration_s=10,
+        filament_mm=1,
+        created_at="",
+    )
+    plate = pack_single_plate([item], "prusa-core-one+")
+    assert not plate.merged
+    assert plate.gcode_bytes == gcode
+    assert (plate.items[0].x_mm, plate.items[0].y_mm) == (32, 46)

@@ -115,7 +115,7 @@ function optionalPositive(fd: FormData, name: string): number | undefined {
  */
 export function buildPrinterUpdatePayload(fd: FormData): PrinterUpdatePayload {
 	const base = buildPrinterPayload(fd);
-	const enabled = fd.get("enabled") === null ? true : fd.get("enabled") === "on" || fd.get("enabled") === "true";
+	const enabled = fd.get("enabled") === "on" || fd.get("enabled") === "true";
 	return {
 		display_name: base.display_name,
 		manufacturer: base.manufacturer,
