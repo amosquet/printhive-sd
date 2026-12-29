@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import ipaddress
 import math
 import re
 import shutil
+import socket
 import subprocess
+import time
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import PurePosixPath
@@ -300,6 +303,76 @@ def require_str(mapping: dict[str, Any], key: str, label: str) -> str:
 
 _ALLOWED_CAMERA_SCHEMES = ("http", "https", "rtsp", "rtsps")
 _MAX_CAMERA_FRAME_BYTES = 10 * 1024 * 1024
+_BLOCKED_IP_NETWORKS = (
+    ipaddress.ip_network("169.254.0.0/16"),
+    ipaddress.ip_network("fe80::/10"),
+    ipaddress.ip_network("fd00:ec2::254/128"),
+    ipaddress.ip_network("100.100.100.200/32"),
+)
+_NON_ROUTABLE_SUFFIXES = (".local", ".test", ".invalid", ".example")
+_DNS_CACHE_TTL_S = 60.0
+_DNS_CACHE_MAX_SIZE = 512
+_DNS_BLOCK_CACHE: dict[str, tuple[float, bool]] = {}
+
+
+def _is_blocked_ip(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    return any(addr in network for network in _BLOCKED_IP_NETWORKS)
+
+
+def _check_host_not_metadata(hostname: str, label: str) -> None:
+    """Block link-local and cloud metadata IPs while allowing LAN RFC1918 and loopback."""
+    clean = hostname.strip("[]")
+    try:
+        ip = ipaddress.ip_address(clean)
+    except ValueError:
+        lower = clean.lower().rstrip(".")
+        if lower.endswith(_NON_ROUTABLE_SUFFIXES):
+            return
+        now = time.monotonic()
+        cached = _DNS_BLOCK_CACHE.get(lower)
+        if cached is not None and (now - cached[0]) < _DNS_CACHE_TTL_S:
+            if cached[1]:
+                raise PrinterConfigError(
+                    f"{label} must not target a link-local or metadata address."
+                )
+            return
+        try:
+            infos = socket.getaddrinfo(lower, None)
+        except OSError:
+            return
+        blocked = False
+        for info in infos:
+            sockaddr = info[4]
+            if not sockaddr:
+                continue
+            try:
+                resolved_ip = ipaddress.ip_address(sockaddr[0])
+            except ValueError:
+                continue
+            if _is_blocked_ip(resolved_ip):
+                blocked = True
+                break
+        if len(_DNS_BLOCK_CACHE) >= _DNS_CACHE_MAX_SIZE and lower not in _DNS_BLOCK_CACHE:
+            expired = [
+                k for k, (ts, _) in _DNS_BLOCK_CACHE.items() if (now - ts) >= _DNS_CACHE_TTL_S
+            ]
+            for k in expired:
+                del _DNS_BLOCK_CACHE[k]
+            if len(_DNS_BLOCK_CACHE) >= _DNS_CACHE_MAX_SIZE:
+                _DNS_BLOCK_CACHE.clear()
+        _DNS_BLOCK_CACHE[lower] = (now, blocked)
+        if blocked:
+            raise PrinterConfigError(
+                f"{label} must not target a link-local or metadata address."
+            )
+        return
+    if _is_blocked_ip(ip):
+        raise PrinterConfigError(
+            f"{label} must not target a link-local or metadata address."
+        )
+
 
 #: Camera content types that are safe to serve inline. SVG and other active
 #: content types are rejected to prevent script execution in the API origin.
@@ -315,7 +388,7 @@ def normalize_camera_content_type(content_type: str | None) -> str:
 
 
 def validate_http_url(value: str, label: str) -> str:
-    """Require an absolute HTTP(S) URL without embedded credentials."""
+    """Require an absolute HTTP(S) URL without embedded credentials or metadata IPs."""
     try:
         parsed = urlparse(value)
         if (
@@ -325,6 +398,7 @@ def validate_http_url(value: str, label: str) -> str:
         ):
             _ = parsed.port
             if parsed.username is None and parsed.password is None:
+                _check_host_not_metadata(parsed.hostname, label)
                 return value
     except ValueError:
         pass
@@ -347,6 +421,7 @@ def validate_camera_url(url: str) -> str:
             and not any(char.isspace() for char in trimmed)
         ):
             _ = parsed.port  # raises ValueError for invalid or out-of-range ports
+            _check_host_not_metadata(parsed.hostname, "Camera URL")
             return trimmed
     except ValueError:
         pass
@@ -467,6 +542,10 @@ def fetch_http_snapshot(
                     location = resp.headers.get("location")
                     if resp.is_redirect and location:
                         next_url = urljoin(current_url, location)
+                        try:
+                            next_url = validate_camera_url(next_url)
+                        except PrinterConfigError as exc:
+                            raise PrinterUnavailableError(str(exc)) from exc
                         parsed_next = urlparse(next_url)
                         if (
                             parsed_next.scheme.lower() not in ("http", "https")

@@ -99,19 +99,23 @@ function objIndex(token: string, count: number): number {
 export async function parseOBJ(blob: Blob, triangle?: (vertices: number[], index: number) => void): Promise<STLInfo> {
   const info = makeInfo();
   const vertices: number[] = [];
-  const text = await blob.text();
-  const lines = text.split(/\r\n|\n|\r/);
-  for (const raw of lines) {
-    if (raw.startsWith('v ')) {
-      const parts = raw.slice(2).trim().split(/\s+/);
-      if (parts.length < 3) fail();
-      const x = Number(parts[0]), y = Number(parts[1]), z = Number(parts[2]);
+  const decoder = new TextDecoder('utf-8', { fatal: true });
+  let pending = '';
+  function line(raw: string) {
+    // Strip inline comments, trim, and split on any whitespace (spaces or tabs).
+    const hash = raw.indexOf('#');
+    const s = (hash === -1 ? raw : raw.slice(0, hash)).trim();
+    if (!s) return;
+    if (s.length > 4096 || /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(s)) fail();
+    const parts = s.split(/\s+/);
+    if (parts[0] === 'v') {
+      if (parts.length < 4) fail();
+      const x = Number(parts[1]), y = Number(parts[2]), z = Number(parts[3]);
       if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) fail();
       vertices.push(x, y, z);
-    } else if (raw.startsWith('f ')) {
-      const tokens = raw.slice(2).trim().split(/\s+/);
-      if (tokens.length < 3) fail();
-      const indices = tokens.map((token) => objIndex(token, vertices.length / 3));
+    } else if (parts[0] === 'f') {
+      if (parts.length < 4) fail();
+      const indices = parts.slice(1).map((token) => objIndex(token, vertices.length / 3));
       for (let i = 1; i + 1 < indices.length; i++) {
         const a = indices[0] * 3, b = indices[i] * 3, c = indices[i + 1] * 3;
         for (const base of [a, b, c]) {
@@ -121,6 +125,16 @@ export async function parseOBJ(blob: Blob, triangle?: (vertices: number[], index
       }
     }
   }
+  // Stream the file in 64 KB slices so large models never load whole-text.
+  for (let offset = 0; offset < blob.size; offset += 65536) {
+    pending += decoder.decode(await blob.slice(offset, offset + 65536).arrayBuffer(), { stream: true });
+    const lines = pending.split(/\r\n|\n|\r/);
+    pending = lines.pop()!;
+    for (const value of lines) line(value);
+    if (pending.length > 4096) fail();
+  }
+  pending += decoder.decode();
+  if (pending) line(pending);
   if (!info.triangles) fail();
   return info;
 }

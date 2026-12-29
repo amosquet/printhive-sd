@@ -668,3 +668,189 @@ def test_batched_submission_uses_batch_duration_seconds(my_prints_db, member_sig
         assert res.status_code == 200
         rec = res.json()["prints"][0]
         assert rec["est_duration_seconds"] == 3600
+
+
+def test_delete_my_print_on_shared_ready_batch_resets_other_submission(my_prints_db, member_sign_in):
+    now_iso = _utc_iso(datetime.now(UTC))
+    with TestClient(create_app()) as client:
+        owner_id = member_sign_in(my_prints_db, client, email="owner@purdue.edu")
+        headers = {"X-CSRF-Token": client.headers["X-CSRF-Token"]}
+
+        with open_db(my_prints_db) as db:
+            sub_a, part_a = _insert_submission(
+                db, title="Sub A", email="owner@purdue.edu", member_id=owner_id, status="queued"
+            )
+            sub_b, part_b = _insert_submission(
+                db, title="Sub B", email="other@purdue.edu", status="queued"
+            )
+            db.execute(
+                "UPDATE print_submission_parts SET lifecycle_status = 'queued' WHERE id IN (?, ?)",
+                (part_a, part_b),
+            )
+            batch_id = str(uuid4())
+            db.execute(
+                """INSERT INTO dispatch_batches
+                       (id, printer_id, printer_model_key, title, material, color,
+                        profile, state, submitted_at, created_at, updated_at)
+                   VALUES (?, NULL, 'prusa-core-one+', 'Shared Batch', 'PLA', 'black',
+                           'standard', 'ready', ?, ?, ?)""",
+                (batch_id, now_iso, now_iso, now_iso),
+            )
+            db.execute(
+                "INSERT INTO dispatch_batch_items (batch_id, part_id, copy_index) VALUES (?, ?, 0), (?, ?, 0)",
+                (batch_id, part_a, batch_id, part_b),
+            )
+            db.commit()
+
+        deleted = client.delete(f"/api/my-prints/{sub_a}", headers=headers)
+        assert deleted.status_code == 200, deleted.text
+
+    with open_db(my_prints_db) as db:
+        assert db.execute("SELECT 1 FROM dispatch_batches WHERE id = ?", (batch_id,)).fetchone() is None
+        assert db.execute(
+            "SELECT lifecycle_status FROM print_submission_parts WHERE id = ?", (part_b,)
+        ).fetchone() == ("submitted",)
+        assert db.execute(
+            "SELECT status FROM print_submissions WHERE id = ?", (sub_b,)
+        ).fetchone() == ("submitted",)
+
+
+def test_my_print_camera_snapshot_handles_command_error_and_sanitizes(
+    my_prints_db, monkeypatch, member_sign_in
+):
+    from backend import printer_gateway
+    from backend.printers import PrinterCommandError
+
+    with open_db(my_prints_db) as db:
+        sub_id, part_id = _insert_submission(db, title="Printing Cam", email="cam@purdue.edu")
+        batch_id = str(uuid4())
+        db.execute(
+            """INSERT INTO dispatch_batches
+                   (id, printer_id, printer_model_key, title, material, color,
+                    profile, state, submitted_at, started_at)
+               VALUES (?, 'prusa-core-one+', 'prusa-core-one+', 'Batch', 'PLA', 'black',
+                       'standard', 'printing', ?, ?)""",
+            (batch_id, _utc_iso(), _utc_iso()),
+        )
+        db.execute(
+            "INSERT INTO dispatch_batch_items (batch_id, part_id, copy_index) VALUES (?, ?, 0)",
+            (batch_id, part_id),
+        )
+
+    def fail_camera(_pid, _url, auth_token=None):
+        raise PrinterCommandError("http://secret-lan:8080/internal-error")
+
+    monkeypatch.setattr(printer_gateway, "fetch_printer_camera_snapshot", fail_camera)
+
+    with TestClient(create_app()) as client:
+        member_sign_in(my_prints_db, client, email="cam@purdue.edu")
+        resp = client.get(f"/api/my-prints/{sub_id}/camera/snapshot")
+        assert resp.status_code == 502
+        assert "secret-lan" not in resp.text
+        assert resp.json()["detail"] == "Camera feed is temporarily unavailable."
+
+
+def test_derive_slice_summary_and_public_queue_slicing(my_prints_db):
+    from backend.my_prints_api import _derive_slice_summary
+
+    parts = [{"id": "p1", "copies": 1}]
+    mixed_slices = [
+        {"part_id": "p1", "status": "failed", "duration_s": None, "error": "boom"},
+        {"part_id": "p1", "status": "completed", "duration_s": 300.0, "error": None},
+    ]
+    assert _derive_slice_summary(parts, mixed_slices) == ("ready", None, 300)
+
+    all_failed = [
+        {"part_id": "p1", "status": "failed", "duration_s": None, "error": "bad mesh"},
+    ]
+    assert _derive_slice_summary(parts, all_failed) == ("failed", "bad mesh", None)
+
+    # Multi-part: one part completed, another failed all slices -> failed when not processing.
+    multi_parts = [{"id": "p1", "copies": 1}, {"id": "p2", "copies": 1}]
+    one_part_failed = [
+        {"part_id": "p1", "status": "completed", "duration_s": 300.0, "error": None},
+        {"part_id": "p2", "status": "failed", "duration_s": None, "error": "non-manifold"},
+    ]
+    assert _derive_slice_summary(multi_parts, one_part_failed) == ("failed", "non-manifold", None)
+
+    one_part_failed_one_processing = one_part_failed + [
+        {"part_id": "p2", "status": "processing", "duration_s": None, "error": None},
+    ]
+    assert _derive_slice_summary(multi_parts, one_part_failed_one_processing) == (
+        "processing",
+        None,
+        None,
+    )
+
+    with open_db(my_prints_db) as db:
+        slicing_id, _ = _insert_submission(
+            db, title="Slicing Job", email="s@purdue.edu", status="slicing"
+        )
+        db.commit()
+    with TestClient(create_app()) as client:
+        res = client.get("/api/queue")
+        assert res.status_code == 200
+        ids = {item["id"] for item in res.json()["queued"]}
+        assert sha256(f"submission:{slicing_id}".encode()).hexdigest()[:12] in ids
+
+
+def test_delete_my_print_shared_ready_batch_ignores_completed_and_restores_requeued(
+    my_prints_db, member_sign_in, monkeypatch
+):
+    monkeypatch.setenv("FRONTEND_ORIGINS", "http://testserver")
+    now = _utc_iso()
+    done_batch_id = str(uuid4())
+    ready_batch_id = str(uuid4())
+    with open_db(my_prints_db) as db:
+        sub_a, part_a = _insert_submission(
+            db, title="Delete A", email="owner@purdue.edu", status="queued"
+        )
+        sub_b, part_b = _insert_submission(
+            db, title="Keep B", email="other@purdue.edu", status="queued"
+        )
+        db.execute(
+            "UPDATE print_submission_parts SET copies = 2, retry_count = 1, lifecycle_status = 'queued' WHERE id = ?",
+            (part_b,),
+        )
+        db.execute("UPDATE print_submission_parts SET lifecycle_status = 'queued' WHERE id = ?", (part_a,))
+        db.execute(
+            """INSERT INTO dispatch_batches
+                   (id, printer_id, printer_model_key, title, material, color, profile,
+                    state, initial_priority, submitted_at, created_at, updated_at)
+               VALUES (?, NULL, 'prusa-core-one+', 'Completed Copy', 'PLA', 'black', 'standard',
+                       'completed', 0, ?, ?, ?)""",
+            (done_batch_id, now, now, now),
+        )
+        db.execute(
+            "INSERT INTO dispatch_batch_items (batch_id, part_id, copy_index, outcome) VALUES (?, ?, 0, 'success')",
+            (done_batch_id, part_b),
+        )
+        db.execute(
+            """INSERT INTO dispatch_batches
+                   (id, printer_id, printer_model_key, title, material, color, profile,
+                    state, initial_priority, submitted_at, created_at, updated_at)
+               VALUES (?, NULL, 'prusa-core-one+', 'Shared Ready', 'PLA', 'black', 'standard',
+                       'ready', 0, ?, ?, ?)""",
+            (ready_batch_id, now, now, now),
+        )
+        db.execute(
+            "INSERT INTO dispatch_batch_items (batch_id, part_id, copy_index) VALUES (?, ?, 0), (?, ?, 1)",
+            (ready_batch_id, part_a, ready_batch_id, part_b),
+        )
+        db.commit()
+
+    with TestClient(create_app()) as client:
+        member_sign_in(my_prints_db, client, email="owner@purdue.edu")
+        resp = client.delete(
+            f"/api/my-prints/{sub_a}",
+            headers={"X-CSRF-Token": client.headers["X-CSRF-Token"], "Origin": "http://testserver"},
+        )
+        assert resp.status_code == 200, resp.text
+
+    with open_db(my_prints_db) as db:
+        assert db.execute(
+            "SELECT lifecycle_status FROM print_submission_parts WHERE id = ?", (part_b,)
+        ).fetchone() == ("requeued",)
+        assert db.execute(
+            "SELECT status FROM print_submissions WHERE id = ?", (sub_b,)
+        ).fetchone() == ("queued",)

@@ -301,3 +301,38 @@ def test_redact_url_credentials_survives_invalid_port_without_crash():
 
     # redact_url_credentials accesses parsed.port; invalid ports must not crash it.
     assert redact_url_credentials("rtsp://user:pw@cam.local:99999/s") == "rtsp://user:***@cam.local:99999/s"
+
+
+def test_validate_urls_block_metadata_ips_and_allow_lan():
+    from backend.printers.base import validate_camera_url
+
+    assert validate_http_url("http://192.168.1.50:7125", "Klipper base_url")
+    assert validate_http_url("http://127.0.0.1:7125", "Klipper base_url")
+    assert validate_camera_url("http://10.0.0.5/snap.jpg")
+
+    for blocked in (
+        "http://169.254.169.254/latest/meta-data/",
+        "http://169.254.170.2/v2/credentials",
+        "http://[fe80::1]/snap",
+        "http://[fd00:ec2::254]/latest/meta-data/",
+        "http://100.100.100.200/latest/meta-data/",
+    ):
+        with pytest.raises(PrinterConfigError):
+            validate_http_url(blocked, "test")
+        with pytest.raises(PrinterConfigError):
+            validate_camera_url(blocked)
+
+
+def test_fetch_http_snapshot_blocks_redirect_to_metadata_ip():
+    def redirect_to_metadata(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "cam.local":
+            return httpx.Response(
+                302, headers={"location": "http://169.254.169.254/latest/meta-data/"}
+            )
+        pytest.fail("Should never follow redirect to metadata IP")
+
+    with pytest.raises(PrinterUnavailableError):
+        fetch_http_snapshot(
+            "http://cam.local/snap.jpg",
+            transport=httpx.MockTransport(redirect_to_metadata),
+        )

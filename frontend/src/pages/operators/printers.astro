@@ -308,12 +308,23 @@ import OperatorLayout from "../../layouts/OperatorLayout.astro";
 					: "";
 				const endpoint = describePrinterEndpoint(p.connection);
 				const menuId = `printer-menu-${index}`;
+				const showConfirmClear =
+					p.needs_bed_clearance &&
+					!p.current_plate_id &&
+					p.state !== "printing" &&
+					p.state !== "dispatch_pending";
+				const showMenuConfirmClear =
+					!p.bed_cleared &&
+					!p.current_plate_id &&
+					p.state !== "printing" &&
+					p.state !== "dispatch_pending";
 				const primaryActions = [
 					p.state === "finished_needs_clearing" && p.current_plate_id ? `<a class="button primary" href="/operators/clearance?id=${encodeURIComponent(p.current_plate_id)}">Clear plate →</a>` : "",
+					showConfirmClear ? `<button type="button" class="button primary confirm-bed-clear" data-id="${escape(p.id)}" data-name="${escape(p.display_name)}">Confirm bed cleared</button>` : "",
 					p.state === "printing" || p.state === "dispatch_pending" ? `<button class="button danger cancel-print" data-id="${escape(p.id)}" data-name="${escape(p.display_name)}" data-job="${escape(p.current_job_title ?? "")}">Cancel print</button>` : "",
 					p.state === "printing" ? `<button class="button secondary report" data-id="${escape(p.id)}" data-name="${escape(p.display_name)}">Report a problem</button>` : "",
 				].filter(Boolean).join("");
-				return `<article class="operator-panel printer-operator-card"><div class="printer-header"><div><p class="printer-lab">${escape(p.manufacturer)}${escape(connLabel)}${endpoint ? ` · ${escape(endpoint)}` : ""}</p><h2>${escape(p.display_name)}</h2></div><div class="printer-header-actions"><span class="status-pill ${p.state.includes("finished") ? "amber" : ""}">${escape(printerStateLabel(p))}</span><button type="button" class="printer-config-trigger" popovertarget="${menuId}" aria-label="Configure ${escape(p.display_name)}"><span aria-hidden="true">⋯</span></button><div id="${menuId}" popover="auto" class="printer-config-popover">${p.connection ? `<button type="button" class="printer-menu-item refresh-printer" data-id="${escape(p.id)}">Refresh status</button>` : ""}<button type="button" class="printer-menu-item edit-printer" data-id="${escape(p.id)}">Edit settings</button><button type="button" class="printer-menu-item danger maintenance" data-id="${escape(p.id)}">Take offline for maintenance</button></div></div></div><div class="camera" data-camera-id="${escape(p.id)}"><img class="camera-feed" hidden alt="Live camera · ${escape(p.display_name)}" /><span class="camera-label">Camera · ${escape(p.display_name)}</span><span class="camera-live offline" data-camera-badge>CHECKING</span><span class="camera-empty" data-camera-empty>Checking camera…</span></div>${barPct !== null ? `<div class="printer-progress-row"><div class="printer-progress-meta"><span>${barLabel}</span><strong>${barPct}%</strong></div><progress class="printer-progress" max="100" value="${barPct}" aria-label="${escape(p.display_name)} ${barLabel.toLowerCase()}"></progress></div>` : ""}<div class="telemetry"><div class="tele-card"><span>Nozzle</span><strong>${escape(t.nozzle_c ?? "—")}°C</strong></div><div class="tele-card"><span>Bed</span><strong>${escape(t.bed_c ?? "—")}°C</strong></div><div class="tele-card"><span>Build volume</span><strong>${p.build_width_mm} × ${p.build_depth_mm} × ${p.build_height_mm}</strong></div></div>${p.current_job_title ? `<p>Now: ${escape(p.current_job_title)} · ${escape(p.current_job_material)} ${escape(p.current_job_color)}${ready ? ` · est. done ${escape(ready)}` : ""}</p>` : ""}${p.last_job_title ? `<p class="operator-muted">Last job: ${escape(p.last_job_title)}${p.last_job_finished_at ? ` · finished ${formatTime(p.last_job_finished_at)}` : ""}</p>` : ""}${p.held ? `<p class="operator-muted">Locked — the next job is held until the bed is cleared (FR-14).</p>` : ""}${primaryActions ? `<div class="inline-actions">${primaryActions}</div>` : ""}</article>`;
+				return `<article class="operator-panel printer-operator-card"><div class="printer-header"><div><p class="printer-lab">${escape(p.manufacturer)}${escape(connLabel)}${endpoint ? ` · ${escape(endpoint)}` : ""}</p><h2>${escape(p.display_name)}</h2></div><div class="printer-header-actions"><span class="status-pill ${p.state.includes("finished") || p.needs_bed_clearance ? "amber" : ""}">${escape(printerStateLabel(p))}</span><button type="button" class="printer-config-trigger" popovertarget="${menuId}" aria-label="Configure ${escape(p.display_name)}"><span aria-hidden="true">⋯</span></button><div id="${menuId}" popover="auto" class="printer-config-popover">${p.connection ? `<button type="button" class="printer-menu-item refresh-printer" data-id="${escape(p.id)}">Refresh status</button>` : ""}${showMenuConfirmClear ? `<button type="button" class="printer-menu-item confirm-bed-clear" data-id="${escape(p.id)}" data-name="${escape(p.display_name)}">Confirm bed cleared</button>` : ""}<button type="button" class="printer-menu-item edit-printer" data-id="${escape(p.id)}">Edit settings</button><button type="button" class="printer-menu-item danger maintenance" data-id="${escape(p.id)}">Take offline for maintenance</button></div></div></div><div class="camera" data-camera-id="${escape(p.id)}"><img class="camera-feed" hidden alt="Live camera · ${escape(p.display_name)}" /><span class="camera-label">Camera · ${escape(p.display_name)}</span><span class="camera-live offline" data-camera-badge>CHECKING</span><span class="camera-empty" data-camera-empty>Checking camera…</span></div>${barPct !== null ? `<div class="printer-progress-row"><div class="printer-progress-meta"><span>${barLabel}</span><strong>${barPct}%</strong></div><progress class="printer-progress" max="100" value="${barPct}" aria-label="${escape(p.display_name)} ${barLabel.toLowerCase()}"></progress></div>` : ""}<div class="telemetry"><div class="tele-card"><span>Nozzle</span><strong>${escape(t.nozzle_c ?? "—")}°C</strong></div><div class="tele-card"><span>Bed</span><strong>${escape(t.bed_c ?? "—")}°C</strong></div><div class="tele-card"><span>Build volume</span><strong>${p.build_width_mm} × ${p.build_depth_mm} × ${p.build_height_mm}</strong></div></div>${p.current_job_title ? `<p>Now: ${escape(p.current_job_title)} · ${escape(p.current_job_material)} ${escape(p.current_job_color)}${ready ? ` · est. done ${escape(ready)}` : ""}</p>` : ""}${p.last_job_title ? `<p class="operator-muted">Last job: ${escape(p.last_job_title)}${p.last_job_finished_at ? ` · finished ${formatTime(p.last_job_finished_at)}` : ""}</p>` : ""}${showConfirmClear ? `<p class="operator-muted">Bed needs clearing — auto-dispatch is paused until you confirm the build plate is empty.</p>` : ""}${p.held ? `<p class="operator-muted">Locked — the next job is held until the bed is cleared (FR-14).</p>` : ""}${primaryActions ? `<div class="inline-actions">${primaryActions}</div>` : ""}</article>`;
 			}).join("")
 				: `<p class="operator-muted">No printers connected yet. Use “+ Add / connect a printer” above to add one.</p>`;
 
@@ -447,6 +458,22 @@ import OperatorLayout from "../../layouts/OperatorLayout.astro";
 					editRemoveBtn.disabled = false;
 				}
 			});
+			root.querySelectorAll<HTMLButtonElement>(".confirm-bed-clear").forEach((button) => button.addEventListener("click", async () => {
+				closeMenuFor(button);
+				const name = button.dataset.name || button.dataset.id || "this printer";
+				if (!window.confirm(`Confirm the build plate on “${name}” is completely clear and ready for printing?`)) return;
+				button.disabled = true;
+				try {
+					await api(`/api/operator/printers/${encodeURIComponent(button.dataset.id!)}/confirm-bed-clear`, {
+						method: "POST",
+						body: JSON.stringify({ dispatch_next: true }),
+					});
+					location.reload();
+				} catch (error) {
+					alert(error instanceof Error ? error.message : "Could not confirm bed cleared.");
+					button.disabled = false;
+				}
+			}));
 			root.querySelectorAll<HTMLButtonElement>(".cancel-print").forEach((button) => button.addEventListener("click", async () => {
 				const name = button.dataset.name || button.dataset.id || "this printer";
 				const job = button.dataset.job ? ` (“${button.dataset.job}”)` : "";

@@ -69,8 +69,11 @@ export interface PreviewInputs {
   supportAngle?: number;
   settingsValid: boolean;
   disabled?: boolean;
+  readOnly?: boolean;
   retainedFiles: File[];
 }
+
+export type PrintPreviewInputs = PreviewInputs;
 
 export interface PreviewHooks {
   onRotationChange: (rotation: number[]) => void;
@@ -123,12 +126,31 @@ export class PrintPreview {
   private layerIndex = 0;
   private faceMode = false;
   private inputs: PreviewInputs | null = null;
+  private disposed = false;
 
   // scene refs
   private host: HTMLElement;
+  private stlWorker: Worker | null = null;
+  private runtimeAbortController: AbortController | null = null;
+  private profileAbortController: AbortController | null = null;
+  private sceneCtx: {
+    renderer: THREE.WebGLRenderer;
+    scene: THREE.Scene;
+    camera: THREE.PerspectiveCamera;
+    controls: OrbitControls;
+    root: THREE.Group;
+    frame: THREE.Group;
+    destroy: () => void;
+  } | null = null;
   private mesh: THREE.Mesh<THREE.BufferGeometry, THREE.MeshStandardMaterial> | null = null;
+  private grid: THREE.GridHelper | null = null;
+  private bed: THREE.Mesh<THREE.PlaneGeometry, THREE.MeshStandardMaterial> | null = null;
+  private hull: THREE.Mesh<THREE.BufferGeometry, THREE.MeshBasicMaterial> | null = null;
+  private highlight: THREE.Mesh<THREE.BufferGeometry, THREE.MeshBasicMaterial> | null = null;
   private frame: THREE.Group | null = null;
   private overlay: SupportShapeOverlay | null = null;
+  private lastModelFile: File | null = null;
+  private highlightedPlane = '';
   private requestDraw: () => void = () => {};
   private resetView: () => void = () => {};
 
@@ -139,12 +161,26 @@ export class PrintPreview {
   }
 
   dispose() {
+    this.disposed = true;
     this.revision++;
+    this.estimateRevision++;
+    if (this.pendingTimer !== null) {
+      clearTimeout(this.pendingTimer);
+      this.pendingTimer = null;
+    }
+    this.stlWorker?.terminate();
+    this.stlWorker = null;
+    this.runtimeAbortController?.abort();
+    this.runtimeAbortController = null;
+    this.profileAbortController?.abort();
+    this.profileAbortController = null;
     this.client?.dispose();
     this.orientationClient?.dispose();
     this.client = null;
     this.orientationClient = null;
-    this.teardownScene();
+    this.model = null;
+    this.inputs = null;
+    this.destroyScene();
   }
 
   private el<T extends HTMLElement = HTMLElement>(id: string): T {
@@ -154,46 +190,94 @@ export class PrintPreview {
     return found;
   }
 
+  private optEl<T extends HTMLElement = HTMLElement>(id: string): T | null {
+    const selector = id.startsWith('#') ? id : `#${id}`;
+    return this.root.querySelector<T>(selector);
+  }
+
   private async loadRuntimeIdentity() {
+    const controller = new AbortController();
+    this.runtimeAbortController = controller;
     try {
-      const response = await fetch('/preview-engine/manifest.json');
+      const response = await fetch('/preview-engine/manifest.json', { signal: controller.signal });
+      if (this.disposed || controller.signal.aborted) return;
       if (!response.ok) throw new Error('Missing engine identity');
-      this.cacheRuntime = runtimeCacheIdentity(await response.json());
+      const data = await response.json();
+      if (this.disposed || controller.signal.aborted) return;
+      this.cacheRuntime = runtimeCacheIdentity(data);
       this.sync();
       this.estimateMaybe();
     } catch {
+      if (this.disposed || controller.signal.aborted) return;
       this.cacheRuntime = null;
       this.sync();
+    } finally {
+      if (this.runtimeAbortController === controller) this.runtimeAbortController = null;
     }
   }
 
   private bindStaticControls() {
-    this.el('tab-model').addEventListener('click', () => {
+    const tabModel = this.el<HTMLButtonElement>('tab-model');
+    const tabLayers = this.el<HTMLButtonElement>('tab-layers');
+    const selectModelTab = () => {
       this.tab = 'model';
       this.applyLayered();
       this.sync();
-    });
-    this.el('tab-layers').addEventListener('click', () => {
+    };
+    const selectLayersTab = () => {
+      if (tabLayers.disabled) return;
       this.faceMode = false;
+      this.clearHullObjects();
       this.tab = 'layers';
       this.applyLayered();
       this.sync();
-    });
-    this.el('orient-auto').addEventListener('click', () => void this.autoOrient());
-    this.el('orient-face').addEventListener('click', () => {
+    };
+    tabModel.addEventListener('click', selectModelTab);
+    tabLayers.addEventListener('click', selectLayersTab);
+    const onTabKeydown = (event: KeyboardEvent) => {
+      if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight' && event.key !== 'Home' && event.key !== 'End') return;
+      event.preventDefault();
+      if (event.key === 'Home') {
+        tabModel.focus();
+        selectModelTab();
+        return;
+      }
+      if (event.key === 'End') {
+        if (!tabLayers.disabled) {
+          tabLayers.focus();
+          selectLayersTab();
+        }
+        return;
+      }
+      const next = event.currentTarget === tabModel ? tabLayers : tabModel;
+      if (next.disabled) return;
+      next.focus();
+      if (next === tabModel) selectModelTab();
+      else selectLayersTab();
+    };
+    tabModel.addEventListener('keydown', onTabKeydown);
+    tabLayers.addEventListener('keydown', onTabKeydown);
+    this.optEl('orient-auto')?.addEventListener('click', () => void this.autoOrient());
+    this.optEl('orient-face')?.addEventListener('click', () => {
+      if (this.inputs?.disabled || this.inputs?.readOnly) return;
       this.faceMode = !this.faceMode;
       this.tab = 'model';
       this.reloadModel();
       this.sync();
     });
-    this.el('orient-reset').addEventListener('click', () => {
+    this.optEl('orient-reset')?.addEventListener('click', () => {
+      if (this.inputs?.disabled || this.inputs?.readOnly) return;
       this.faceMode = false;
+      this.clearHullObjects();
       this.hooks.onRotationChange([...IDENTITY_ROTATION]);
     });
-    this.el('orient-cancel').addEventListener('click', () => this.orientationClient?.cancel());
+    this.optEl('orient-cancel')?.addEventListener('click', () => this.orientationClient?.cancel());
     this.el('preview-reset-view').addEventListener('click', () => this.resetView());
-    this.el('use-meters').addEventListener('click', () => this.hooks.onUseMeters());
-    this.el('preview-retry').addEventListener('click', () => {
+    this.optEl('use-meters')?.addEventListener('click', () => {
+      if (this.inputs?.disabled || this.inputs?.readOnly) return;
+      this.hooks.onUseMeters();
+    });
+    this.optEl('preview-retry')?.addEventListener('click', () => {
       this.message = '';
       this.retry++;
       this.loadProfile();
@@ -206,19 +290,21 @@ export class PrintPreview {
       this.sync();
     });
 
-    const faceButtons = this.el('face-buttons');
-    for (const face of FACE_BUTTONS) {
-      const button = document.createElement('button');
-      button.type = 'button';
-      button.textContent = face.name;
-      button.dataset.normal = JSON.stringify(face.normal);
-      button.addEventListener('click', () => {
-        const normal = new THREE.Vector3(...face.normal).applyMatrix3(
-          new THREE.Matrix3().setFromMatrix4(new THREE.Matrix4().fromArray(poseMatrix(this.inputs?.rotation, this.inputs?.mirror))),
-        );
-        this.faceAction(normal.toArray());
-      });
-      faceButtons.appendChild(button);
+    const faceButtons = this.optEl('face-buttons');
+    if (faceButtons) {
+      for (const face of FACE_BUTTONS) {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.textContent = face.name;
+        button.dataset.normal = JSON.stringify(face.normal);
+        button.addEventListener('click', () => {
+          const normal = new THREE.Vector3(...face.normal).applyMatrix3(
+            new THREE.Matrix3().setFromMatrix4(new THREE.Matrix4().fromArray(poseMatrix(this.inputs?.rotation, this.inputs?.mirror))),
+          );
+          this.faceAction(normal.toArray());
+        });
+        faceButtons.appendChild(button);
+      }
     }
   }
 
@@ -230,15 +316,16 @@ export class PrintPreview {
   }
 
   private faceAction(normal: number[]) {
-    if (!this.inputs) return;
-    this.hooks.onRotationChange(multiplyRotations(rotationForFace(normal), this.inputs.rotation));
+    if (!this.inputs || this.inputs.disabled || this.inputs.readOnly) return;
     this.faceMode = false;
+    this.clearHullObjects();
+    this.hooks.onRotationChange(multiplyRotations(rotationForFace(normal), this.inputs.rotation));
     this.sync();
   }
 
   private async autoOrient() {
     const inputs = this.inputs;
-    if (!inputs?.file || this.orienting || inputs.disabled) return;
+    if (!inputs?.file || this.orienting || inputs.disabled || inputs.readOnly) return;
     const currentRevision = ++this.revision;
     this.client?.cancel();
     this.orienting = true;
@@ -283,7 +370,7 @@ export class PrintPreview {
 
   /** Apply an incremental rotation (in degrees) around the world X, Y, or Z axis. */
   rotateByAxis(axis: 'x' | 'y' | 'z', degrees: number) {
-    if (!this.inputs || this.inputs.disabled) return;
+    if (!this.inputs || this.inputs.disabled || this.inputs.readOnly) return;
     const rad = (degrees * Math.PI) / 180;
     const c = Math.cos(rad);
     const s = Math.sin(rad);
@@ -302,6 +389,7 @@ export class PrintPreview {
 
   /** Called by the submission flow whenever any preview-relevant input changes. */
   update(inputs: PreviewInputs) {
+    if (this.disposed) return;
     const prev = this.inputs;
     this.inputs = inputs;
     const poseChanged =
@@ -322,6 +410,10 @@ export class PrintPreview {
       prev.supportAngle !== inputs.supportAngle ||
       prev.settingsValid !== inputs.settingsValid ||
       Boolean(prev.disabled) !== Boolean(inputs.disabled);
+    if (inputs.readOnly && this.faceMode) {
+      this.faceMode = false;
+      this.clearHullObjects();
+    }
     if (poseChanged) {
       this.revision++;
       this.client?.cancel();
@@ -335,6 +427,9 @@ export class PrintPreview {
       this.faceMode = false;
       this.resultCache.retain(inputs.retainedFiles);
       this.reloadModel();
+    } else if (this.mesh && (prev?.color !== inputs.color || prev?.colorName !== inputs.colorName)) {
+      this.mesh.material.color.set(previewColor(inputs.colorName, inputs.color));
+      this.requestDraw();
     }
     if (estimateChanged) this.estimateDirty = true;
     if (prev?.supports !== inputs.supports && inputs.supports === 'none') {
@@ -349,10 +444,16 @@ export class PrintPreview {
   }
 
   private reloadModel() {
+    if (this.disposed) return;
+    this.stlWorker?.terminate();
+    this.stlWorker = null;
     const inputs = this.inputs;
     if (!inputs?.file) {
+      this.profileAbortController?.abort();
+      this.profileAbortController = null;
       this.model = null;
-      this.teardownScene();
+      this.lastModelFile = null;
+      this.clearModelObjects();
       this.sync();
       return;
     }
@@ -368,14 +469,18 @@ export class PrintPreview {
       this.sync();
       return;
     }
+    this.stlWorker = worker;
     const revision = this.revision;
     worker.onmessage = ({ data }) => {
       worker.terminate();
-      if (revision !== this.revision) return;
+      if (this.stlWorker === worker) this.stlWorker = null;
+      if (this.disposed || revision !== this.revision) return;
       this.reading = false;
       if (data.error) {
         this.message = "Couldn't open this preview.";
         this.model = null;
+        this.lastModelFile = null;
+        this.clearModelObjects();
       } else {
         this.model = {
           ...(data as Omit<PreviewModel, 'file' | 'rotation' | 'mirror' | 'scale'>),
@@ -384,18 +489,21 @@ export class PrintPreview {
           mirror: inputs.mirror,
           scale: inputs.scale,
         };
+        this.updateSceneModel();
       }
-      this.teardownScene();
-      this.buildScene();
       this.loadProfile();
       this.estimateMaybe();
       this.sync();
     };
     worker.onerror = () => {
       worker.terminate();
-      if (revision !== this.revision) return;
+      if (this.stlWorker === worker) this.stlWorker = null;
+      if (this.disposed || revision !== this.revision) return;
       this.reading = false;
       this.message = "Couldn't open this preview.";
+      this.model = null;
+      this.lastModelFile = null;
+      this.clearModelObjects();
       this.sync();
     };
     worker.postMessage({
@@ -404,17 +512,21 @@ export class PrintPreview {
       rotation: inputs.rotation,
       mirror: inputs.mirror,
       scale: inputs.scale,
-      hull: this.faceMode,
+      hull: this.faceMode && !inputs.readOnly,
     });
   }
 
   private loadProfile() {
+    if (this.disposed) return;
+    this.profileAbortController?.abort();
+    this.profileAbortController = null;
     const inputs = this.inputs;
     const model = this.model;
     if (!inputs?.file || !model) return;
     const dimensions = model.min.map((value, i) => model.max[i] - value);
     const printer = selectPreviewPrinter(dimensions);
     const controller = new AbortController();
+    this.profileAbortController = controller;
     const file = inputs.file;
     this.loadedProfile = null;
     fetch(PREVIEW_PROFILE_FILES[printer.id], { signal: controller.signal, cache: 'no-store' })
@@ -423,14 +535,14 @@ export class PrintPreview {
         return parsePreviewProfile(await response.json(), printer.id);
       })
       .then((profile) => {
-        if (controller.signal.aborted) return;
+        if (this.disposed || controller.signal.aborted) return;
         this.loadedProfile = { file, printerId: printer.id, retry: this.retry, profile };
         this.estimateDirty = true;
         this.estimateMaybe();
         this.sync();
       })
       .catch(() => {
-        if (controller.signal.aborted) return;
+        if (this.disposed || controller.signal.aborted) return;
         this.loadedProfile = {
           file,
           printerId: printer.id,
@@ -442,6 +554,7 @@ export class PrintPreview {
   }
 
   private estimateMaybe() {
+    if (this.disposed) return;
     const inputs = this.inputs;
     const model = this.model;
     if (this.pendingTimer !== null) {
@@ -515,6 +628,7 @@ export class PrintPreview {
     this.calculationProgress = null;
     this.sync();
     const timer = window.setTimeout(async () => {
+      if (this.disposed || revision !== this.estimateRevision) return;
       try {
         this.client ??= this.makeClient();
         const result = await this.client.estimate(
@@ -531,7 +645,7 @@ export class PrintPreview {
           },
           {
             onProgress: (progress) => {
-              if (revision !== this.estimateRevision) return;
+              if (this.disposed || revision !== this.estimateRevision) return;
               if (progress.stage === 'extracting') this.calculationProgress = 'finishing';
               else if (progress.stage === 'generating' && Number.isFinite(progress.percent))
                 this.calculationProgress = Math.max(
@@ -542,6 +656,7 @@ export class PrintPreview {
             },
           },
         );
+        if (this.disposed) return;
         if (revision === this.estimateRevision) {
           if (key && result.provenance.runtimeSha256 === this.cacheRuntime?.wasmSha256)
             this.resultCache.set(inputs.file!, key, result);
@@ -553,13 +668,14 @@ export class PrintPreview {
           this.sync();
         }
       } catch (error) {
+        if (this.disposed) return;
         if (revision === this.estimateRevision && (error as { code?: string }).code !== 'canceled') {
           this.message = error instanceof Error ? error.message.slice(0, 200) : "Couldn't prepare this preview.";
           this.calculating = false;
           this.sync();
         }
       } finally {
-        if (revision === this.estimateRevision) {
+        if (!this.disposed && revision === this.estimateRevision) {
           this.calculating = false;
           this.sync();
         }
@@ -571,32 +687,81 @@ export class PrintPreview {
 
   // --- three.js scene (ported from the deployed Preview component) ---
 
-  private teardownScene() {
+  private disposeMaterial(mat: THREE.Material | THREE.Material[]) {
+    if (Array.isArray(mat)) {
+      for (const item of mat) item.dispose();
+    } else {
+      mat.dispose();
+    }
+  }
+
+  private clearHullObjects() {
+    const root = this.sceneCtx?.root;
+    if (this.hull) {
+      root?.remove(this.hull);
+      this.hull.geometry.dispose();
+      this.hull.material.dispose();
+      this.hull = null;
+    }
+    if (this.highlight) {
+      root?.remove(this.highlight);
+      this.highlight.geometry.dispose();
+      this.highlight.material.dispose();
+      this.highlight = null;
+    }
+    this.highlightedPlane = '';
+    if (this.sceneCtx) {
+      this.sceneCtx.renderer.domElement.style.cursor = '';
+      this.requestDraw();
+    }
+  }
+
+  private clearModelObjects() {
+    this.overlay?.dispose();
+    this.overlay = null;
+    if (this.frame) {
+      this.frame.position.set(0, 0, 0);
+    }
+    const root = this.sceneCtx?.root;
+    if (this.mesh) {
+      root?.remove(this.mesh);
+      this.mesh.geometry.dispose();
+      this.mesh.material.dispose();
+      this.mesh = null;
+    }
+    if (this.grid) {
+      root?.remove(this.grid);
+      this.grid.geometry.dispose();
+      this.disposeMaterial(this.grid.material);
+      this.grid = null;
+    }
+    if (this.bed) {
+      root?.remove(this.bed);
+      this.bed.geometry.dispose();
+      this.bed.material.dispose();
+      this.bed = null;
+    }
+    this.clearHullObjects();
+  }
+
+  private destroyScene() {
     if (this.pendingTimer !== null) {
       clearTimeout(this.pendingTimer);
       this.pendingTimer = null;
     }
-    this.overlay?.dispose();
-    this.overlay = null;
-    const host = this.host;
-    const canvas = host.querySelector('canvas');
-    if (this.sceneCleanup) {
-      this.sceneCleanup();
-      this.sceneCleanup = null;
+    this.clearModelObjects();
+    if (this.sceneCtx) {
+      this.sceneCtx.destroy();
+      this.sceneCtx = null;
     }
-    canvas?.remove();
-    this.mesh = null;
     this.frame = null;
+    this.lastModelFile = null;
     this.requestDraw = () => {};
     this.resetView = () => {};
   }
-  private sceneCleanup: (() => void) | null = null;
 
-  private buildScene() {
-    const model = this.model;
-    if (!model) return;
-    const inputs = this.inputs;
-    const printer = selectPreviewPrinter(model.min.map((value, i) => model.max[i] - value));
+  private ensureScene() {
+    if (this.sceneCtx) return this.sceneCtx;
     const element = this.host;
     let renderer: THREE.WebGLRenderer;
     try {
@@ -604,106 +769,39 @@ export class PrintPreview {
     } catch {
       this.message = '3D preview unavailable.';
       this.sync();
-      return;
+      return null;
     }
     renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
     renderer.localClippingEnabled = true;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
     renderer.toneMappingExposure = 0.9;
     element.appendChild(renderer.domElement);
+
     const scene = new THREE.Scene();
     const camera = new THREE.PerspectiveCamera(40, 1, 0.05, 40);
     scene.background = new THREE.Color('#d2d7da');
+
     const root = new THREE.Group();
     root.matrixAutoUpdate = false;
-    root.matrix.fromArray(displayTransform({ min: model.min, max: model.max }));
-    root.matrixWorldNeedsUpdate = true;
     const frame = new THREE.Group();
     this.frame = frame;
     root.add(frame);
     scene.add(root);
-    const geometry = new THREE.BufferGeometry();
-    geometry.setAttribute('position', new THREE.BufferAttribute(model.positions, 3));
-    geometry.computeVertexNormals();
-    const material = new THREE.MeshStandardMaterial({
-      roughness: 0.65,
-      metalness: 0.05,
-      side: THREE.DoubleSide,
-      color: previewColor(inputs?.colorName ?? '', inputs?.color),
-    });
-    const mesh = new THREE.Mesh(geometry, material);
-    mesh.matrixAutoUpdate = false;
-    mesh.matrixWorldNeedsUpdate = true;
-    this.mesh = mesh;
-    root.add(mesh);
+
     scene.add(new THREE.HemisphereLight('#ffffff', '#626d78', 1.8));
     const light = new THREE.DirectionalLight('#ffffff', 2);
     light.position.set(4, 6, 4);
     scene.add(light);
-    const { x: bedWidth, y: bedDepth } = printer.buildVolume;
-    const grid = new THREE.GridHelper(bedWidth, Math.max(1, Math.round(bedWidth / 10)), '#a5afb6', '#6e7b84');
-    grid.rotation.x = Math.PI / 2;
-    grid.scale.z = bedDepth / bedWidth;
-    grid.position.z = -0.02;
-    root.add(grid);
-    const bed = new THREE.Mesh(
-      new THREE.PlaneGeometry(bedWidth, bedDepth),
-      new THREE.MeshStandardMaterial({ color: '#48545c', roughness: 1 }),
-    );
-    bed.position.z = -0.05;
-    root.add(bed);
-    let hull: THREE.Mesh<THREE.BufferGeometry, THREE.MeshBasicMaterial> | null = null;
-    let highlight: THREE.Mesh<THREE.BufferGeometry, THREE.MeshBasicMaterial> | null = null;
-    if (model.hullPositions) {
-      const hullGeometry = new THREE.BufferGeometry();
-      hullGeometry.setAttribute('position', new THREE.BufferAttribute(model.hullPositions, 3));
-      hullGeometry.computeVertexNormals();
-      hull = new THREE.Mesh(
-        hullGeometry,
-        new THREE.MeshBasicMaterial({
-          color: '#5ba161',
-          transparent: true,
-          opacity: 0.4,
-          depthWrite: false,
-          side: THREE.DoubleSide,
-          polygonOffset: true,
-          polygonOffsetFactor: -2,
-          polygonOffsetUnits: -2,
-        }),
-      );
-      hull.matrixAutoUpdate = false;
-      hull.matrixWorldNeedsUpdate = true;
-      hull.renderOrder = 2;
-      root.add(hull);
-      highlight = new THREE.Mesh(
-        new THREE.BufferGeometry(),
-        new THREE.MeshBasicMaterial({
-          color: '#e8cb65',
-          transparent: true,
-          opacity: 0.65,
-          depthWrite: false,
-          side: THREE.DoubleSide,
-          polygonOffset: true,
-          polygonOffsetFactor: -4,
-          polygonOffsetUnits: -4,
-        }),
-      );
-      highlight.matrixAutoUpdate = false;
-      highlight.matrix.copy(hull.matrix);
-      highlight.matrixWorldNeedsUpdate = true;
-      highlight.visible = false;
-      highlight.renderOrder = 3;
-      root.add(highlight);
-    }
+
     const raycaster = new THREE.Raycaster();
     let down = [0, 0];
-    const extent = Math.max(...model.max.map((value, i) => value - model.min[i]), 0.000001);
     const pointerDown = (event: PointerEvent) => {
       down = [event.clientX, event.clientY];
     };
     const pickFace = (event: PointerEvent) => {
-      if (!hull) return undefined;
+      if (!this.hull) return undefined;
       const rect = renderer.domElement.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return undefined;
       raycaster.setFromCamera(
         new THREE.Vector2(
           ((event.clientX - rect.left) / rect.width) * 2 - 1,
@@ -712,30 +810,34 @@ export class PrintPreview {
         camera,
       );
       root.updateMatrixWorld(true);
-      return raycaster.intersectObject(hull)[0];
+      return raycaster.intersectObject(this.hull)[0];
     };
-    let highlightedPlane = '';
     const pointerLeave = () => {
-      if (highlight) highlight.visible = false;
-      highlightedPlane = '';
+      if (this.highlight) this.highlight.visible = false;
+      this.highlightedPlane = '';
       this.requestDraw();
     };
     const pointerMove = (event: PointerEvent) => {
-      if (!this.faceMode || !hull || !highlight || !model.hullPositions) return;
+      const model = this.model;
+      if (!this.faceMode || !this.hull || !this.highlight || !model?.hullPositions) {
+        renderer.domElement.style.cursor = '';
+        return;
+      }
       const hit = pickFace(event);
       renderer.domElement.style.cursor = hit ? 'pointer' : 'grab';
       if (!hit?.face) {
         pointerLeave();
         return;
       }
+      const extent = Math.max(...model.max.map((value, i) => value - model.min[i]), 0.000001);
       const normal = hit.face.normal;
       const source = model.hullPositions;
       const point = new THREE.Vector3().fromArray(source, hit.face.a * 3);
       const distance = normal.dot(point);
       const key = normal.toArray().map((v) => v.toFixed(5)).join(',') + distance.toFixed(4);
-      if (key === highlightedPlane) return;
-      highlightedPlane = key;
-      const normals = hull.geometry.getAttribute('normal');
+      if (key === this.highlightedPlane) return;
+      this.highlightedPlane = key;
+      const normals = this.hull.geometry.getAttribute('normal');
       const selected: number[] = [];
       for (let i = 0; i < source.length; i += 9) {
         const faceNormal = new THREE.Vector3().fromBufferAttribute(normals, i / 3);
@@ -743,10 +845,10 @@ export class PrintPreview {
         if (faceNormal.dot(normal) > 1 - 1e-5 && Math.abs(normal.dot(vertex) - distance) < extent * 1e-5)
           selected.push(...source.subarray(i, i + 9));
       }
-      highlight.geometry.dispose();
-      highlight.geometry = new THREE.BufferGeometry();
-      highlight.geometry.setAttribute('position', new THREE.Float32BufferAttribute(selected, 3));
-      highlight.visible = true;
+      this.highlight.geometry.dispose();
+      this.highlight.geometry = new THREE.BufferGeometry();
+      this.highlight.geometry.setAttribute('position', new THREE.Float32BufferAttribute(selected, 3));
+      this.highlight.visible = true;
       this.requestDraw();
     };
     const pointerUp = (event: PointerEvent) => {
@@ -761,10 +863,12 @@ export class PrintPreview {
     renderer.domElement.addEventListener('pointerup', pointerUp);
     renderer.domElement.addEventListener('pointermove', pointerMove);
     renderer.domElement.addEventListener('pointerleave', pointerLeave);
+
     const controls = new OrbitControls(camera, renderer.domElement);
     controls.enableDamping = true;
     controls.minDistance = 1;
     controls.maxDistance = 15;
+
     let animation = 0;
     let disposed = false;
     const requestDraw = () => {
@@ -783,43 +887,140 @@ export class PrintPreview {
       controls.update();
     };
     this.resetView();
-    const observer = new ResizeObserver(() => {
-      const width = element.clientWidth, height = element.clientHeight;
+
+    const applySize = () => {
+      const width = element.clientWidth;
+      const height = element.clientHeight;
+      if (width <= 0 || height <= 0) return;
       renderer.setSize(width, height);
       camera.aspect = width / height;
       camera.updateProjectionMatrix();
       requestDraw();
-    });
-    observer.observe(element);
-    requestDraw();
-    this.sceneCleanup = () => {
-      disposed = true;
-      cancelAnimationFrame(animation);
-      this.requestDraw = () => {};
-      observer.disconnect();
-      controls.dispose();
-      renderer.domElement.removeEventListener('pointerdown', pointerDown);
-      renderer.domElement.removeEventListener('pointerup', pointerUp);
-      renderer.domElement.removeEventListener('pointermove', pointerMove);
-      renderer.domElement.removeEventListener('pointerleave', pointerLeave);
-      hull?.geometry.dispose();
-      hull?.material.dispose();
-      highlight?.geometry.dispose();
-      highlight?.material.dispose();
-      bed.geometry.dispose();
-      bed.material.dispose();
-      this.overlay?.dispose();
-      this.overlay = null;
-      this.frame = null;
-      this.mesh = null;
-      geometry.dispose();
-      material.dispose();
-      grid.geometry.dispose();
-      (grid.material as THREE.Material).dispose();
-      renderer.dispose();
-      renderer.forceContextLoss();
-      renderer.domElement.remove();
     };
+    const observer = new ResizeObserver(applySize);
+    observer.observe(element);
+    applySize();
+
+    this.sceneCtx = {
+      renderer,
+      scene,
+      camera,
+      controls,
+      root,
+      frame,
+      destroy: () => {
+        disposed = true;
+        cancelAnimationFrame(animation);
+        this.requestDraw = () => {};
+        observer.disconnect();
+        controls.dispose();
+        renderer.domElement.removeEventListener('pointerdown', pointerDown);
+        renderer.domElement.removeEventListener('pointerup', pointerUp);
+        renderer.domElement.removeEventListener('pointermove', pointerMove);
+        renderer.domElement.removeEventListener('pointerleave', pointerLeave);
+        renderer.dispose();
+        renderer.forceContextLoss();
+        renderer.domElement.remove();
+      },
+    };
+    return this.sceneCtx;
+  }
+
+  private updateSceneModel() {
+    const model = this.model;
+    if (!model) return;
+    const ctx = this.ensureScene();
+    if (!ctx) return;
+
+    this.clearModelObjects();
+    const inputs = this.inputs;
+    const printer = selectPreviewPrinter(model.min.map((value, i) => model.max[i] - value));
+    const { root } = ctx;
+
+    root.matrix.fromArray(displayTransform({ min: model.min, max: model.max }));
+    root.matrixWorldNeedsUpdate = true;
+
+    const geometry = new THREE.BufferGeometry();
+    geometry.setAttribute('position', new THREE.BufferAttribute(model.positions, 3));
+    geometry.computeVertexNormals();
+    const material = new THREE.MeshStandardMaterial({
+      roughness: 0.65,
+      metalness: 0.05,
+      side: THREE.DoubleSide,
+      color: previewColor(inputs?.colorName ?? '', inputs?.color),
+    });
+    const mesh = new THREE.Mesh(geometry, material);
+    mesh.matrixAutoUpdate = false;
+    mesh.matrixWorldNeedsUpdate = true;
+    this.mesh = mesh;
+    root.add(mesh);
+
+    const { x: bedWidth, y: bedDepth } = printer.buildVolume;
+    const grid = new THREE.GridHelper(bedWidth, Math.max(1, Math.round(bedWidth / 10)), '#a5afb6', '#6e7b84');
+    grid.rotation.x = Math.PI / 2;
+    grid.scale.z = bedDepth / bedWidth;
+    grid.position.z = -0.02;
+    this.grid = grid;
+    root.add(grid);
+
+    const bed = new THREE.Mesh(
+      new THREE.PlaneGeometry(bedWidth, bedDepth),
+      new THREE.MeshStandardMaterial({ color: '#48545c', roughness: 1 }),
+    );
+    bed.position.z = -0.05;
+    this.bed = bed;
+    root.add(bed);
+
+    if (model.hullPositions) {
+      const hullGeometry = new THREE.BufferGeometry();
+      hullGeometry.setAttribute('position', new THREE.BufferAttribute(model.hullPositions, 3));
+      hullGeometry.computeVertexNormals();
+      const hull = new THREE.Mesh(
+        hullGeometry,
+        new THREE.MeshBasicMaterial({
+          color: '#5ba161',
+          transparent: true,
+          opacity: 0.4,
+          depthWrite: false,
+          side: THREE.DoubleSide,
+          polygonOffset: true,
+          polygonOffsetFactor: -2,
+          polygonOffsetUnits: -2,
+        }),
+      );
+      hull.matrixAutoUpdate = false;
+      hull.matrixWorldNeedsUpdate = true;
+      hull.renderOrder = 2;
+      this.hull = hull;
+      root.add(hull);
+
+      const highlight = new THREE.Mesh(
+        new THREE.BufferGeometry(),
+        new THREE.MeshBasicMaterial({
+          color: '#e8cb65',
+          transparent: true,
+          opacity: 0.65,
+          depthWrite: false,
+          side: THREE.DoubleSide,
+          polygonOffset: true,
+          polygonOffsetFactor: -4,
+          polygonOffsetUnits: -4,
+        }),
+      );
+      highlight.matrixAutoUpdate = false;
+      highlight.matrix.copy(hull.matrix);
+      highlight.matrixWorldNeedsUpdate = true;
+      highlight.visible = false;
+      highlight.renderOrder = 3;
+      this.highlight = highlight;
+      root.add(highlight);
+    }
+
+    if (this.lastModelFile !== model.file) {
+      this.resetView();
+      this.lastModelFile = model.file;
+    }
+    this.requestDraw();
     this.sync();
   }
 
@@ -878,6 +1079,7 @@ export class PrintPreview {
   // --- DOM sync ---
 
   private sync() {
+    if (this.disposed) return;
     const inputs = this.inputs;
     if (!inputs) {
       this.el('preview-placeholder').hidden = false;
@@ -901,10 +1103,17 @@ export class PrintPreview {
     const noSupportsNeeded =
       Boolean(model) && this.preview && inputs!.supports !== 'none' && this.preview.shapes.length === 0 && !this.calculating && inputs!.settingsValid;
 
-    this.el('tab-model').setAttribute('aria-selected', String(this.tab === 'model'));
+    const readOnly = Boolean(inputs.readOnly);
+    const disabled = Boolean(inputs.disabled);
+    const mutateDisabled = disabled || readOnly;
+
+    const tabModel = this.el<HTMLButtonElement>('tab-model');
+    tabModel.setAttribute('aria-selected', String(this.tab === 'model'));
+    tabModel.tabIndex = this.tab === 'model' ? 0 : -1;
     const tabLayers = this.el<HTMLButtonElement>('tab-layers');
     tabLayers.setAttribute('aria-selected', String(this.tab === 'layers'));
-    tabLayers.disabled = inputs!.supports === 'none' || !model || !profile || Boolean(inputs!.disabled) || tooSmall;
+    tabLayers.tabIndex = this.tab === 'layers' ? 0 : -1;
+    tabLayers.disabled = inputs.supports === 'none' || !model || !profile || disabled || tooSmall;
 
     this.el('preview-file').hidden = !file;
     if (file) this.el('preview-file-name').textContent = file.name;
@@ -919,9 +1128,9 @@ export class PrintPreview {
           ? formatPrintTime(applyPrintTimeAllowance(seconds, timeAllowancePercent), true)
           : this.orienting
             ? 'Waiting for orientation…'
-            : !fits || tooSmall || !inputs!.settingsValid || profileError
+            : !fits || tooSmall || !inputs.settingsValid || profileError
               ? 'Unavailable'
-              : this.calculating || this.reading || (!profile && !profileError) || (!this.message && !profileError && !inputs!.disabled && !tooSmall)
+              : this.calculating || this.reading || (!profile && !profileError) || (!this.message && !profileError && !disabled && !tooSmall)
                 ? this.calculationProgress === 'finishing'
                   ? 'Finishing…'
                   : this.calculationProgress === null
@@ -935,21 +1144,31 @@ export class PrintPreview {
     this.el('print-time-note').textContent = this.preview ? 'Quick estimate' : '';
     this.el('print-time-note').hidden = !this.preview;
     const copiesEl = this.el('print-time-copies');
-    copiesEl.textContent = inputs!.copies > 1 ? `per copy · ${inputs!.copies} copies` : '';
-    copiesEl.hidden = inputs!.copies <= 1;
+    copiesEl.textContent = inputs.copies > 1 ? `per copy · ${inputs.copies} copies` : '';
+    copiesEl.hidden = inputs.copies <= 1;
 
     this.el('support-result').hidden = !noSupportsNeeded;
 
-    const toolbar = this.el('orientation-toolbar');
-    toolbar.hidden = !file;
-    this.el<HTMLButtonElement>('orient-auto').disabled = this.orienting || Boolean(inputs!.disabled) || !model;
-    const faceBtn = this.el<HTMLButtonElement>('orient-face');
-    faceBtn.disabled = this.orienting || Boolean(inputs!.disabled) || this.reading;
-    faceBtn.setAttribute('aria-pressed', String(this.faceMode));
-    this.el<HTMLButtonElement>('orient-reset').disabled = this.orienting || Boolean(inputs!.disabled);
-    this.el('face-picker').hidden = !this.faceMode;
-    for (const button of Array.from(this.el('face-buttons').querySelectorAll('button')))
-      (button as HTMLButtonElement).disabled = Boolean(inputs!.disabled) || this.reading;
+    const toolbar = this.optEl('orientation-toolbar');
+    if (toolbar) toolbar.hidden = !file || readOnly;
+    const orientAuto = this.optEl<HTMLButtonElement>('orient-auto');
+    if (orientAuto) orientAuto.disabled = this.orienting || mutateDisabled || !model;
+    const faceBtn = this.optEl<HTMLButtonElement>('orient-face');
+    if (faceBtn) {
+      faceBtn.disabled = this.orienting || mutateDisabled || this.reading;
+      faceBtn.setAttribute('aria-pressed', String(this.faceMode && !readOnly));
+    }
+    const orientReset = this.optEl<HTMLButtonElement>('orient-reset');
+    if (orientReset) orientReset.disabled = this.orienting || mutateDisabled;
+    const orientCancel = this.optEl<HTMLButtonElement>('orient-cancel');
+    if (orientCancel) orientCancel.hidden = !this.orienting;
+    const facePicker = this.optEl('face-picker');
+    if (facePicker) facePicker.hidden = !this.faceMode || readOnly;
+    const faceButtons = this.optEl('face-buttons');
+    if (faceButtons) {
+      for (const button of Array.from(faceButtons.querySelectorAll('button')))
+        (button as HTMLButtonElement).disabled = mutateDisabled || this.reading;
+    }
 
     this.el('preview-canvas-frame').classList.toggle('has-layers', layered);
     this.el('preview-viewport').setAttribute('aria-label', layered ? 'Generated support shapes' : 'Interactive model preview');
@@ -1000,14 +1219,17 @@ export class PrintPreview {
             ? `Preparing supports… ${this.calculationProgress}%`
             : 'Preparing supports…';
 
-    this.el('unit-warning').hidden = !tooSmall;
-    this.el<HTMLButtonElement>('use-meters').disabled = Boolean(inputs!.disabled);
+    const unitWarning = this.optEl('unit-warning');
+    if (unitWarning) unitWarning.hidden = !tooSmall || readOnly;
+    const useMeters = this.optEl<HTMLButtonElement>('use-meters');
+    if (useMeters) useMeters.disabled = mutateDisabled;
 
     const msg = this.el('preview-message');
     msg.hidden = !(this.message || profileError);
     if (this.message || profileError) {
       this.el('preview-message-text').textContent = `${this.message || profileError} `;
-      this.el('preview-retry').hidden = !(profile && !this.calculating && !this.orienting && fits);
+      const retryBtn = this.optEl('preview-retry');
+      if (retryBtn) retryBtn.hidden = !(profile && !this.calculating && !this.orienting && fits);
     }
     this.el('preview-dimensions').textContent = model ? `${dimensions.map((v) => Number(v.toFixed(1))).join(' × ')} mm` : '';
     this.hooks.onStateChange?.({

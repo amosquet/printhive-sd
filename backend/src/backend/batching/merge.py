@@ -298,7 +298,7 @@ def merge_parts(
 
                 first_mot = next((ln for ln in rest if _MOTION_RE.match(ln)), None)
                 if (
-                    travel_line is not None
+                    (travel_line is not None or injected_retract)
                     and first_mot is not None
                     and "F" not in _parse_params(first_mot)
                     and part.index in part_last_feedrate
@@ -314,6 +314,13 @@ def merge_parts(
                 out.append(f"M486 S{part.index} ; {part.name}")
                 if travel_line is not None:
                     out.append(travel_line)
+                    first_mot = next((ln for ln in rest if _MOTION_RE.match(ln)), None)
+                    if (
+                        first_mot is not None
+                        and "F" not in _parse_params(first_mot)
+                        and part.index in part_last_feedrate
+                    ):
+                        out.append(f"G1 F{part_last_feedrate[part.index]:.0f} ; restore feedrate")
                 for ln in rest:
                     out.append(ln)
                     _track_line(ln, part.index)

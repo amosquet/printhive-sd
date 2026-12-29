@@ -317,6 +317,7 @@ class PahoMqttTransport:
         tls_verify: bool,
         timeout_s: float,
         on_message: Any | None = None,
+        on_subscribe: Any | None = None,
     ) -> Iterator[mqtt.Client]:
         connected = threading.Event()
         connect_reason: list[Any] = []
@@ -337,6 +338,8 @@ class PahoMqttTransport:
         client.on_connect = _on_connect
         if on_message is not None:
             client.on_message = on_message
+        if on_subscribe is not None:
+            client.on_subscribe = on_subscribe
 
         loop_started = False
         try:
@@ -386,9 +389,13 @@ class PahoMqttTransport:
     ) -> dict[str, Any]:
         """Request a full status push and return the first report containing ``print``."""
         report_event = threading.Event()
+        subscribed_event = threading.Event()
         report_payload: dict[str, Any] | None = None
         report_topic = f"device/{serial}/report"
         request_topic = f"device/{serial}/request"
+
+        def _on_subscribe(*_args: Any) -> None:
+            subscribed_event.set()
 
         def _on_message(_client: Any, _userdata: Any, msg: Any) -> None:
             nonlocal report_payload
@@ -408,12 +415,14 @@ class PahoMqttTransport:
             tls_verify=tls_verify,
             timeout_s=timeout_s,
             on_message=_on_message,
+            on_subscribe=_on_subscribe,
         ) as client:
             sub_rc, _ = client.subscribe(report_topic)
             if sub_rc != mqtt.MQTT_ERR_SUCCESS:
                 raise PrinterUnavailableError(
                     f"Failed to subscribe to Bambu report topic {report_topic} (rc={sub_rc})."
                 )
+            subscribed_event.wait(min(timeout_s, 2.0))
             push_payload = json.dumps({"pushing": {"command": "pushall", "sequence_id": "0"}})
             try:
                 info = client.publish(request_topic, push_payload)
@@ -989,6 +998,7 @@ class BambuAdapter(BasePrinterAdapter):
                 "file_url via send_command('start', {'file_url': ...}) or use LAN mode."
             )
         remote_path = _normalize_remote_path(self._upload_dir, filename)
+        upload_timeout = max(120.0, self._timeout_s, len(gcode) / (256 * 1024) + 30.0)
         self._ftps.upload_file(
             host=self._ftps_host,
             port=self._ftps_port,
@@ -997,7 +1007,7 @@ class BambuAdapter(BasePrinterAdapter):
             remote_path=remote_path,
             data=gcode,
             tls_verify=self._tls_verify,
-            timeout_s=self._timeout_s,
+            timeout_s=upload_timeout,
         )
 
         raw: dict[str, Any] = {"remote_path": remote_path}

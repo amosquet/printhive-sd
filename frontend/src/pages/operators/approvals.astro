@@ -1,5 +1,6 @@
 ---
 import OperatorLayout from "../../layouts/OperatorLayout.astro";
+import { PROFILES } from "../../scripts/print-settings";
 ---
 <OperatorLayout
 	title="Print Approvals · PrintHive"
@@ -9,14 +10,14 @@ import OperatorLayout from "../../layouts/OperatorLayout.astro";
 	<main class="approvals-page">
 		<div class="operator-heading">
 			<h1 class="operator-title">Print queue screening</h1>
-			<div class="approval-filter-tabs" role="tablist" aria-label="Approval status filter">
-				<button type="button" class="filter-tab active" data-filter="pending" role="tab" aria-selected="true">
+			<div class="approval-filter-tabs" role="group" aria-label="Approval status filter">
+				<button type="button" class="filter-tab active" data-filter="pending" aria-pressed="true">
 					Pending <span id="count-pending" class="nav-badge">0</span>
 				</button>
-				<button type="button" class="filter-tab" data-filter="approved" role="tab" aria-selected="false">
+				<button type="button" class="filter-tab" data-filter="approved" aria-pressed="false">
 					Approved <span id="count-approved" class="filter-count">0</span>
 				</button>
-				<button type="button" class="filter-tab" data-filter="rejected" role="tab" aria-selected="false">
+				<button type="button" class="filter-tab" data-filter="rejected" aria-pressed="false">
 					Rejected <span id="count-rejected" class="filter-count">0</span>
 				</button>
 			</div>
@@ -39,9 +40,9 @@ import OperatorLayout from "../../layouts/OperatorLayout.astro";
 					<div class="operator-panel preview-card">
 						<div id="preview-root" class="preview-root">
 							<div class="preview-header-bar">
-								<div class="preview-tabs">
-									<button type="button" id="tab-model" class="preview-tab active">3D Model</button>
-									<button type="button" id="tab-layers" class="preview-tab">Supports &amp; Layers</button>
+								<div class="preview-tabs" role="tablist" aria-label="Preview mode">
+									<button type="button" id="tab-model" class="preview-tab" role="tab" aria-selected="true" aria-controls="preview-canvas-frame">3D Model</button>
+									<button type="button" id="tab-layers" class="preview-tab" role="tab" aria-selected="false" aria-controls="preview-canvas-frame" tabindex="-1">Supports &amp; Layers</button>
 								</div>
 								<div class="preview-stats-bar">
 									<div id="print-time" class="print-time" hidden>
@@ -172,9 +173,9 @@ import OperatorLayout from "../../layouts/OperatorLayout.astro";
 								<label>
 									<span>Profile</span>
 									<select id="mod-profile">
-										<option value="draft">Draft (0.28 mm)</option>
-										<option value="standard">Standard (0.20 mm)</option>
-										<option value="high_strength">High Strength (0.16 mm)</option>
+										{PROFILES.map((profile) => (
+											<option value={profile.id}>{profile.name} ({profile.layerHeight} mm)</option>
+										))}
 									</select>
 								</label>
 								<label>
@@ -196,7 +197,7 @@ import OperatorLayout from "../../layouts/OperatorLayout.astro";
 								</label>
 								<label>
 									<span>Scale (%)</span>
-									<input type="number" id="mod-scale" min="1" max="1000" step="1" value="100" />
+									<input type="number" id="mod-scale" min="0.01" max="10000" step="any" value="100" />
 								</label>
 								<label>
 									<span>Copies</span>

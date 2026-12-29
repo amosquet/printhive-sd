@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import logging
 from typing import Annotated, Any
 from uuid import UUID
 
@@ -20,9 +21,11 @@ from .operator_api import (
     _dicts,
     _digest_hex,
     _json_load,
+    _sync_submission_status,
     _utc_iso,
 )
 
+LOG = logging.getLogger(__name__)
 router = APIRouter(prefix="/api", tags=["my-prints"])
 
 _MAX_QUERY_IDS = 25
@@ -127,25 +130,25 @@ def _derive_slice_summary(
         by_part.setdefault(row["part_id"], []).append(row)
 
     slice_error: str | None = None
-    any_failed = False
     any_processing = False
+    any_part_failed = False
     completed_parts = 0
     total_duration_s = 0.0
     have_duration = bool(parts)
 
     for part in parts:
         part_rows = by_part.get(part["id"], [])
-        if any(r["status"] == "failed" for r in part_rows):
-            any_failed = True
-            if slice_error is None:
-                err_row = next(
-                    (r for r in part_rows if r["status"] == "failed" and r.get("error")),
-                    None,
-                )
-                if err_row:
-                    slice_error = err_row["error"]
-        elif any(r["status"] == "processing" for r in part_rows):
+        if slice_error is None:
+            err_row = next(
+                (r for r in part_rows if r["status"] == "failed" and r.get("error")),
+                None,
+            )
+            if err_row:
+                slice_error = err_row["error"]
+        if any(r["status"] == "processing" for r in part_rows):
             any_processing = True
+        if part_rows and all(r["status"] == "failed" for r in part_rows):
+            any_part_failed = True
 
         completed_row = next(
             (r for r in part_rows if r["status"] == "completed"), None
@@ -160,64 +163,21 @@ def _derive_slice_summary(
         else:
             have_duration = False
 
-    if any_failed:
-        return "failed", slice_error, None
     if any_processing:
         return "processing", None, None
+    if any_part_failed:
+        return "failed", slice_error, None
     if parts and completed_parts == len(parts):
         return "ready", None, round(total_duration_s) if have_duration else None
     return "pending", None, None
 
 
-def _build_print_record(db, sub: dict[str, Any]) -> dict[str, Any]:
-    parts = _dicts(
-        db.execute(
-            """SELECT id, profile, material, color, copies, lifecycle_status, current_cubby_code
-               FROM print_submission_parts
-               WHERE submission_id = ?
-               ORDER BY position ASC""",
-            (sub["id"],),
-        )
-    )
-    part_ids = [part["id"] for part in parts]
-    slices: list[dict[str, Any]] = []
-    batch_rows: list[dict[str, Any]] = []
-
-    if part_ids:
-        placeholders = ",".join("?" for _ in part_ids)
-        slices = _dicts(
-            db.execute(
-                f"""SELECT part_id, status, duration_s, error, updated_at
-                    FROM part_slices
-                    WHERE part_id IN ({placeholders})
-                    ORDER BY updated_at DESC""",
-                tuple(part_ids),
-            )
-        )
-        batch_rows = _dicts(
-            db.execute(
-                f"""SELECT b.state AS batch_state,
-                           b.duration_s AS batch_duration_s,
-                           b.started_at AS started_at,
-                           b.finished_at AS finished_at,
-                           b.updated_at AS batch_updated_at,
-                           i.outcome AS outcome,
-                           i.cubby_code AS item_cubby,
-                           p.name AS printer_name,
-                           p.status AS printer_status,
-                           p.progress_pct AS progress_pct,
-                           p.nozzle_temp_c,
-                           p.bed_temp_c,
-                           p.telemetry AS telemetry
-                    FROM dispatch_batch_items i
-                    JOIN dispatch_batches b ON b.id = i.batch_id
-                    LEFT JOIN printers p ON p.id = b.printer_id
-                    WHERE i.part_id IN ({placeholders})
-                    ORDER BY b.updated_at DESC""",
-                tuple(part_ids),
-            )
-        )
-
+def _build_print_record(
+    sub: dict[str, Any],
+    parts: list[dict[str, Any]],
+    slices: list[dict[str, Any]],
+    batch_rows: list[dict[str, Any]],
+) -> dict[str, Any]:
     slice_status, slice_error, est_duration_seconds = _derive_slice_summary(
         parts, slices
     )
@@ -385,7 +345,77 @@ def list_my_prints(
                 (*params, _MAX_PRINTS),
             )
         )
-        return {"prints": [_build_print_record(db, sub) for sub in submissions]}
+        sub_ids = [str(sub["id"]) for sub in submissions]
+        parts_by_sub: dict[str, list[dict[str, Any]]] = {}
+        slices_by_part: dict[str, list[dict[str, Any]]] = {}
+        batches_by_part: dict[str, list[dict[str, Any]]] = {}
+        if sub_ids:
+            sub_placeholders = ",".join("?" for _ in sub_ids)
+            all_parts = _dicts(
+                db.execute(
+                    f"""SELECT id, submission_id, profile, material, color, copies,
+                               lifecycle_status, current_cubby_code
+                        FROM print_submission_parts
+                        WHERE submission_id IN ({sub_placeholders})
+                        ORDER BY position ASC""",
+                    tuple(sub_ids),
+                )
+            )
+            for part in all_parts:
+                parts_by_sub.setdefault(str(part["submission_id"]), []).append(part)
+            all_part_ids = [str(part["id"]) for part in all_parts]
+            if all_part_ids:
+                part_placeholders = ",".join("?" for _ in all_part_ids)
+                all_slices = _dicts(
+                    db.execute(
+                        f"""SELECT part_id, status, duration_s, error, updated_at
+                            FROM part_slices
+                            WHERE part_id IN ({part_placeholders})
+                            ORDER BY updated_at DESC""",
+                        tuple(all_part_ids),
+                    )
+                )
+                for row in all_slices:
+                    slices_by_part.setdefault(str(row["part_id"]), []).append(row)
+                all_batches = _dicts(
+                    db.execute(
+                        f"""SELECT i.part_id AS part_id,
+                                   b.state AS batch_state,
+                                   b.duration_s AS batch_duration_s,
+                                   b.started_at AS started_at,
+                                   b.finished_at AS finished_at,
+                                   b.updated_at AS batch_updated_at,
+                                   i.outcome AS outcome,
+                                   i.cubby_code AS item_cubby,
+                                   p.name AS printer_name,
+                                   p.status AS printer_status,
+                                   p.progress_pct AS progress_pct,
+                                   p.nozzle_temp_c,
+                                   p.bed_temp_c,
+                                   p.telemetry AS telemetry
+                            FROM dispatch_batch_items i
+                            JOIN dispatch_batches b ON b.id = i.batch_id
+                            LEFT JOIN printers p ON p.id = b.printer_id
+                            WHERE i.part_id IN ({part_placeholders})
+                            ORDER BY b.updated_at DESC""",
+                        tuple(all_part_ids),
+                    )
+                )
+                for row in all_batches:
+                    batches_by_part.setdefault(str(row["part_id"]), []).append(row)
+
+        prints: list[dict[str, Any]] = []
+        for sub in submissions:
+            sub_parts = parts_by_sub.get(str(sub["id"]), [])
+            sub_slices: list[dict[str, Any]] = []
+            sub_batches: list[dict[str, Any]] = []
+            for p in sub_parts:
+                pid = str(p["id"])
+                sub_slices.extend(slices_by_part.get(pid, []))
+                sub_batches.extend(batches_by_part.get(pid, []))
+            sub_batches.sort(key=lambda b: str(b.get("batch_updated_at") or ""), reverse=True)
+            prints.append(_build_print_record(sub, sub_parts, sub_slices, sub_batches))
+        return {"prints": prints}
 
 
 def _public_queue_id(kind: str, raw_id: str) -> str:
@@ -472,7 +502,7 @@ def public_queue(request: Request, response: Response) -> dict[str, Any]:
             db.execute(
                 """SELECT id, title, approval_status, created_at
                    FROM print_submissions s
-                   WHERE s.status = 'submitted'
+                   WHERE s.status IN ('submitted', 'slicing')
                      AND COALESCE(s.approval_status, 'pending') != 'rejected'
                      AND NOT EXISTS (
                          SELECT 1
@@ -487,29 +517,42 @@ def public_queue(request: Request, response: Response) -> dict[str, Any]:
                 (_MAX_PRINTS,),
             )
         )
-        for sub in sub_rows:
-            parts = _dicts(
+        q_sub_ids = [str(sub["id"]) for sub in sub_rows]
+        q_parts_by_sub: dict[str, list[dict[str, Any]]] = {}
+        q_slices_by_part: dict[str, list[dict[str, Any]]] = {}
+        if q_sub_ids:
+            sub_placeholders = ",".join("?" for _ in q_sub_ids)
+            all_q_parts = _dicts(
                 db.execute(
-                    """SELECT id, profile, material, color, copies
-                       FROM print_submission_parts
-                       WHERE submission_id = ?
-                       ORDER BY position ASC""",
-                    (sub["id"],),
+                    f"""SELECT id, submission_id, profile, material, color, copies
+                        FROM print_submission_parts
+                        WHERE submission_id IN ({sub_placeholders})
+                        ORDER BY position ASC""",
+                    tuple(q_sub_ids),
                 )
             )
-            part_ids = [p["id"] for p in parts]
-            slices: list[dict[str, Any]] = []
-            if part_ids:
-                placeholders = ",".join("?" for _ in part_ids)
-                slices = _dicts(
+            for p in all_q_parts:
+                q_parts_by_sub.setdefault(str(p["submission_id"]), []).append(p)
+            all_q_part_ids = [str(p["id"]) for p in all_q_parts]
+            if all_q_part_ids:
+                part_placeholders = ",".join("?" for _ in all_q_part_ids)
+                all_q_slices = _dicts(
                     db.execute(
                         f"""SELECT part_id, status, duration_s, error, updated_at
                             FROM part_slices
-                            WHERE part_id IN ({placeholders})
+                            WHERE part_id IN ({part_placeholders})
                             ORDER BY updated_at DESC""",
-                        tuple(part_ids),
+                        tuple(all_q_part_ids),
                     )
                 )
+                for row in all_q_slices:
+                    q_slices_by_part.setdefault(str(row["part_id"]), []).append(row)
+
+        for sub in sub_rows:
+            parts = q_parts_by_sub.get(str(sub["id"]), [])
+            slices: list[dict[str, Any]] = []
+            for p in parts:
+                slices.extend(q_slices_by_part.get(str(p["id"]), []))
             slice_status, _, est_duration_seconds = _derive_slice_summary(parts, slices)
             if slice_status == "failed":
                 continue
@@ -580,7 +623,12 @@ def my_print_camera_snapshot(
     token: Annotated[str | None, Cookie(alias=SESSION_COOKIE)] = None,
 ) -> Response:
     from .printer_gateway import fetch_printer_camera_snapshot
-    from .printers import PrinterAuthError, PrinterConfigError, PrinterUnavailableError
+    from .printers import (
+        PrinterAuthError,
+        PrinterCommandError,
+        PrinterConfigError,
+        PrinterUnavailableError,
+    )
 
     member = get_current_member(request, token)
     if member is None:
@@ -630,9 +678,11 @@ def my_print_camera_snapshot(
     try:
         frame = fetch_printer_camera_snapshot(printer_id, db_url, auth_token=auth_token)
     except PrinterConfigError as error:
-        raise HTTPException(422, str(error)) from error
-    except (PrinterAuthError, PrinterUnavailableError) as error:
-        raise HTTPException(502, str(error)) from error
+        LOG.warning("Camera config error for printer %s: %s", printer_id, error)
+        raise HTTPException(422, "Camera is not configured properly for this printer.") from error
+    except (PrinterAuthError, PrinterUnavailableError, PrinterCommandError) as error:
+        LOG.warning("Camera fetch failed for printer %s: %s", printer_id, error)
+        raise HTTPException(502, "Camera feed is temporarily unavailable.") from error
     if frame is None:
         return Response(status_code=204)
     from .printers.base import ALLOWED_CAMERA_CONTENT_TYPES
@@ -739,18 +789,52 @@ def delete_my_print(
                 (normalized_id,),
             ).fetchall()
         ]
+        other_affected: list[dict[str, Any]] = []
+        if ready_batch_ids:
+            placeholders = ",".join("?" for _ in ready_batch_ids)
+            other_affected = _dicts(
+                db.execute(
+                    f"""SELECT DISTINCT p.id AS part_id, p.submission_id
+                        FROM dispatch_batch_items i
+                        JOIN print_submission_parts p ON p.id = i.part_id
+                        WHERE i.batch_id IN ({placeholders})
+                          AND p.submission_id != ?""",
+                    (*ready_batch_ids, normalized_id),
+                )
+            )
 
         db.execute("DELETE FROM print_submissions WHERE id = ?", (normalized_id,))
         for batch_id in ready_batch_ids:
             db.execute(
                 """DELETE FROM dispatch_batches
                    WHERE id = ?
-                     AND state = 'ready'
-                     AND NOT EXISTS (
-                         SELECT 1 FROM dispatch_batch_items WHERE batch_id = ?
-                     )""",
-                (batch_id, batch_id),
+                     AND state = 'ready'""",
+                (batch_id,),
             )
+        if other_affected:
+            other_part_ids = [str(r["part_id"]) for r in other_affected]
+            part_placeholders = ",".join("?" for _ in other_part_ids)
+            db.execute(
+                f"""UPDATE print_submission_parts
+                    SET lifecycle_status = CASE
+                            WHEN retry_count > 0 THEN 'requeued'
+                            ELSE 'submitted'
+                        END,
+                        version = version + 1,
+                        updated_at = ?
+                    WHERE id IN ({part_placeholders})
+                      AND lifecycle_status = 'queued'
+                      AND NOT EXISTS (
+                          SELECT 1
+                          FROM dispatch_batch_items dbi
+                          JOIN dispatch_batches db2 ON db2.id = dbi.batch_id
+                          WHERE dbi.part_id = print_submission_parts.id
+                            AND db2.state IN ('ready', 'dispatch_pending', 'printing', 'awaiting_clearance')
+                      )""",
+                (now_iso, *other_part_ids),
+            )
+            for other_sub_id in sorted({str(r["submission_id"]) for r in other_affected}):
+                _sync_submission_status(db, other_sub_id, now_iso)
 
         db.execute(
             """INSERT INTO audit_events

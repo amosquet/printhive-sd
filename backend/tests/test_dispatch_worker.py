@@ -623,3 +623,510 @@ def test_dispatch_worker_zero_slice_downtime_optimization_and_schedule_all(
     assert len(dispatched) == 1
     assert dispatched[0]["submission_id"] == pla_sub
     assert dispatched[0]["item_count"] == 2
+
+
+def test_dispatch_worker_shift_fit_gate_fr10(dispatch_db, monkeypatch) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    _sub_id, part_id = _insert_submission_with_slice(
+        dispatch_db, title="Long Print", approval_status="approved"
+    )
+    # duration_s is 1200s (20 minutes)
+
+    class FakeAdapter:
+        def upload_gcode(self, filename: str, gcode: bytes, *, start_print: bool = False):
+            return UploadResult(remote_path=f"/usb/{filename}", started=start_print, raw={})
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(
+        printer_gateway,
+        "get_adapter_for_printer",
+        lambda _pid, _url, auth_token=None: FakeAdapter(),
+    )
+
+    now = datetime.now(UTC)
+
+    # 1) Outside shift (future shift only) -> skipped
+    with open_db(dispatch_db) as db:
+        db.execute(
+            """INSERT INTO staff_shifts (id, starts_at, ends_at, created_at)
+               VALUES ('s1', ?, ?, ?)""",
+            (
+                (now + timedelta(hours=2)).isoformat(),
+                (now + timedelta(hours=5)).isoformat(),
+                now.isoformat(),
+            ),
+        )
+    assert dispatch_worker.dispatch_next_for_printer(dispatch_db, "one") is None
+
+    # 2) Active shift with only 10 minutes remaining (< 20m print) -> skipped
+    with open_db(dispatch_db) as db:
+        db.execute("DELETE FROM staff_shifts")
+        db.execute(
+            """INSERT INTO staff_shifts (id, starts_at, ends_at, created_at)
+               VALUES ('s2', ?, ?, ?)""",
+            (
+                (now - timedelta(minutes=10)).isoformat(),
+                (now + timedelta(minutes=10)).isoformat(),
+                now.isoformat(),
+            ),
+        )
+    assert dispatch_worker.dispatch_next_for_printer(dispatch_db, "one") is None
+
+    # Also test ready_batch path against the same tight shift
+    ready_id = str(uuid4())
+    with open_db(dispatch_db) as db:
+        slice_id = db.execute("SELECT id FROM part_slices WHERE part_id = ?", (part_id,)).fetchone()[0]
+        db.execute(
+            """INSERT INTO dispatch_batches
+                   (id, printer_id, printer_model_key, title, material, color, profile,
+                    state, initial_priority, duration_s, merged_gcode, merged_gcode_sha256,
+                    submitted_at, created_at, updated_at)
+               VALUES (?, NULL, 'prusa-core-one+', 'Ready Long', 'PLA', 'black', 'standard',
+                       'ready', 5, 1200.0, ?, ?, ?, ?, ?)""",
+            (ready_id, b"; READY", sha256(b"; READY").hexdigest(), _utc_iso(), _utc_iso(), _utc_iso()),
+        )
+        db.execute(
+            "INSERT INTO dispatch_batch_items (batch_id, part_id, copy_index, part_slice_id) VALUES (?, ?, 0, ?)",
+            (ready_id, part_id, slice_id),
+        )
+    assert dispatch_worker.dispatch_next_for_printer(dispatch_db, "one") is None
+
+    # 3) Extend shift to 2 hours remaining -> ready_batch now fits and dispatches!
+    with open_db(dispatch_db) as db:
+        db.execute(
+            "UPDATE staff_shifts SET ends_at = ? WHERE id = 's2'",
+            ((now + timedelta(hours=2)).isoformat(),),
+        )
+    res = dispatch_worker.dispatch_next_for_printer(dispatch_db, "one")
+    assert res is not None
+    assert res["batch_id"] == ready_id
+
+
+def test_dispatch_preserves_initial_priority_and_two_phase_rollback_allows_retry(
+    dispatch_db, monkeypatch
+) -> None:
+    sub_id, part_id = _insert_submission_with_slice(
+        dispatch_db, title="High Prio", approval_status="approved"
+    )
+    with open_db(dispatch_db) as db:
+        db.execute("UPDATE print_submissions SET priority = 7.5 WHERE id = ?", (sub_id,))
+
+    seen_during_upload: list[tuple[str, str | None, str | None]] = []
+
+    class FailingAdapter:
+        def upload_gcode(self, filename: str, gcode: bytes, *, start_print: bool = False):
+            with open_db(dispatch_db) as db:
+                p = db.execute(
+                    "SELECT status, active_batch_id FROM printers WHERE id = 'one'"
+                ).fetchone()
+                b = db.execute(
+                    "SELECT state FROM dispatch_batches WHERE id = ?", (p[1],)
+                ).fetchone()
+                seen_during_upload.append((p[0], p[1], b[0] if b else None))
+            raise RuntimeError("upload boom")
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(
+        printer_gateway,
+        "get_adapter_for_printer",
+        lambda _pid, _url, auth_token=None: FailingAdapter(),
+    )
+
+    with pytest.raises(RuntimeError, match="upload boom"):
+        dispatch_worker.dispatch_next_for_printer(dispatch_db, "one")
+
+    # During upload, printer & batch must both exist in dispatch_pending (no phantom active_batch_id)
+    assert len(seen_during_upload) == 1
+    assert seen_during_upload[0][0] == "dispatch_pending"
+    assert seen_during_upload[0][1] is not None
+    assert seen_during_upload[0][2] == "dispatch_pending"
+
+    failed_batch_id = seen_during_upload[0][1]
+    with open_db(dispatch_db) as db:
+        b_state = db.execute(
+            "SELECT state FROM dispatch_batches WHERE id = ?", (failed_batch_id,)
+        ).fetchone()[0]
+        p_row = db.execute(
+            "SELECT status, active_batch_id FROM printers WHERE id = 'one'"
+        ).fetchone()
+        part_status = db.execute(
+            "SELECT lifecycle_status FROM print_submission_parts WHERE id = ?", (part_id,)
+        ).fetchone()[0]
+    assert b_state == "failed"
+    assert p_row == ("available", None)
+    assert part_status == "submitted"
+
+    # Retry succeeds and preserves initial_priority = 7.5
+    class OkAdapter:
+        def upload_gcode(self, filename: str, gcode: bytes, *, start_print: bool = False):
+            return UploadResult(remote_path=f"/usb/{filename}", started=start_print, raw={})
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(
+        printer_gateway,
+        "get_adapter_for_printer",
+        lambda _pid, _url, auth_token=None: OkAdapter(),
+    )
+    res = dispatch_worker.dispatch_next_for_printer(dispatch_db, "one")
+    assert res is not None
+    with open_db(dispatch_db) as db:
+        b_row = db.execute(
+            "SELECT state, initial_priority FROM dispatch_batches WHERE id = ?",
+            (res["batch_id"],),
+        ).fetchone()
+    assert b_row == ("printing", 7.5)
+
+
+def test_dispatch_concurrent_multicopy_and_awaiting_clearance_preservation(
+    dispatch_db, monkeypatch
+) -> None:
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    now = _utc_iso()
+    with open_db(dispatch_db) as db:
+        db.execute(
+            """INSERT INTO printers
+                   (id, name, model_key, manufacturer, bed_x_mm, bed_y_mm, bed_z_mm, status, updated_at)
+               VALUES ('two', 'Prusa Core ONE (two)', 'prusa-core-one+', 'Prusa Research',
+                       250, 220, 270, 'available', ?)""",
+            (now,),
+        )
+        db.execute(
+            """INSERT INTO printer_connections
+                   (printer_id, provider, transport, config, credentials, enabled, updated_at)
+               VALUES ('two', 'prusa_link', 'direct', '{"base_url":"http://127.0.0.2"}',
+                       '{"api_key":"k"}', 1, ?)""",
+            (now,),
+        )
+
+    _sub_id, part_id = _insert_submission_with_slice(
+        dispatch_db, title="Concurrent Multi", approval_status="approved"
+    )
+    with open_db(dispatch_db) as db:
+        db.execute("UPDATE print_submission_parts SET copies = 2 WHERE id = ?", (part_id,))
+
+    class SlowAdapter:
+        def upload_gcode(self, filename: str, gcode: bytes, *, start_print: bool = False):
+            time.sleep(0.03)
+            return UploadResult(remote_path=f"/usb/{filename}", started=start_print, raw={})
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(
+        printer_gateway,
+        "get_adapter_for_printer",
+        lambda _pid, _url, auth_token=None: SlowAdapter(),
+    )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(dispatch_worker.dispatch_next_for_printer, dispatch_db, "one")
+        f2 = pool.submit(dispatch_worker.dispatch_next_for_printer, dispatch_db, "two")
+        r1, r2 = f1.result(), f2.result()
+
+    # Only one copy_index=0 and one copy_index=1 should ever be active (no double dispatch!)
+    dispatched = [r for r in (r1, r2) if r is not None]
+    assert len(dispatched) >= 1
+    with open_db(dispatch_db) as db:
+        active_copies = db.execute(
+            """SELECT dbi.copy_index
+               FROM dispatch_batch_items dbi
+               JOIN dispatch_batches b ON b.id = dbi.batch_id
+               WHERE dbi.part_id = ?
+                 AND b.state IN ('ready', 'dispatch_pending', 'printing', 'awaiting_clearance')""",
+            (part_id,),
+        ).fetchall()
+    copy_indices = [row[0] for row in active_copies]
+    assert len(copy_indices) == len(set(copy_indices))
+
+    # Also verify Phase 2 never overwrites awaiting_clearance on a multi-copy part
+    _sub2, part2 = _insert_submission_with_slice(
+        dispatch_db, title="Awaiting Clearance Guard", approval_status="approved"
+    )
+    with open_db(dispatch_db) as db:
+        db.execute("UPDATE printers SET status = 'available', active_batch_id = NULL WHERE id = 'one'")
+        db.execute(
+            "UPDATE print_submission_parts SET copies = 2, lifecycle_status = 'printing' WHERE id = ?",
+            (part2,),
+        )
+
+    class MutatingAdapter:
+        def upload_gcode(self, filename: str, gcode: bytes, *, start_print: bool = False):
+            # Simulate copy 0 finishing on another printer while copy 1 is uploading
+            with open_db(dispatch_db) as db:
+                db.execute(
+                    "UPDATE print_submission_parts SET lifecycle_status = 'awaiting_clearance' WHERE id = ?",
+                    (part2,),
+                )
+            return UploadResult(remote_path=f"/usb/{filename}", started=start_print, raw={})
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(
+        printer_gateway,
+        "get_adapter_for_printer",
+        lambda _pid, _url, auth_token=None: MutatingAdapter(),
+    )
+    res_guard = dispatch_worker.dispatch_next_for_printer(dispatch_db, "one")
+    assert res_guard is not None
+    with open_db(dispatch_db) as db:
+        status_after = db.execute(
+            "SELECT lifecycle_status FROM print_submission_parts WHERE id = ?",
+            (part2,),
+        ).fetchone()[0]
+    assert status_after == "awaiting_clearance"
+
+
+def test_dispatch_skips_oversized_anchor_and_dispatches_next_part(
+    dispatch_db, monkeypatch
+) -> None:
+    oversized_sub, oversized_part = _insert_submission_with_slice(
+        dispatch_db, title="Oversized", approval_status="approved"
+    )
+    ok_sub, ok_part = _insert_submission_with_slice(
+        dispatch_db, title="Fits Bed", approval_status="approved"
+    )
+    oversized_gcode = b"M83\n;LAYER_CHANGE\n;Z:0.2\nG1 X0 Y0 F1200\nG1 X300 Y300 E0.5\nM84\n"
+    ok_gcode = b"M83\n;LAYER_CHANGE\n;Z:0.2\nG1 X10 Y10 F1200\nG1 X30 Y30 E0.5\nM84\n"
+    with open_db(dispatch_db) as db:
+        db.execute("UPDATE print_submissions SET priority = 10 WHERE id = ?", (oversized_sub,))
+        db.execute("UPDATE print_submissions SET priority = 1 WHERE id = ?", (ok_sub,))
+        db.execute(
+            "UPDATE part_slices SET gcode = ?, gcode_sha256 = ? WHERE part_id = ?",
+            (oversized_gcode, sha256(oversized_gcode).hexdigest(), oversized_part),
+        )
+        db.execute(
+            "UPDATE part_slices SET gcode = ?, gcode_sha256 = ? WHERE part_id = ?",
+            (ok_gcode, sha256(ok_gcode).hexdigest(), ok_part),
+        )
+
+    class OkAdapter:
+        def upload_gcode(self, filename: str, gcode: bytes, *, start_print: bool = False):
+            return UploadResult(remote_path=f"/usb/{filename}", started=start_print, raw={})
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(
+        printer_gateway,
+        "get_adapter_for_printer",
+        lambda _pid, _url, auth_token=None: OkAdapter(),
+    )
+    res = dispatch_worker.dispatch_next_for_printer(dispatch_db, "one")
+    assert res is not None
+    assert res["submission_id"] == ok_sub
+
+
+def test_dispatch_worker_phase2_guard_skips_updates_when_batch_not_pending(
+    dispatch_db, monkeypatch
+) -> None:
+    sub_id, part_id = _insert_submission_with_slice(
+        dispatch_db, title="Raced New Batch", approval_status="approved"
+    )
+
+    class CancelingAdapter:
+        def upload_gcode(self, filename: str, gcode: bytes, *, start_print: bool = False):
+            with open_db(dispatch_db) as db:
+                db.execute(
+                    "UPDATE dispatch_batches SET state = 'canceled' WHERE state = 'dispatch_pending'"
+                )
+            return UploadResult(remote_path=f"/usb/{filename}", started=start_print, raw={})
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(
+        printer_gateway,
+        "get_adapter_for_printer",
+        lambda _pid, _url, auth_token=None: CancelingAdapter(),
+    )
+    assert dispatch_worker.dispatch_next_for_printer(dispatch_db, "one") is None
+    with open_db(dispatch_db) as db:
+        assert db.execute(
+            "SELECT lifecycle_status FROM print_submission_parts WHERE id = ?", (part_id,)
+        ).fetchone() == ("queued",)
+        assert db.execute(
+            "SELECT COUNT(*) FROM audit_events WHERE entity_id = ? AND event_type = 'submission_dispatched'",
+            (sub_id,),
+        ).fetchone() == (0,)
+        assert db.execute(
+            "SELECT COUNT(*) FROM notification_outbox WHERE part_id = ? AND event_type = 'printing'",
+            (part_id,),
+        ).fetchone() == (0,)
+
+    # Ready-batch path guard as well.
+    ready_id = str(uuid4())
+    now = _utc_iso()
+    with open_db(dispatch_db) as db:
+        slice_id = db.execute(
+            "SELECT id FROM part_slices WHERE part_id = ?", (part_id,)
+        ).fetchone()[0]
+        db.execute(
+            "UPDATE printers SET status = 'available', active_batch_id = NULL WHERE id = 'one'"
+        )
+        db.execute(
+            """INSERT INTO dispatch_batches
+                   (id, printer_id, printer_model_key, title, material, color, profile,
+                    state, initial_priority, duration_s, merged_gcode, merged_gcode_sha256,
+                    submitted_at, created_at, updated_at)
+               VALUES (?, NULL, 'prusa-core-one+', 'Raced Ready', 'PLA', 'black', 'standard',
+                       'ready', 5, 1200.0, ?, ?, ?, ?, ?)""",
+            (ready_id, b"; READY", sha256(b"; READY").hexdigest(), now, now, now),
+        )
+        db.execute(
+            "INSERT INTO dispatch_batch_items (batch_id, part_id, copy_index, part_slice_id) VALUES (?, ?, 0, ?)",
+            (ready_id, part_id, slice_id),
+        )
+
+    assert dispatch_worker.dispatch_next_for_printer(dispatch_db, "one") is None
+    with open_db(dispatch_db) as db:
+        assert db.execute(
+            "SELECT lifecycle_status FROM print_submission_parts WHERE id = ?", (part_id,)
+        ).fetchone() == ("queued",)
+        assert db.execute(
+            "SELECT COUNT(*) FROM notification_outbox WHERE part_id = ? AND event_type = 'printing'",
+            (part_id,),
+        ).fetchone() == (0,)
+
+
+def test_dispatch_worker_blocks_auto_dispatch_after_canceled_print_until_cleared(
+    dispatch_db, monkeypatch
+) -> None:
+    _sub_id, _part_id = _insert_submission_with_slice(
+        dispatch_db, title="Next Job", approval_status="approved"
+    )
+    now = _utc_iso()
+    with open_db(dispatch_db) as db:
+        db.execute(
+            """INSERT INTO dispatch_batches
+                   (id, printer_id, printer_model_key, title, material, color, profile,
+                    state, submitted_at, finished_at, created_at, updated_at)
+               VALUES ('canceled-job', 'one', 'prusa-core-one+', 'Canceled', 'PLA', 'black',
+                       'standard', 'canceled', ?, ?, ?, ?)""",
+            (now, now, now, now),
+        )
+        db.execute(
+            "UPDATE printers SET status = 'available', bed_clear = 0, active_batch_id = NULL WHERE id = 'one'"
+        )
+
+    class OkAdapter:
+        def upload_gcode(self, filename: str, gcode: bytes, *, start_print: bool = False):
+            return UploadResult(remote_path=f"/usb/{filename}", started=start_print, raw={})
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(
+        printer_gateway,
+        "get_adapter_for_printer",
+        lambda _pid, _url, auth_token=None: OkAdapter(),
+    )
+    # Blocked while bed_clear = 0 after a canceled print.
+    assert dispatch_worker.dispatch_next_for_printer(dispatch_db, "one") is None
+
+    # Allowed once bed_clear = 1.
+    with open_db(dispatch_db) as db:
+        db.execute("UPDATE printers SET bed_clear = 1, bed_cleared_at = ? WHERE id = 'one'", (now,))
+    res = dispatch_worker.dispatch_next_for_printer(dispatch_db, "one")
+    assert res is not None
+
+
+def test_dispatch_worker_trimmed_oversized_anchor_removes_trimmed_item(
+    dispatch_db, monkeypatch
+) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    now = datetime.now(UTC)
+    sub_skip, part_skip = _insert_submission_with_slice(
+        dispatch_db, title="Zero Dur Skipped", approval_status="approved"
+    )
+    sub_bad, part_bad = _insert_submission_with_slice(
+        dispatch_db, title="Oversized Trimmed Anchor", approval_status="approved"
+    )
+    sub_ok, part_ok = _insert_submission_with_slice(
+        dispatch_db, title="Valid Fit", approval_status="approved"
+    )
+    with open_db(dispatch_db) as db:
+        # Active shift with 30m remaining
+        db.execute(
+            """INSERT INTO staff_shifts (id, starts_at, ends_at, created_at)
+               VALUES ('s-trim', ?, ?, ?)""",
+            (
+                (now - timedelta(minutes=5)).isoformat(),
+                (now + timedelta(minutes=30)).isoformat(),
+                now.isoformat(),
+            ),
+        )
+        db.execute("UPDATE print_submissions SET priority = 30 WHERE id = ?", (sub_skip,))
+        db.execute("UPDATE print_submissions SET priority = 20 WHERE id = ?", (sub_bad,))
+        db.execute("UPDATE print_submissions SET priority = 10 WHERE id = ?", (sub_ok,))
+        # Give all positive durations and mergeable minimal G-code so pack_single_plate
+        # returns >1 item and triggers _trim_bucket_to_shift.
+        small_gcode = b"M83\n;LAYER_CHANGE\n;Z:0.2\nG1 X10 Y10 F1200\nG1 X20 Y20 E0.5\nM84\n"
+        small_sha = sha256(small_gcode).hexdigest()
+        db.execute(
+            "UPDATE part_slices SET duration_s = 120.0, gcode = ?, gcode_sha256 = ? WHERE part_id IN (?, ?, ?)",
+            (small_gcode, small_sha, part_skip, part_bad, part_ok),
+        )
+
+    orig_pack = dispatch_worker.pack_single_plate
+    call_count = 0
+
+    def fake_trim(bucket, _rem_s):
+        # Skip bucket[0] (part_skip) so trimmed[0] is part_bad, NOT remaining_bucket[0].
+        return [item for item in bucket if item.part_id != part_skip]
+
+    def fake_pack(items, model_key, **kwargs):
+        nonlocal call_count
+        call_count += 1
+        if call_count == 1:
+            # First call on full bucket returns >1 item with duration > remaining_shift_s to trigger trim.
+            res = orig_pack(items, model_key, **kwargs)
+            return dispatch_worker.PackedPlateResult(
+                items=res.items,
+                gcode_bytes=res.gcode_bytes,
+                duration_s=99999.0,
+                filament_mm=res.filament_mm,
+                merged=res.merged,
+            )
+        if items and items[0].part_id == part_bad:
+            raise ValueError("trimmed anchor too large")
+        return orig_pack(items, model_key, **kwargs)
+
+    monkeypatch.setattr(dispatch_worker, "_trim_bucket_to_shift", fake_trim)
+    monkeypatch.setattr(dispatch_worker, "pack_single_plate", fake_pack)
+
+    class OkAdapter:
+        def upload_gcode(self, filename: str, gcode: bytes, *, start_print: bool = False):
+            return UploadResult(remote_path=f"/usb/{filename}", started=start_print, raw={})
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(
+        printer_gateway,
+        "get_adapter_for_printer",
+        lambda _pid, _url, auth_token=None: OkAdapter(),
+    )
+    res = dispatch_worker.dispatch_next_for_printer(dispatch_db, "one")
+    assert res is not None
+    with open_db(dispatch_db) as db:
+        dispatched_parts = {
+            r[0]
+            for r in db.execute(
+                "SELECT part_id FROM dispatch_batch_items WHERE batch_id = ?",
+                (res["batch_id"],),
+            ).fetchall()
+        }
+    assert part_bad not in dispatched_parts
+    assert part_skip in dispatched_parts
+    assert part_ok in dispatched_parts

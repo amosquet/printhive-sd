@@ -473,7 +473,7 @@ def test_dispatch_rejects_multipart_and_persists_gcode_on_ready_batch(approval_e
                     status, active_batch = check_db.execute(
                         "SELECT status, active_batch_id FROM printers WHERE id = 'prusa-core-one+'"
                     ).fetchone()
-                    assert status == "printing"
+                    assert status == "dispatch_pending"
                     assert active_batch is not None
                 raise PrinterUnavailableError("printer offline")
 
@@ -1293,3 +1293,262 @@ def test_schedule_waits_while_another_submission_is_slicing(
     res2 = dispatch_worker.schedule_and_dispatch_printers(approval_env, force=False)
     assert len(res2) == 1
     assert len(uploaded) == 1
+
+
+def test_approve_accepts_large_scale_percent_and_records_member_id(approval_env):
+    sub_id, part_id = _seed_submission(approval_env)
+
+    with TestClient(create_app()) as client:
+        headers = {"X-CSRF-Token": _login_operator(client), "Origin": "http://testserver"}
+        res = client.post(
+            f"/api/operator/approvals/{sub_id}/approve",
+            json={"parts": [{"part_id": part_id, "scale_percent": 2000}]},
+            headers=headers,
+        )
+        assert res.status_code == 200, res.text
+        assert res.json()["submission"]["parts"][0]["scale_percent"] == 2000.0
+
+    with open_db(approval_env) as db:
+        audit_member_id = db.execute(
+            "SELECT member_id FROM audit_events WHERE entity_id = ? AND event_type = 'submission_approved'",
+            (sub_id,),
+        ).fetchone()[0]
+        assert audit_member_id is not None
+
+
+def test_cancel_queued_submission_on_shared_ready_batch_resets_other_submission(approval_env):
+    sub_a, part_a = _seed_submission(approval_env, title="Sub A", with_completed_slice=True)
+    sub_b, part_b = _seed_submission(approval_env, title="Sub B", with_completed_slice=True)
+    now_iso = _utc_iso()
+    batch_id = str(uuid4())
+    with open_db(approval_env) as db:
+        db.execute(
+            "UPDATE print_submissions SET approval_status = 'approved', status = 'queued' WHERE id IN (?, ?)",
+            (sub_a, sub_b),
+        )
+        db.execute(
+            "UPDATE print_submission_parts SET lifecycle_status = 'queued' WHERE id IN (?, ?)",
+            (part_a, part_b),
+        )
+        db.execute(
+            """INSERT INTO dispatch_batches
+                   (id, printer_id, printer_model_key, title, material, color, profile,
+                    state, initial_priority, submitted_at, created_at, updated_at)
+               VALUES (?, NULL, 'prusa-core-one+', 'Shared Ready', 'PLA', 'black', 'standard',
+                       'ready', 0, ?, ?, ?)""",
+            (batch_id, now_iso, now_iso, now_iso),
+        )
+        db.execute(
+            "INSERT INTO dispatch_batch_items (batch_id, part_id, copy_index) VALUES (?, ?, 0), (?, ?, 0)",
+            (batch_id, part_a, batch_id, part_b),
+        )
+        db.commit()
+
+    with TestClient(create_app()) as client:
+        headers = {"X-CSRF-Token": _login_operator(client), "Origin": "http://testserver"}
+        res = client.post(
+            f"/api/operator/queue/{sub_a}/cancel",
+            json={"reason": "Drop A"},
+            headers=headers,
+        )
+        assert res.status_code == 200, res.text
+
+    with open_db(approval_env) as db:
+        assert db.execute(
+            "SELECT state FROM dispatch_batches WHERE id = ?", (batch_id,)
+        ).fetchone() == ("canceled",)
+        assert db.execute(
+            "SELECT lifecycle_status FROM print_submission_parts WHERE id = ?", (part_b,)
+        ).fetchone() == ("submitted",)
+        assert db.execute(
+            "SELECT status FROM print_submissions WHERE id = ?", (sub_b,)
+        ).fetchone() == ("submitted",)
+
+
+def test_dispatch_upload_only_claims_pending_and_handles_pack_error_and_phase2_guard(
+    approval_env, monkeypatch
+):
+    from backend import operator_approvals, printer_gateway
+    from backend.printers.base import UploadResult
+
+    # 1) Upload-only (start_print=False on available printer) claims dispatch_pending then releases.
+    sub_id, _part_id = _seed_submission(approval_env, with_completed_slice=True)
+    with open_db(approval_env) as db:
+        db.execute(
+            "UPDATE print_submissions SET approval_status = 'approved' WHERE id = ?",
+            (sub_id,),
+        )
+        db.commit()
+
+    seen_status: list[str] = []
+
+    class InspectingAdapter:
+        def upload_gcode(self, filename: str, gcode: bytes, *, start_print: bool = False):
+            with open_db(approval_env) as check_db:
+                status, active_batch = check_db.execute(
+                    "SELECT status, active_batch_id FROM printers WHERE id = 'prusa-core-one+'"
+                ).fetchone()
+                seen_status.append(status)
+                assert active_batch is not None
+            return UploadResult(remote_path=f"/usb/{filename}", started=start_print, raw={})
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(
+        printer_gateway,
+        "get_adapter_for_printer",
+        lambda _pid, _url, auth_token=None: InspectingAdapter(),
+    )
+    monkeypatch.setattr(
+        printer_gateway,
+        "refresh_printer",
+        lambda _pid, _url, auth_token=None: None,
+    )
+
+    with TestClient(create_app()) as client:
+        headers = {"X-CSRF-Token": _login_operator(client), "Origin": "http://testserver"}
+        res = client.post(
+            f"/api/operator/approvals/{sub_id}/dispatch",
+            json={"printer_id": "prusa-core-one+", "start_print": False},
+            headers=headers,
+        )
+        assert res.status_code == 200, res.text
+        assert seen_status == ["dispatch_pending"]
+        with open_db(approval_env) as db:
+            assert db.execute(
+                "SELECT status, active_batch_id FROM printers WHERE id = 'prusa-core-one+'"
+            ).fetchone() == ("available", None)
+
+        # 2) pack_single_plate ValueError restores part & submission claims and returns 400.
+        sub_bad, part_bad = _seed_submission(approval_env, with_completed_slice=True)
+        with open_db(approval_env) as db:
+            db.execute(
+                "UPDATE print_submissions SET approval_status = 'approved' WHERE id = ?",
+                (sub_bad,),
+            )
+            db.commit()
+
+        orig_pack = operator_approvals.pack_single_plate
+
+        def boom_pack(*_args, **_kwargs):
+            raise ValueError("Part exceeds bed dimensions")
+
+        monkeypatch.setattr(operator_approvals, "pack_single_plate", boom_pack)
+        bad_resp = client.post(
+            f"/api/operator/approvals/{sub_bad}/dispatch",
+            json={"printer_id": "prusa-core-one+", "start_print": True},
+            headers=headers,
+        )
+        assert bad_resp.status_code == 400
+        assert "exceeds bed" in bad_resp.json()["detail"]
+        with open_db(approval_env) as db:
+            assert db.execute(
+                "SELECT status FROM print_submissions WHERE id = ?", (sub_bad,)
+            ).fetchone() == ("submitted",)
+            assert db.execute(
+                "SELECT lifecycle_status FROM print_submission_parts WHERE id = ?", (part_bad,)
+            ).fetchone() == ("submitted",)
+
+        # 3) Phase 2 guard skips part/submission/audit/email updates if batch left dispatch_pending.
+        monkeypatch.setattr(operator_approvals, "pack_single_plate", orig_pack)
+        sub_race, part_race = _seed_submission(approval_env, with_completed_slice=True)
+        with open_db(approval_env) as db:
+            db.execute(
+                "UPDATE print_submissions SET approval_status = 'approved' WHERE id = ?",
+                (sub_race,),
+            )
+            db.commit()
+
+        class CancelingAdapter:
+            def upload_gcode(self, filename: str, gcode: bytes, *, start_print: bool = False):
+                with open_db(approval_env) as race_db:
+                    race_db.execute(
+                        "UPDATE dispatch_batches SET state = 'canceled' WHERE state = 'dispatch_pending'"
+                    )
+                    race_db.commit()
+                return UploadResult(remote_path=f"/usb/{filename}", started=start_print, raw={})
+
+            def close(self):
+                pass
+
+        monkeypatch.setattr(
+            printer_gateway,
+            "get_adapter_for_printer",
+            lambda _pid, _url, auth_token=None: CancelingAdapter(),
+        )
+        race_resp = client.post(
+            f"/api/operator/approvals/{sub_race}/dispatch",
+            json={"printer_id": "prusa-core-one+", "start_print": True},
+            headers=headers,
+        )
+        assert race_resp.status_code == 409
+        with open_db(approval_env) as db:
+            assert db.execute(
+                "SELECT lifecycle_status FROM print_submission_parts WHERE id = ?", (part_race,)
+            ).fetchone() == ("queued",)
+            assert db.execute(
+                "SELECT COUNT(*) FROM audit_events WHERE entity_id = ? AND event_type = 'submission_dispatched'",
+                (sub_race,),
+            ).fetchone() == (0,)
+            assert db.execute(
+                "SELECT COUNT(*) FROM notification_outbox WHERE part_id = ? AND event_type = 'printing'",
+                (part_race,),
+            ).fetchone() == (0,)
+
+
+def test_cancel_queued_submission_ignores_completed_batch_for_multicopy_part(approval_env):
+    sub_a, part_a = _seed_submission(approval_env, title="Sub A", with_completed_slice=True)
+    sub_b, part_b = _seed_submission(approval_env, title="Sub B", with_completed_slice=True)
+    now_iso = _utc_iso()
+    done_batch_id = str(uuid4())
+    ready_batch_id = str(uuid4())
+    with open_db(approval_env) as db:
+        db.execute(
+            "UPDATE print_submissions SET approval_status = 'approved', status = 'queued' WHERE id IN (?, ?)",
+            (sub_a, sub_b),
+        )
+        db.execute("UPDATE print_submission_parts SET copies = 2, lifecycle_status = 'queued' WHERE id = ?", (part_b,))
+        db.execute("UPDATE print_submission_parts SET lifecycle_status = 'queued' WHERE id = ?", (part_a,))
+        db.execute(
+            """INSERT INTO dispatch_batches
+                   (id, printer_id, printer_model_key, title, material, color, profile,
+                    state, initial_priority, submitted_at, created_at, updated_at)
+               VALUES (?, 'prusa-core-one+', 'prusa-core-one+', 'Completed Copy', 'PLA', 'black',
+                       'standard', 'completed', 0, ?, ?, ?)""",
+            (done_batch_id, now_iso, now_iso, now_iso),
+        )
+        db.execute(
+            "INSERT INTO dispatch_batch_items (batch_id, part_id, copy_index, outcome) VALUES (?, ?, 0, 'success')",
+            (done_batch_id, part_b),
+        )
+        db.execute(
+            """INSERT INTO dispatch_batches
+                   (id, printer_id, printer_model_key, title, material, color, profile,
+                    state, initial_priority, submitted_at, created_at, updated_at)
+               VALUES (?, NULL, 'prusa-core-one+', 'Shared Ready', 'PLA', 'black', 'standard',
+                       'ready', 0, ?, ?, ?)""",
+            (ready_batch_id, now_iso, now_iso, now_iso),
+        )
+        db.execute(
+            "INSERT INTO dispatch_batch_items (batch_id, part_id, copy_index) VALUES (?, ?, 0), (?, ?, 1)",
+            (ready_batch_id, part_a, ready_batch_id, part_b),
+        )
+        db.commit()
+
+    with TestClient(create_app()) as client:
+        headers = {"X-CSRF-Token": _login_operator(client), "Origin": "http://testserver"}
+        res = client.post(
+            f"/api/operator/queue/{sub_a}/cancel",
+            json={"reason": "Drop A"},
+            headers=headers,
+        )
+        assert res.status_code == 200, res.text
+
+    with open_db(approval_env) as db:
+        assert db.execute(
+            "SELECT lifecycle_status FROM print_submission_parts WHERE id = ?", (part_b,)
+        ).fetchone() == ("submitted",)
+        assert db.execute(
+            "SELECT status FROM print_submissions WHERE id = ?", (sub_b,)
+        ).fetchone() == ("submitted",)

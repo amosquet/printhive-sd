@@ -531,3 +531,164 @@ def test_prepare_slice_configs_applies_infill_percent_override(tmp_path):
     custom_proc_path = Path(settings_arg.split(";")[-1])
     proc = json.loads(custom_proc_path.read_text(encoding="utf-8"))
     assert proc["sparse_infill_density"] == "35%"
+
+
+def test_connect_db_enables_wal_and_busy_timeout_and_idempotent_migrations(tmp_path):
+    from backend.db import connect_db
+
+    db_path = tmp_path / "wal_test.db"
+    url = f"file:{db_path}"
+    apply_drizzle_migrations(url)
+    # Second call must be a clean no-op
+    apply_drizzle_migrations(url)
+
+    conn = connect_db(url)
+    try:
+        journal = conn.execute("PRAGMA journal_mode").fetchone()[0]
+        timeout = conn.execute("PRAGMA busy_timeout").fetchone()[0]
+        mig_count = conn.execute('SELECT COUNT(*) FROM "__drizzle_migrations"').fetchone()[0]
+    finally:
+        conn.close()
+    assert str(journal).lower() == "wal"
+    assert int(timeout) == 10000
+    assert int(mig_count) >= 1
+
+    # In-memory DB must also connect cleanly without WAL errors
+    mem_conn = connect_db(":memory:")
+    try:
+        assert mem_conn.execute("SELECT 1").fetchone()[0] == 1
+    finally:
+        mem_conn.close()
+
+    # Migration with PRAGMA foreign_keys = OFF must take effect outside transaction
+    # and preserve existing parent/child rows with foreign keys intact.
+    mig_dir = tmp_path / "custom_migrations"
+    mig_dir.mkdir()
+    (mig_dir / "0001_init.sql").write_text(
+        "CREATE TABLE parent (id TEXT PRIMARY KEY);--> statement-breakpoint\n"
+        "CREATE TABLE child (id TEXT PRIMARY KEY, parent_id TEXT REFERENCES parent(id));--> statement-breakpoint\n"
+        "INSERT INTO parent (id) VALUES ('p1');--> statement-breakpoint\n"
+        "INSERT INTO child (id, parent_id) VALUES ('c1', 'p1');\n",
+        encoding="utf-8",
+    )
+    (mig_dir / "0002_rebuild.sql").write_text(
+        "PRAGMA foreign_keys = OFF;--> statement-breakpoint\n"
+        "CREATE TABLE child_new (id TEXT PRIMARY KEY, parent_id TEXT REFERENCES parent(id) ON DELETE SET NULL);--> statement-breakpoint\n"
+        "INSERT INTO child_new (id, parent_id) SELECT id, parent_id FROM child;--> statement-breakpoint\n"
+        "DROP TABLE child;--> statement-breakpoint\n"
+        "ALTER TABLE child_new RENAME TO child;--> statement-breakpoint\n"
+        "PRAGMA foreign_keys = ON;\n",
+        encoding="utf-8",
+    )
+    custom_url = f"file:{tmp_path / 'custom_pragma.db'}"
+    apply_drizzle_migrations(custom_url, migrations_dir=mig_dir)
+    apply_drizzle_migrations(custom_url, migrations_dir=mig_dir)
+    with open_db(custom_url) as db:
+        assert db.execute('SELECT COUNT(*) FROM "__drizzle_migrations"').fetchone()[0] == 2
+        assert db.execute("SELECT id FROM parent").fetchall() == [("p1",)]
+        assert db.execute("SELECT id, parent_id FROM child").fetchall() == [("c1", "p1")]
+        assert db.execute("PRAGMA foreign_key_check").fetchall() == []
+        db.execute("DELETE FROM parent WHERE id = 'p1'")
+        assert db.execute("SELECT id, parent_id FROM child").fetchall() == [("c1", None)]
+
+
+def test_process_one_require_approval_skips_preexisting_unapproved_and_rejected(
+    turso_local_db, tmp_path
+):
+    cube = _stl_bytes(tmp_path, 20.0, 20.0, 20.0)
+    pending_sub = _insert_submission(
+        turso_local_db,
+        [("pending.stl", cube, None)],
+        created_at="2026-12-01T10:00:00.000Z",
+    )
+    rejected_sub = _insert_submission(
+        turso_local_db,
+        [("rejected.stl", cube, None)],
+        created_at="2026-12-01T10:01:00.000Z",
+    )
+    now = "2026-12-01T10:02:00.000Z"
+    with open_db(turso_local_db) as db:
+        db.execute(
+            "UPDATE print_submissions SET approval_status = 'rejected' WHERE id = ?",
+            (rejected_sub,),
+        )
+        # Pre-seed pending part_slices rows for both submissions
+        for sid in (pending_sub, rejected_sub):
+            pid = db.execute(
+                "SELECT id FROM print_submission_parts WHERE submission_id = ?", (sid,)
+            ).fetchone()[0]
+            db.execute(
+                """INSERT INTO part_slices
+                       (id, part_id, printer_model_key, status, attempts, created_at, updated_at)
+                   VALUES (?, ?, 'prusa-mk4', 'pending', 0, ?, ?)""",
+                (str(uuid4()), pid, now, now),
+            )
+
+    # require_approval=True must ignore BOTH pre-existing pending rows
+    assert (
+        process_one(
+            turso_local_db, "prusa-mk4", slicer=_fixture_slicer, require_approval=True
+        )
+        is None
+    )
+    # require_approval=False must process pending_sub, then still ignore rejected_sub
+    assert process_one(
+        turso_local_db, "prusa-mk4", slicer=_fixture_slicer, require_approval=False
+    ) == UUID(pending_sub)
+    assert (
+        process_one(
+            turso_local_db, "prusa-mk4", slicer=_fixture_slicer, require_approval=False
+        )
+        is None
+    )
+
+
+def test_transform_stl_bytes_rejects_nonfinite_vertices():
+    nan_stl = (
+        b"solid bad\n"
+        b"facet normal 0 0 1\nouter loop\n"
+        b"vertex 0 0 0\nvertex 10 0 0\nvertex nan 10 10\n"
+        b"endloop\nendfacet\nendsolid bad\n"
+    )
+    with pytest.raises(ValueError, match="non-finite"):
+        slice_worker.transform_stl_bytes(nan_stl)
+
+
+def test_eligibility_uses_submission_priority(turso_local_db, tmp_path):
+    from backend.priority_scheduling import PriorityPolicy, StaffShift
+
+    cube = _stl_bytes(tmp_path, 20.0, 20.0, 20.0)
+    older_low = _insert_submission(
+        turso_local_db,
+        [("low.stl", cube, None)],
+        created_at="2026-12-01T10:00:00.000Z",
+    )
+    newer_high = _insert_submission(
+        turso_local_db,
+        [("high.stl", cube, None)],
+        created_at="2026-12-01T10:05:00.000Z",
+    )
+    assert process_one(turso_local_db, "prusa-mk4", slicer=_fixture_slicer) == UUID(older_low)
+    assert process_one(turso_local_db, "prusa-mk4", slicer=_fixture_slicer) == UUID(newer_high)
+    with open_db(turso_local_db) as db:
+        db.execute(
+            "UPDATE print_submissions SET approval_status = 'approved', priority = 1.0 WHERE id = ?",
+            (older_low,),
+        )
+        db.execute(
+            "UPDATE print_submissions SET approval_status = 'approved', priority = 10.0 WHERE id = ?",
+            (newer_high,),
+        )
+
+    now = datetime(2026, 12, 1, 10, 10, tzinfo=UTC)
+    shift = StaffShift(now - timedelta(minutes=5), now + timedelta(hours=4))
+    ranked = slice_worker.eligibility(
+        turso_local_db,
+        "prusa-mk4",
+        [shift],
+        now=now,
+        policy=PriorityPolicy(aging_per_hour=0.0),
+    )
+    assert [j.job_id for j in ranked] == [newer_high, older_low]
+    assert ranked[0].initial_priority == 10.0
+    assert ranked[1].initial_priority == 1.0

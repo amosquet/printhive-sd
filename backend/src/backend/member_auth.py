@@ -11,6 +11,7 @@ import logging
 import os
 import re
 import secrets
+import time
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any, Literal
 from urllib.parse import quote, urlencode, urlparse
@@ -20,6 +21,7 @@ import httpx
 import jwt
 from fastapi import (
     APIRouter,
+    BackgroundTasks,
     Cookie,
     Header,
     HTTPException,
@@ -27,6 +29,7 @@ from fastapi import (
     Request,
     Response,
 )
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -39,6 +42,11 @@ from .operator_api import (
     _dict_one,
     _digest_hex,
     _utc_iso,
+    check_rate_limit,
+    cookie_secure,
+    parse_rate_limit,
+    verify_csrf_double_submit,
+    verify_origin,
 )
 
 LOG = logging.getLogger(__name__)
@@ -69,10 +77,59 @@ _EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 _PURDUE_EMAIL_RE = re.compile(r"^[^@\s]+@purdue\.edu$")
 _TOKEN_RE = re.compile(r"^[a-f0-9]{64}$")
 
-_DISCOVERY_CACHE: dict[str, dict[str, Any]] = {}
-_JWKS_CACHE: dict[str, list[dict[str, Any]]] = {}
+_OIDC_CACHE_TTL_S = 3600.0
+_EPHEMERAL_TX_KEY = secrets.token_bytes(32)
+
+_DISCOVERY_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+_JWKS_CACHE: dict[str, tuple[float, list[dict[str, Any]]]] = {}
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
+
+
+def _transaction_signing_key() -> bytes:
+    configured = (os.environ.get("SESSION_SECRET") or "").strip()
+    if configured:
+        return hashlib.sha256(b"printhive-tx:" + configured.encode("utf-8")).digest()
+    client_secret = (os.environ.get("PURDUE_HACKERS_CLIENT_SECRET") or "").strip()
+    if client_secret:
+        return hashlib.sha256(b"printhive-tx:" + client_secret.encode("utf-8")).digest()
+    return _EPHEMERAL_TX_KEY
+
+
+def _sign_transaction(payload: dict[str, Any]) -> str:
+    data = {**payload, "exp": int(time.time()) + TRANSACTION_MAX_AGE}
+    encoded = (
+        base64.urlsafe_b64encode(json.dumps(data, separators=(",", ":")).encode("utf-8"))
+        .rstrip(b"=")
+        .decode("ascii")
+    )
+    sig = hmac.new(_transaction_signing_key(), encoded.encode("ascii"), hashlib.sha256).digest()
+    encoded_sig = base64.urlsafe_b64encode(sig).rstrip(b"=").decode("ascii")
+    return f"{encoded}.{encoded_sig}"
+
+
+def _verify_transaction(cookie_value: str | None) -> dict[str, Any] | None:
+    if not cookie_value or "." not in cookie_value:
+        return None
+    encoded, _, encoded_sig = cookie_value.partition(".")
+    if not encoded or not encoded_sig:
+        return None
+    expected_sig = base64.urlsafe_b64encode(
+        hmac.new(_transaction_signing_key(), encoded.encode("ascii"), hashlib.sha256).digest()
+    ).rstrip(b"=").decode("ascii")
+    if not hmac.compare_digest(encoded_sig, expected_sig):
+        return None
+    padding = "=" * (-len(encoded) % 4)
+    try:
+        parsed = json.loads(base64.urlsafe_b64decode(encoded + padding).decode("utf-8"))
+    except (ValueError, UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    exp = parsed.get("exp")
+    if not isinstance(exp, (int, float)) or time.time() > float(exp):
+        return None
+    return parsed
 
 
 def clear_oidc_cache() -> None:
@@ -144,9 +201,10 @@ def _pkce_challenge(verifier: str) -> str:
 
 
 async def _discover_oidc(issuer: str) -> dict[str, Any]:
+    now = time.monotonic()
     cached = _DISCOVERY_CACHE.get(issuer)
-    if cached is not None:
-        return cached
+    if cached is not None and (now - cached[0]) < _OIDC_CACHE_TTL_S:
+        return cached[1]
     url = f"{issuer.rstrip('/')}/.well-known/openid-configuration"
     async with httpx.AsyncClient(timeout=10.0) as client:
         resp = await client.get(url)
@@ -161,13 +219,15 @@ async def _discover_oidc(issuer: str) -> dict[str, Any]:
     ):
         if not isinstance(doc.get(field), str) or not doc[field]:
             raise ValueError(f"OIDC discovery missing {field}")
-    _DISCOVERY_CACHE[issuer] = doc
+    _DISCOVERY_CACHE[issuer] = (time.monotonic(), doc)
     return doc
 
 
 async def _fetch_jwks(jwks_uri: str, *, force: bool = False) -> list[dict[str, Any]]:
-    if not force and jwks_uri in _JWKS_CACHE:
-        return _JWKS_CACHE[jwks_uri]
+    now = time.monotonic()
+    cached = _JWKS_CACHE.get(jwks_uri)
+    if not force and cached is not None and (now - cached[0]) < _OIDC_CACHE_TTL_S:
+        return cached[1]
     async with httpx.AsyncClient(timeout=10.0) as client:
         resp = await client.get(jwks_uri)
         resp.raise_for_status()
@@ -175,7 +235,7 @@ async def _fetch_jwks(jwks_uri: str, *, force: bool = False) -> list[dict[str, A
     keys = payload.get("keys")
     if not isinstance(keys, list) or not keys:
         raise ValueError("OIDC JWKS did not return any signing keys.")
-    _JWKS_CACHE[jwks_uri] = keys
+    _JWKS_CACHE[jwks_uri] = (time.monotonic(), keys)
     return keys
 
 
@@ -204,21 +264,40 @@ async def _verify_id_token(
     jwks_uri = discovery["jwks_uri"]
     keys = await _fetch_jwks(jwks_uri)
     jwk_dict = _select_jwk(keys, kid)
+    refreshed = False
     if jwk_dict is None:
         keys = await _fetch_jwks(jwks_uri, force=True)
+        refreshed = True
         jwk_dict = _select_jwk(keys, kid)
     if jwk_dict is None:
         raise ValueError("No matching JWK found for ID token.")
 
-    signing_key = jwt.PyJWK.from_dict(jwk_dict).key
-    claims = jwt.decode(
-        id_token,
-        key=signing_key,
-        algorithms=[alg],
-        audience=client_id,
-        issuer=discovery["issuer"],
-        options={"require": ["sub", "exp", "iat"]},
-    )
+    try:
+        signing_key = jwt.PyJWK.from_dict(jwk_dict).key
+        claims = jwt.decode(
+            id_token,
+            key=signing_key,
+            algorithms=[alg],
+            audience=client_id,
+            issuer=discovery["issuer"],
+            options={"require": ["sub", "exp", "iat"]},
+        )
+    except jwt.InvalidSignatureError:
+        if refreshed:
+            raise
+        keys = await _fetch_jwks(jwks_uri, force=True)
+        jwk_dict = _select_jwk(keys, kid)
+        if jwk_dict is None:
+            raise ValueError("No matching JWK found for ID token.") from None
+        signing_key = jwt.PyJWK.from_dict(jwk_dict).key
+        claims = jwt.decode(
+            id_token,
+            key=signing_key,
+            algorithms=[alg],
+            audience=client_id,
+            issuer=discovery["issuer"],
+            options={"require": ["sub", "exp", "iat"]},
+        )
     if not hmac.compare_digest(str(claims.get("nonce", "")), expected_nonce):
         raise ValueError("ID token nonce mismatch.")
     return claims
@@ -303,6 +382,9 @@ def _create_member_session(
     organizer: bool,
     previous_token: str | None,
 ) -> tuple[str, str, str]:
+    now = datetime.now(UTC)
+    now_iso = _utc_iso(now)
+    db.execute("DELETE FROM member_sessions WHERE expires_at <= ?", (now_iso,))
     if previous_token:
         db.execute(
             "DELETE FROM member_sessions WHERE token_hash = ?",
@@ -310,7 +392,6 @@ def _create_member_session(
         )
     token = secrets.token_urlsafe(32)
     csrf = secrets.token_urlsafe(24)
-    now = datetime.now(UTC)
     expires = now + timedelta(hours=SESSION_HOURS)
     expires_iso = _utc_iso(expires)
     db.execute(
@@ -324,14 +405,16 @@ def _create_member_session(
             int(organizer),
             _digest_hex(csrf),
             expires_iso,
-            _utc_iso(now),
+            now_iso,
         ),
     )
     return token, csrf, expires_iso
 
 
-def _set_session_cookies(response: Response, token: str, csrf: str) -> None:
-    secure = os.environ.get("COOKIE_SECURE", "0") == "1"
+def _set_session_cookies(
+    response: Response, token: str, csrf: str, request: Request | None = None
+) -> None:
+    secure = cookie_secure(request)
     max_age = SESSION_HOURS * 3600
     response.set_cookie(
         SESSION_COOKIE,
@@ -419,11 +502,17 @@ def _send_member_link_email(
         text_body=body,
         html_body=html_body,
     ):
-        LOG.warning(
-            "Email sending not configured; sign-in link for %s: %s",
-            to_email,
-            link_url,
-        )
+        if os.environ.get("LOG_MAGIC_LINKS") == "1":
+            LOG.warning(
+                "Email sending not configured; sign-in link for %s: %s",
+                to_email,
+                link_url,
+            )
+        else:
+            LOG.warning(
+                "Email sending not configured; suppressed sign-in link for %s",
+                to_email,
+            )
 
 
 class HiveLinkRequest(BaseModel):
@@ -542,10 +631,10 @@ async def id_start(
     auth_url = f"{discovery['authorization_endpoint']}{separator}{params}"
 
     redirect = RedirectResponse(auth_url, status_code=303)
-    secure = os.environ.get("COOKIE_SECURE", "0") == "1"
+    secure = cookie_secure(request)
     redirect.set_cookie(
         TRANSACTION_COOKIE,
-        json.dumps(
+        _sign_transaction(
             {
                 "verifier": verifier,
                 "state": state,
@@ -575,16 +664,9 @@ async def id_callback(
 ) -> RedirectResponse:
     frontend = _frontend_origin(request)
     next_path = "/"
-    tx_data: dict[str, Any] | None = None
-
-    if transaction_cookie:
-        try:
-            parsed = json.loads(transaction_cookie)
-            if isinstance(parsed, dict):
-                tx_data = parsed
-                next_path = after_sign_in(parsed.get("next"))
-        except json.JSONDecodeError:
-            tx_data = None
+    tx_data = _verify_transaction(transaction_cookie)
+    if tx_data is not None:
+        next_path = after_sign_in(tx_data.get("next"))
 
     try:
         if error:
@@ -685,39 +767,57 @@ async def id_callback(
 
         db_url, auth_token = _database_config(request)
         now_iso = _utc_iso()
-        with open_db(db_url, auth_token=auth_token) as db:
-            _upsert_identity(db, "purduehackers", subject, verified_email, now_iso)
-            db.execute(
-                """UPDATE member_identities
-                   SET verified_email = ?,
-                       display_name = COALESCE(?, display_name),
-                       organizer = ?,
-                       role = ?,
-                       active = 1
-                   WHERE provider = 'purduehackers' AND subject = ?""",
-                (
-                    verified_email,
-                    display_name,
-                    int(organizer),
-                    "operator" if organizer else None,
-                    subject,
-                ),
-            )
-            if not organizer:
-                db.execute(
-                    """UPDATE member_sessions
-                       SET organizer = 0
-                       WHERE provider = 'purduehackers' AND subject = ?""",
-                    (subject,),
+
+        def _persist_phid_login() -> tuple[str, str, str]:
+            with open_db(db_url, auth_token=auth_token) as db:
+                existing_identity = _dict_one(
+                    db.execute(
+                        """SELECT active, role FROM member_identities
+                           WHERE provider = 'purduehackers' AND subject = ?""",
+                        (subject,),
+                    )
                 )
-            token, csrf, _ = _create_member_session(
-                db, "purduehackers", subject, organizer, previous_token
-            )
+                if existing_identity is not None and not existing_identity["active"]:
+                    raise ValueError("Purdue Hackers ID account is deactivated.")
+                _upsert_identity(db, "purduehackers", subject, verified_email, now_iso)
+                org_flag = int(organizer)
+                db.execute(
+                    """UPDATE member_identities
+                       SET verified_email = ?,
+                           display_name = COALESCE(?, display_name),
+                           organizer = ?,
+                           role = CASE
+                               WHEN role = 'admin' AND ? = 1 THEN 'admin'
+                               WHEN ? = 1 THEN 'operator'
+                               ELSE NULL
+                           END
+                       WHERE provider = 'purduehackers' AND subject = ?""",
+                    (
+                        verified_email,
+                        display_name,
+                        org_flag,
+                        org_flag,
+                        org_flag,
+                        subject,
+                    ),
+                )
+                if not organizer:
+                    db.execute(
+                        """UPDATE member_sessions
+                           SET organizer = 0
+                           WHERE provider = 'purduehackers' AND subject = ?""",
+                        (subject,),
+                    )
+                return _create_member_session(
+                    db, "purduehackers", subject, organizer, previous_token
+                )
+
+        token, csrf, _ = await run_in_threadpool(_persist_phid_login)
 
         destination = "/" if next_path == "/operators" and not organizer else next_path
         redirect = RedirectResponse(f"{frontend}{destination}", status_code=303)
         redirect.delete_cookie(TRANSACTION_COOKIE, path=TRANSACTION_PATH)
-        _set_session_cookies(redirect, token, csrf)
+        _set_session_cookies(redirect, token, csrf, request)
         return redirect
     except Exception as exc:  # noqa: BLE001
         LOG.warning("Purdue Hackers ID callback failed: %s", exc)
@@ -729,17 +829,49 @@ async def id_callback(
         return redirect
 
 
+def _deliver_hive_link_email_bg(
+    db_url: str,
+    auth_token: str | None,
+    token_hash: str,
+    email: str,
+    subject: str,
+    body: str,
+    link_url: str,
+) -> None:
+    try:
+        _send_member_link_email(email, subject, body, link_url)
+    except Exception as exc:  # noqa: BLE001
+        LOG.error("Failed to send HIVE sign-in email (%s)", type(exc).__name__)
+        try:
+            with open_db(db_url, auth_token=auth_token) as db:
+                db.execute(
+                    "DELETE FROM member_links WHERE token_hash = ?", (token_hash,)
+                )
+        except Exception:  # noqa: BLE001
+            LOG.error("Failed to clean up unsent HIVE link token.")
+
+
 @router.post("/hive/link")
 def request_hive_link(
     payload: HiveLinkRequest,
     request: Request,
+    background_tasks: BackgroundTasks,
     token_cookie: Annotated[str | None, Cookie(alias=SESSION_COOKIE)] = None,
+    csrf_header: Annotated[str | None, Header(alias="X-CSRF-Token")] = None,
+    csrf_cookie: Annotated[str | None, Cookie(alias=CSRF_COOKIE)] = None,
 ) -> dict[str, bool]:
+    verify_origin(request)
+    rate_limit = parse_rate_limit("RATE_LIMIT_HIVE_LINK_PER_MIN", 10)
+    check_rate_limit(request, "hive_link", rate_limit)
+
     email = _purdue_email(payload.email)
     if not email:
         raise HTTPException(400, "Enter a valid @purdue.edu email address.")
 
     member = get_current_member(request, token_cookie)
+    if member is not None:
+        verify_csrf_double_submit(csrf_header, csrf_cookie, member.get("csrf_hash"))
+
     db_url, auth_token = _database_config(request)
     token = secrets.token_hex(32)
     token_hash = _digest_hex(token)
@@ -748,6 +880,7 @@ def request_hive_link(
     expires_iso = _utc_iso(now + timedelta(minutes=LINK_MINUTES))
 
     with open_db(db_url, auth_token=auth_token) as db:
+        db.execute("DELETE FROM member_links WHERE expires_at <= ?", (now_iso,))
         if member is None:
             whitelisted = _dict_one(
                 db.execute("SELECT email FROM hive_whitelist WHERE email = ?", (email,))
@@ -780,15 +913,16 @@ def request_hive_link(
         f"{link_url}\n\n"
         "If you did not request this, ignore this email."
     )
-    try:
-        _send_member_link_email(email, subject, body, link_url)
-    except Exception as exc:  # noqa: BLE001
-        LOG.error("Failed to send HIVE sign-in email: %s", exc)
-        with open_db(db_url, auth_token=auth_token) as db:
-            db.execute("DELETE FROM member_links WHERE token_hash = ?", (token_hash,))
-        raise HTTPException(
-            502, "PrintHive could not send the email. Try again shortly."
-        ) from None
+    background_tasks.add_task(
+        _deliver_hive_link_email_bg,
+        db_url,
+        auth_token,
+        token_hash,
+        email,
+        subject,
+        body,
+        link_url,
+    )
     return {"ok": True}
 
 
@@ -820,7 +954,10 @@ def redeem_hive_link(
     request: Request,
     response: Response,
     token_cookie: Annotated[str | None, Cookie(alias=SESSION_COOKIE)] = None,
+    csrf_header: Annotated[str | None, Header(alias="X-CSRF-Token")] = None,
+    csrf_cookie: Annotated[str | None, Cookie(alias=CSRF_COOKIE)] = None,
 ) -> dict[str, Any]:
+    verify_origin(request)
     if not _TOKEN_RE.match(payload.token):
         raise HTTPException(400, "This link is invalid.")
 
@@ -830,6 +967,16 @@ def redeem_hive_link(
     session_bundle: tuple[str, str, str] | None = None
 
     with open_db(db_url, auth_token=auth_token) as db:
+        peek = _dict_one(
+            db.execute(
+                """SELECT email, member_id FROM member_links
+                   WHERE token_hash = ? AND expires_at > ?""",
+                (_digest_hex(payload.token), now_iso),
+            )
+        )
+        if peek is not None and peek["member_id"] and member is not None:
+            verify_csrf_double_submit(csrf_header, csrf_cookie, member.get("csrf_hash"))
+
         link = _dict_one(
             db.execute(
                 """DELETE FROM member_links
@@ -896,6 +1043,6 @@ def redeem_hive_link(
 
     if session_bundle is not None:
         token, csrf, _ = session_bundle
-        _set_session_cookies(response, token, csrf)
+        _set_session_cookies(response, token, csrf, request)
         return {"result": "signed-in", "email": email}
     return {"result": "linked", "email": email}

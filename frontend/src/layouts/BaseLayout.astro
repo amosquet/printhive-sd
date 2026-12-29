@@ -3,7 +3,8 @@ import "../styles/global.css";
 
 interface Props { title: string; description: string; portal?: "student" | "operator"; }
 const { title, description, portal = "student" } = Astro.props;
-const currentPath = Astro.url.pathname;
+const currentPath = Astro.url.pathname.replace(/\/+$/, "") || "/";
+const isOperatorPath = currentPath === "/operators" || currentPath.startsWith("/operators/");
 ---
 
 <!doctype html>
@@ -28,7 +29,7 @@ const currentPath = Astro.url.pathname;
 					<a class:list={[{ active: currentPath === "/" }]} href="/" aria-current={currentPath === "/" ? "page" : undefined}>Queue</a>
 					<a class:list={[{ active: currentPath === "/submit" }]} href="/submit" aria-current={currentPath === "/submit" ? "page" : undefined}>Submit a print</a>
 					<a class:list={[{ active: currentPath === "/my-prints" }]} href="/my-prints" aria-current={currentPath === "/my-prints" ? "page" : undefined}>My prints</a>
-					<a class:list={[{ active: currentPath.startsWith("/operators") }]} href="/operators" id="nav-operator" hidden={!currentPath.startsWith("/operators")} aria-current={currentPath.startsWith("/operators") ? "page" : undefined}>Operator Dashboard</a>
+					<a class:list={[{ active: isOperatorPath }]} href="/operators" id="nav-operator" hidden={!isOperatorPath} aria-current={isOperatorPath ? "page" : undefined}>Operator Dashboard</a>
 				</nav>
 				<div class="header-account">
 					<a class:list={["nav-sign-in", { active: currentPath === "/sign-in" }]} href="/sign-in" id="nav-sign-in" aria-current={currentPath === "/sign-in" ? "page" : undefined}>Sign in</a>
@@ -66,8 +67,9 @@ const currentPath = Astro.url.pathname;
 						if (operatorLink) operatorLink.hidden = true;
 						if (signInLink) signInLink.hidden = false;
 						if (accountBox) accountBox.hidden = true;
-						if (signInRequiredPaths.has(window.location.pathname)) {
-							location.replace(`/sign-in?next=${encodeURIComponent(window.location.pathname)}`);
+						const normalizedPath = window.location.pathname.replace(/\/+$/, "") || "/";
+						if (signInRequiredPaths.has(normalizedPath)) {
+							location.replace(`/sign-in?next=${encodeURIComponent(normalizedPath)}`);
 						}
 						return;
 					}

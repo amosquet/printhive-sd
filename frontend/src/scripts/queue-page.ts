@@ -7,7 +7,9 @@
  * Local receipts can display while the first request is in flight.
  */
 
-import { resolveApiBase } from './operator-api-base';
+import { clearStoredMyPrints, fetchMe } from './auth-api';
+import { escapeHtml as esc, extractErrorMessage, readCookie } from './html';
+import { getConfiguredApiBase, resolveApiBase } from './operator-api-base';
 
 export type MyPrintStatus =
 	| 'submitted'
@@ -65,6 +67,11 @@ export interface PrintStatusStep {
 export const MY_PRINTS_STORAGE_KEY = 'printhive:myPrints';
 const LEGACY_STORAGE_KEY = 'printhive:myPrint';
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+let activeMemberId: string | null = null;
+
+export function myPrintsStorageKey(memberId?: string | null): string {
+	return memberId ? `${MY_PRINTS_STORAGE_KEY}:${memberId}` : MY_PRINTS_STORAGE_KEY;
+}
 
 export function getPrintStatusSteps(status: MyPrintStatus, sliceStatus?: string | null): PrintStatusStep[] {
 	const states: StepState[] = (() => {
@@ -120,9 +127,12 @@ export function renderStatusBar(print: Pick<MyPrint, 'status' | 'sliceStatus'>, 
 	return `<ol class="steps${compact ? ' steps-compact' : ''}" aria-label="Print progress">${items.join('')}</ol>`;
 }
 
-export function loadMyPrints(): MyPrint[] {
+export function loadMyPrints(memberId?: string | null): MyPrint[] {
 	try {
-		const raw = localStorage.getItem(MY_PRINTS_STORAGE_KEY) ?? localStorage.getItem(LEGACY_STORAGE_KEY);
+		const effectiveId = memberId !== undefined ? memberId : activeMemberId;
+		const raw = effectiveId
+			? localStorage.getItem(myPrintsStorageKey(effectiveId))
+			: (localStorage.getItem(MY_PRINTS_STORAGE_KEY) ?? localStorage.getItem(LEGACY_STORAGE_KEY));
 		if (!raw) return [];
 		const parsed = JSON.parse(raw);
 		const list = Array.isArray(parsed) ? parsed : [parsed];
@@ -140,16 +150,17 @@ export function loadMyPrints(): MyPrint[] {
 	}
 }
 
-export function saveMyPrints(prints: MyPrint[]): void {
+export function saveMyPrints(prints: MyPrint[], memberId?: string | null): void {
 	try {
-		localStorage.setItem(MY_PRINTS_STORAGE_KEY, JSON.stringify(prints));
+		const effectiveId = memberId !== undefined ? memberId : activeMemberId;
+		localStorage.setItem(myPrintsStorageKey(effectiveId), JSON.stringify(prints));
+		if (effectiveId) {
+			localStorage.removeItem(MY_PRINTS_STORAGE_KEY);
+			localStorage.removeItem(LEGACY_STORAGE_KEY);
+		}
 	} catch {
 		/* storage unavailable — the demo still works for this page view */
 	}
-}
-
-function esc(value: string): string {
-	return value.replace(/[&<>"']/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[ch]!);
 }
 
 export function shortPrintRef(ref: string): string {
@@ -245,7 +256,7 @@ export function renderMyPrintRow(print: MyPrint, selectedId: string | null): str
 /** Terminal prints are archived out of the main list but stay viewable below. */
 const ARCHIVED_STATUSES: ReadonlySet<MyPrintStatus> = new Set(['picked_up', 'canceled', 'failed']);
 
-function renderMyPrintsSection(prints: MyPrint[], selectedId: string | null): string {
+function renderMyPrintsSection(prints: MyPrint[], selectedId: string | null, archiveOpen = false): string {
 	const active = prints.filter((p) => !ARCHIVED_STATUSES.has(p.status));
 	const archived = prints.filter((p) => ARCHIVED_STATUSES.has(p.status));
 	const activeList = active.length
@@ -255,7 +266,7 @@ function renderMyPrintsSection(prints: MyPrint[], selectedId: string | null): st
     <p class="job-meta">${archived.length ? 'Finished prints are archived below.' : 'Submit a print and it will appear here.'}</p>
   </div></div>`;
 	const archiveSection = archived.length
-		? `<details class="queue-section archive">
+		? `<details class="queue-section archive"${archiveOpen ? ' open' : ''}>
   <summary class="section-head"><h2>Past prints</h2><span class="count-chip">${archived.length}</span></summary>
   <div class="job-list">${archived.map((p) => renderMyPrintRow(p, selectedId)).join('')}</div>
 </details>`
@@ -448,13 +459,12 @@ function renderEmptyPanel(): string {
 // ---------- live sync + state ----------
 
 let selectedRef: string | null = null;
+let archiveOpen = false;
+let pollInFlight = false;
+let pollTimer: number | null = null;
 let cameraTimer: number | null = null;
 let cameraObjectUrl: string | null = null;
 let activeCameraRef: string | null = null;
-
-function readCookie(name: string): string {
-	return document.cookie.split('; ').find((item) => item.startsWith(`${name}=`))?.split('=').slice(1).join('=') ?? '';
-}
 
 function stopCameraFeed(revoke = true): void {
 	if (cameraTimer !== null) {
@@ -543,7 +553,7 @@ function startCameraFeed(panel: HTMLElement, submissionRef: string | null): void
 	}
 	void refreshCameraSnapshot(box, submissionRef);
 	cameraTimer = window.setInterval(() => {
-		void refreshCameraSnapshot(box, submissionRef);
+		if (!document.hidden) void refreshCameraSnapshot(box, submissionRef);
 	}, 5000);
 }
 
@@ -576,26 +586,9 @@ function formatEstReady(
 	return label ? `~${label}` : '';
 }
 
-function isLoopbackHost(host: string): boolean {
-	return host === 'localhost' || host === '127.0.0.1';
-}
-
 function apiBaseUrl(): string {
-	const configured =
-		typeof import.meta !== 'undefined' && import.meta.env
-			? import.meta.env.PUBLIC_PRINT_API_URL ?? import.meta.env.PUBLIC_API_BASE_URL
-			: undefined;
 	const hostname = typeof window !== 'undefined' ? window.location.hostname : 'localhost';
-	const resolved = resolveApiBase(configured, hostname);
-	try {
-		const parsed = new URL(resolved);
-		if (isLoopbackHost(parsed.hostname) && isLoopbackHost(hostname)) {
-			parsed.hostname = hostname;
-		}
-		return parsed.toString().replace(/\/$/, '');
-	} catch {
-		return resolved;
-	}
+	return resolveApiBase(getConfiguredApiBase(), hostname);
 }
 
 interface ServerPrintRecord {
@@ -666,20 +659,46 @@ function mergeServerPrints(local: MyPrint[], server: ServerPrintRecord[]): MyPri
 	return merged;
 }
 
+function stopPolling(): void {
+	if (pollTimer !== null) {
+		window.clearInterval(pollTimer);
+		pollTimer = null;
+	}
+}
+
+function startPolling(): void {
+	stopPolling();
+	if (document.hidden || !activeMemberId) return;
+	pollTimer = window.setInterval(() => {
+		if (!document.hidden) void refreshFromBackend();
+	}, 15_000);
+}
+
 async function refreshFromBackend(): Promise<void> {
+	if (pollInFlight || !activeMemberId) return;
+	pollInFlight = true;
 	try {
 		const res = await fetch(`${apiBaseUrl()}/api/my-prints`, {
 			credentials: 'include',
 			cache: 'no-store',
 		});
+		if (res.status === 401) {
+			activeMemberId = null;
+			clearStoredMyPrints();
+			stopPolling();
+			render([]);
+			return;
+		}
 		if (!res.ok) return;
 		const payload = (await res.json()) as { prints?: ServerPrintRecord[] };
 		if (!Array.isArray(payload.prints)) return;
-		const merged = mergeServerPrints(loadMyPrints(), payload.prints);
-		saveMyPrints(merged);
+		const merged = mergeServerPrints(loadMyPrints(activeMemberId), payload.prints);
+		saveMyPrints(merged, activeMemberId);
 		render(merged);
 	} catch {
 		/* Keep localStorage view if backend is unreachable. */
+	} finally {
+		pollInFlight = false;
 	}
 }
 
@@ -689,20 +708,22 @@ async function deletePrint(prints: MyPrint[], target: MyPrint, button: HTMLButto
 	try {
 		if (UUID_RE.test(target.ref)) {
 			const csrf = readCookie('printhive_csrf');
+			const headers: Record<string, string> = {};
+			if (csrf) headers['X-CSRF-Token'] = csrf;
 			const res = await fetch(`${apiBaseUrl()}/api/my-prints/${encodeURIComponent(target.ref)}`, {
 				method: 'DELETE',
 				credentials: 'include',
-				headers: csrf ? { 'X-CSRF-Token': decodeURIComponent(csrf) } : {},
+				headers,
 			});
 			if (!res.ok && res.status !== 404) {
-				const body = (await res.json().catch(() => ({}))) as { detail?: string };
-				alert(body.detail ?? 'Could not delete print.');
+				const body = await res.json().catch(() => ({}));
+				alert(extractErrorMessage(body, 'Could not delete print.'));
 				button.disabled = false;
 				return;
 			}
 		}
 		const next = prints.filter((p) => p.ref !== target.ref);
-		saveMyPrints(next);
+		saveMyPrints(next, activeMemberId);
 		if (selectedRef === target.ref) selectedRef = next[0]?.ref ?? null;
 		render(next, true);
 		void refreshFromBackend();
@@ -713,6 +734,11 @@ async function deletePrint(prints: MyPrint[], target: MyPrint, button: HTMLButto
 }
 
 function render(prints: MyPrint[], fromClick = false): void {
+	const existingArchive = document.querySelector<HTMLDetailsElement>('#queue-main details.archive');
+	if (existingArchive) {
+		archiveOpen = existingArchive.open;
+	}
+
 	if (!selectedRef || !prints.some((p) => p.ref === selectedRef)) {
 		// Fresh page load: land on the most recently submitted print whose
 		// status hasn't been announced yet, so its banner is shown right away.
@@ -731,7 +757,7 @@ function render(prints: MyPrint[], fromClick = false): void {
 		banner.innerHTML = renderBanner(selected);
 		banner.hidden = false;
 		selected.seenStatus = selected.status;
-		saveMyPrints(prints);
+		saveMyPrints(prints, activeMemberId);
 	} else if (fromClick || !selected) {
 		// Clicks never show the banner; live re-renders leave an already
 		// announced banner in place for the rest of this page view.
@@ -740,7 +766,7 @@ function render(prints: MyPrint[], fromClick = false): void {
 
 	$('queue-main').innerHTML =
 		(prints.length
-			? renderMyPrintsSection(prints, selectedRef)
+			? renderMyPrintsSection(prints, selectedRef, archiveOpen)
 			: `<section class="queue-section" aria-label="My prints">
   <div class="section-head"><h2>My prints</h2><span class="count-chip">0</span></div>
   <div class="job-list"><div class="job-row"><div class="job-info">
@@ -749,6 +775,11 @@ function render(prints: MyPrint[], fromClick = false): void {
   </div></div></div>
 </section>`) +
 		`<p class="queue-note">Updates every 15 seconds. Select one of your prints to inspect it.</p>`;
+
+	const archiveEl = document.querySelector<HTMLDetailsElement>('#queue-main details.archive');
+	archiveEl?.addEventListener('toggle', () => {
+		archiveOpen = archiveEl.open;
+	});
 
 	const panel = $('my-print');
 	panel.innerHTML = selected ? renderMyPrintPanel(selected) : renderEmptyPanel();
@@ -767,12 +798,15 @@ function render(prints: MyPrint[], fromClick = false): void {
 		const copyBtn = panel.querySelector<HTMLButtonElement>('[data-copy-ref]');
 		copyBtn?.addEventListener('click', () => {
 			const fullRef = copyBtn.dataset.copyRef ?? selected.ref;
-			void navigator.clipboard?.writeText(fullRef).then(() => {
-				copyBtn.textContent = 'Copied';
-				window.setTimeout(() => {
-					copyBtn.innerHTML = `<code>#${esc(shortPrintRef(fullRef))}</code> · Copy`;
-				}, 1500);
-			});
+			void navigator.clipboard
+				?.writeText(fullRef)
+				.then(() => {
+					copyBtn.textContent = 'Copied';
+					window.setTimeout(() => {
+						copyBtn.innerHTML = `<code>#${esc(shortPrintRef(fullRef))}</code> · Copy`;
+					}, 1500);
+				})
+				.catch(() => {});
 		});
 	}
 	startCameraFeed(panel, selected?.status === 'printing' ? selected.ref : null);
@@ -789,12 +823,44 @@ export function parseEstMinutes(estTime: string): number | null {
 
 function init(): void {
 	if (typeof document === 'undefined' || !document.getElementById('my-print')) return; // not the my-prints page (e.g. imported by /submit)
-	window.addEventListener('pagehide', () => stopCameraFeed(true));
-	render(loadMyPrints());
-	void refreshFromBackend();
-	window.setInterval(() => {
-		void refreshFromBackend();
-	}, 15_000);
+	window.addEventListener('pagehide', () => {
+		stopPolling();
+		stopCameraFeed(true);
+	});
+	window.addEventListener('pageshow', (event) => {
+		if (event.persisted && !document.hidden && activeMemberId) {
+			render(loadMyPrints(activeMemberId));
+			void refreshFromBackend();
+			startPolling();
+		}
+	});
+	document.addEventListener('visibilitychange', () => {
+		if (document.hidden) {
+			stopPolling();
+		} else if (activeMemberId) {
+			void refreshFromBackend();
+			startPolling();
+		}
+	});
+	void fetchMe()
+		.then((session) => {
+			if (!session.authenticated || !session.member) {
+				activeMemberId = null;
+				clearStoredMyPrints();
+				render([]);
+				return;
+			}
+			activeMemberId = session.member.id;
+			clearStoredMyPrints(myPrintsStorageKey(activeMemberId));
+			render(loadMyPrints(activeMemberId));
+			if (!document.hidden) {
+				void refreshFromBackend();
+				startPolling();
+			}
+		})
+		.catch(() => {
+			render([]);
+		});
 }
 
 init();

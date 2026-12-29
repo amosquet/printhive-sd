@@ -187,7 +187,9 @@ def test_hive_magic_link_uses_cloudflare_and_rolls_back_on_error(email_db, monke
             "/api/auth/hive/link",
             json={"email": "student@purdue.edu"},
         )
-        assert fail.status_code == 502
+        # /api/auth/hive/link delivers in background and always returns 200 to prevent enumeration;
+        # the failed token is cleaned up asynchronously.
+        assert fail.status_code == 200
 
     with open_db(email_db) as db:
         assert db.execute("SELECT COUNT(*) FROM member_links").fetchone()[0] == 1
@@ -423,3 +425,213 @@ def test_transient_retries_and_batch_consolidation(email_db, monkeypatch):
             "SELECT COUNT(*) FROM notification_outbox WHERE sent_at IS NULL"
         ).fetchone()[0]
         assert pending == 0
+
+
+def test_flush_notification_outbox_concurrent_delivers_once(email_db, monkeypatch):
+    import threading
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    monkeypatch.setenv("CLOUDFLARE_ACCOUNT_ID", "acct-123")
+    monkeypatch.setenv("CLOUDFLARE_API_TOKEN", "cf-token-xyz")
+    monkeypatch.setenv("CLOUDFLARE_EMAIL_FROM", "noreply@printhive.example.com")
+
+    now_iso = _utc_iso()
+    with open_db(email_db) as db:
+        for i in range(3):
+            db.execute(
+                """INSERT INTO notification_outbox (id, part_id, event_type, payload, created_at)
+                   VALUES (?, NULL, 'submission_approved', ?, ?)""",
+                (
+                    str(uuid4()),
+                    json.dumps(
+                        {
+                            "recipient": f"student{i}@purdue.edu",
+                            "title": f"Part {i}",
+                        }
+                    ),
+                    now_iso,
+                ),
+            )
+
+    lock = threading.Lock()
+    sent_recipients: list[str] = []
+    in_flight = 0
+    max_in_flight = 0
+    barrier = threading.Barrier(3, timeout=2.0)
+
+    def slow_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal in_flight, max_in_flight
+        with lock:
+            in_flight += 1
+            max_in_flight = max(max_in_flight, in_flight)
+        try:
+            # Proves concurrent flush workers do not hold a global lock across network I/O.
+            barrier.wait()
+            time.sleep(0.02)
+            body = json.loads(request.content.decode("utf-8"))
+            with lock:
+                sent_recipients.extend(body["to"])
+        finally:
+            with lock:
+                in_flight -= 1
+        return httpx.Response(200, json={"success": True, "result": {"message_id": "<ok@test>"}})
+
+    transport = httpx.MockTransport(slow_handler)
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        futs = [
+            pool.submit(
+                flush_notification_outbox,
+                email_db,
+                transport=transport,
+                sleep_fn=lambda _: None,
+            )
+            for _ in range(4)
+        ]
+        totals = [f.result() for f in futs]
+
+    assert max_in_flight >= 2
+    assert sum(totals) == 3
+    assert sorted(sent_recipients) == [
+        "student0@purdue.edu",
+        "student1@purdue.edu",
+        "student2@purdue.edu",
+    ]
+    with open_db(email_db) as db:
+        rows = db.execute("SELECT sent_at, attempts FROM notification_outbox").fetchall()
+        assert len(rows) == 3
+        assert all(sent_at is not None and attempts == 1 for sent_at, attempts in rows)
+
+
+def test_smtp_starttls_before_login_unless_disabled(monkeypatch):
+    import smtplib
+    import ssl
+
+    from backend.email_service import _send_via_smtp
+
+    events: list[str] = []
+    starttls_contexts: list[ssl.SSLContext | None] = []
+
+    class FakeSMTP:
+        def __init__(self, host, port, timeout=None):
+            events.append(f"connect:{host}:{port}")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def ehlo(self):
+            events.append("ehlo")
+
+        def starttls(self, *, context=None):
+            starttls_contexts.append(context)
+            events.append("starttls")
+
+        def login(self, user, _pw):
+            events.append(f"login:{user}")
+
+        def send_message(self, _msg):
+            events.append("send")
+
+    monkeypatch.setattr(smtplib, "SMTP", FakeSMTP)
+    monkeypatch.delenv("SMTP_STARTTLS", raising=False)
+    _send_via_smtp(
+        smtp_host="smtp.example.com",
+        smtp_from="noreply@example.com",
+        port=587,
+        secure=False,
+        username="mailer",
+        password="secret",
+        to_email="user@example.com",
+        subject="Test",
+        text_body="Hi",
+    )
+    assert events.index("starttls") < events.index("login:mailer")
+    assert len(starttls_contexts) == 1
+    ctx = starttls_contexts[0]
+    assert isinstance(ctx, ssl.SSLContext)
+    assert ctx.verify_mode == ssl.CERT_REQUIRED
+    assert ctx.check_hostname is True
+
+    # Unauthenticated relay must also upgrade to TLS with certificate verification.
+    events.clear()
+    starttls_contexts.clear()
+    _send_via_smtp(
+        smtp_host="smtp.example.com",
+        smtp_from="noreply@example.com",
+        port=587,
+        secure=False,
+        username="",
+        password="",
+        to_email="user@example.com",
+        subject="Test",
+        text_body="Hi",
+    )
+    assert "starttls" in events
+    assert not any(e.startswith("login:") for e in events)
+    assert len(starttls_contexts) == 1
+    ctx2 = starttls_contexts[0]
+    assert isinstance(ctx2, ssl.SSLContext)
+    assert ctx2.verify_mode == ssl.CERT_REQUIRED
+    assert ctx2.check_hostname is True
+
+    events.clear()
+    starttls_contexts.clear()
+    monkeypatch.setenv("SMTP_STARTTLS", "false")
+    _send_via_smtp(
+        smtp_host="smtp.example.com",
+        smtp_from="noreply@example.com",
+        port=1025,
+        secure=False,
+        username="mailer",
+        password="secret",
+        to_email="user@example.com",
+        subject="Test",
+        text_body="Hi",
+    )
+    assert "starttls" not in events
+    assert "login:mailer" in events
+
+    events.clear()
+    starttls_contexts.clear()
+    _send_via_smtp(
+        smtp_host="smtp.example.com",
+        smtp_from="noreply@example.com",
+        port=1025,
+        secure=False,
+        username="",
+        password="",
+        to_email="user@example.com",
+        subject="Test",
+        text_body="Hi",
+    )
+    assert "starttls" not in events
+    assert not any(e.startswith("login:") for e in events)
+
+
+def test_render_outbox_group_formats_unexpected_event_type():
+    from backend.email_service import _render_outbox_group
+
+    to_email, subject, text_body, html_body = _render_outbox_group(
+        [
+            {
+                "id": "1",
+                "to_email": "maker@purdue.edu",
+                "event_type": "bed_clearance_pending",
+                "title": "Gear",
+                "part_filename": "gear.stl",
+                "detail": "Waiting for operator",
+                "cubby": "",
+                "printer_name": "",
+                "attempts": 0,
+            }
+        ]
+    )
+    assert to_email == "maker@purdue.edu"
+    assert subject == "PrintHive update: Gear"
+    assert "bed_clearance_pending" not in text_body
+    assert "bed clearance pending" in text_body
+    assert "Waiting for operator" in text_body
+    assert "bed clearance pending" in html_body

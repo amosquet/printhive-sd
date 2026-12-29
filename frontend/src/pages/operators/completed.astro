@@ -3,19 +3,85 @@ import OperatorLayout from "../../layouts/OperatorLayout.astro";
 ---
 <OperatorLayout title="Completed prints · PrintHive" description="Completed PrintHive print history." active="completed">
 	<main>
-		<div class="operator-heading"><h1 class="operator-title">Completed prints</h1><div class="inline-actions"><button class="button primary range" data-range="today">Today</button><button class="button secondary range" data-range="week">This week</button></div></div>
-		<div class="operator-panel"><table class="operator-table"><thead><tr><th>Job</th><th>Student</th><th>Printer</th><th>Finished</th><th>Plate cleared</th><th>Status</th></tr></thead><tbody id="completed-body"><tr><td colspan="6">Loading…</td></tr></tbody></table></div>
-		<div class="inline-actions"><button class="button secondary" id="picked-up" disabled>Mark selected print picked up</button></div>
+		<div class="operator-heading"><h1 class="operator-title">Completed prints</h1><div class="inline-actions"><button type="button" class="button primary range" data-range="today" aria-pressed="true">Today</button><button type="button" class="button secondary range" data-range="week" aria-pressed="false">This week</button></div></div>
+		<div class="operator-panel"><table class="operator-table"><thead><tr><th scope="col">Job</th><th scope="col">Student</th><th scope="col">Printer</th><th scope="col">Finished</th><th scope="col">Plate cleared</th><th scope="col">Status</th></tr></thead><tbody id="completed-body"><tr><td colspan="6">Loading…</td></tr></tbody></table></div>
+		<div class="inline-actions"><button type="button" class="button secondary" id="picked-up" disabled>Mark selected print picked up</button></div>
 		<p class="error-message" id="completed-error" role="alert"></p>
 	</main>
 	<script>
+		import { escapeHtml as escape } from "../../scripts/html";
 		import { api, formatTime } from "../../scripts/operator-api";
-		const body = document.querySelector<HTMLElement>("#completed-body")!; const picked = document.querySelector<HTMLButtonElement>("#picked-up")!; const error = document.querySelector<HTMLElement>("#completed-error")!;
-		const escape = (value: unknown) => String(value ?? "").replace(/[&<>'"]/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;","'":"&#39;",'"':"&quot;"}[c]!));
+		const body = document.querySelector<HTMLElement>("#completed-body")!;
+		const picked = document.querySelector<HTMLButtonElement>("#picked-up")!;
+		const error = document.querySelector<HTMLElement>("#completed-error")!;
 		let selected = "";
-		async function load(range="today") { try { const data=await api(`/api/operator/completed-prints?range=${range}`); body.innerHTML=data.prints.length ? data.prints.map((p:any)=>`<tr data-part-id="${p.part_id}" data-ready="${p.lifecycle_status === "ready_for_pickup"}"><td>${escape(p.title)}</td><td>${escape(p.email)}</td><td>${escape(p.printer_name)}</td><td>${formatTime(p.finished_at)}</td><td>${escape(p.cleared_by ?? "—")} · ${escape(p.cubby_code ?? "—")}</td><td><span class="status-pill ${p.lifecycle_status.includes("requeue") ? "amber" : ""}">${escape(p.lifecycle_status.replaceAll("_", " "))}</span></td></tr>`).join("") : `<tr><td colspan="6">No completed prints in this range.</td></tr>`; body.querySelectorAll<HTMLTableRowElement>("tr[data-part-id]").forEach(row=>row.addEventListener("click",()=>{ body.querySelectorAll("tr").forEach(r=>r.classList.remove("selected")); row.classList.add("selected"); selected=row.dataset.partId!; picked.disabled=row.dataset.ready!=="true"; })); } catch(e){ error.textContent=e instanceof Error?e.message:"Unable to load history."; } }
-		document.querySelectorAll<HTMLButtonElement>(".range").forEach(button=>button.addEventListener("click",()=>load(button.dataset.range)));
-		picked.addEventListener("click",async()=>{ if(!selected)return; try{await api(`/api/operator/parts/${selected}/picked-up`,{method:"POST"}); await load(); picked.disabled=true;}catch(e){error.textContent=e instanceof Error?e.message:"Unable to mark picked up.";} });
-		await load();
+		let currentRange = "today";
+		let requestId = 0;
+
+		function syncRangeButtons() {
+			document.querySelectorAll<HTMLButtonElement>(".range").forEach((button) => {
+				const active = button.dataset.range === currentRange;
+				button.classList.toggle("primary", active);
+				button.classList.toggle("secondary", !active);
+				button.setAttribute("aria-pressed", active ? "true" : "false");
+			});
+		}
+
+		function selectRow(row: HTMLTableRowElement) {
+			body.querySelectorAll<HTMLTableRowElement>("tr[data-part-id]").forEach((r) => {
+				r.classList.remove("selected");
+				r.querySelector<HTMLButtonElement>(".row-select")?.setAttribute("aria-pressed", "false");
+			});
+			row.classList.add("selected");
+			row.querySelector<HTMLButtonElement>(".row-select")?.setAttribute("aria-pressed", "true");
+			selected = row.dataset.partId ?? "";
+			picked.disabled = row.dataset.ready !== "true";
+		}
+
+		async function load(range = currentRange) {
+			const currentRequest = ++requestId;
+			currentRange = range;
+			selected = "";
+			picked.disabled = true;
+			error.textContent = "";
+			syncRangeButtons();
+			try {
+				const data = await api(`/api/operator/completed-prints?range=${encodeURIComponent(currentRange)}`);
+				if (currentRequest !== requestId) return;
+				body.innerHTML = data.prints.length
+					? data.prints
+							.map(
+								(p: any) =>
+									`<tr data-part-id="${escape(p.part_id)}" data-ready="${p.lifecycle_status === "ready_for_pickup" ? "true" : "false"}"><td><button type="button" class="row-select" aria-pressed="false">${escape(p.title)}</button></td><td>${escape(p.email)}</td><td>${escape(p.printer_name)}</td><td>${escape(formatTime(p.finished_at))}</td><td>${escape(p.cleared_by ?? "—")} · ${escape(p.cubby_code ?? "—")}</td><td><span class="status-pill ${String(p.lifecycle_status ?? "").includes("requeue") ? "amber" : ""}">${escape(String(p.lifecycle_status ?? "").replaceAll("_", " "))}</span></td></tr>`,
+							)
+							.join("")
+					: `<tr><td colspan="6">No completed prints in this range.</td></tr>`;
+				body.querySelectorAll<HTMLTableRowElement>("tr[data-part-id]").forEach((row) => {
+					row.addEventListener("click", () => selectRow(row));
+				});
+			} catch (e) {
+				if (currentRequest !== requestId) return;
+				error.textContent = e instanceof Error ? e.message : "Unable to load history.";
+			}
+		}
+
+		document.querySelectorAll<HTMLButtonElement>(".range").forEach((button) =>
+			button.addEventListener("click", () => {
+				const nextRange = button.dataset.range || "today";
+				void load(nextRange);
+			}),
+		);
+		picked.addEventListener("click", async () => {
+			if (!selected) return;
+			picked.disabled = true;
+			try {
+				await api(`/api/operator/parts/${encodeURIComponent(selected)}/picked-up`, { method: "POST" });
+				await load(currentRange);
+			} catch (e) {
+				error.textContent = e instanceof Error ? e.message : "Unable to mark picked up.";
+				picked.disabled = false;
+			}
+		});
+		await load(currentRange);
 	</script>
 </OperatorLayout>

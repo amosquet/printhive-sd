@@ -9,21 +9,25 @@ import OperatorLayout from "../../layouts/OperatorLayout.astro";
 	<main class="approvals-page queue-page">
 		<div class="operator-heading">
 			<h1 class="operator-title">Print queue</h1>
-			<div class="approval-filter-tabs" role="tablist" aria-label="Queue status filter">
-				<button type="button" class="filter-tab active" data-filter="all" role="tab" aria-selected="true">
-					All active <span id="q-count-all" class="filter-count">0</span>
-				</button>
-				<button type="button" class="filter-tab" data-filter="printing" role="tab" aria-selected="false">
-					Printing <span id="q-count-printing" class="filter-count">0</span>
-				</button>
-				<button type="button" class="filter-tab" data-filter="queued" role="tab" aria-selected="false">
-					Queued &amp; slicing <span id="q-count-queued" class="filter-count">0</span>
-				</button>
-				<button type="button" class="filter-tab" data-filter="pending_approval" role="tab" aria-selected="false">
-					Awaiting approval <span id="q-count-pending" class="filter-count">0</span>
-				</button>
-				<button type="button" id="queue-force-dispatch-btn" class="button primary queue-refresh-btn" title="Batch and dispatch queued prints now, even if approvals are still pending">Force dispatch</button>
-				<button type="button" id="queue-refresh-btn" class="button secondary queue-refresh-btn">Refresh</button>
+			<div class="queue-heading-controls">
+				<div class="approval-filter-tabs" role="group" aria-label="Queue status filter">
+					<button type="button" class="filter-tab active" data-filter="all" aria-pressed="true">
+						All active <span id="q-count-all" class="filter-count">0</span>
+					</button>
+					<button type="button" class="filter-tab" data-filter="printing" aria-pressed="false">
+						Printing <span id="q-count-printing" class="filter-count">0</span>
+					</button>
+					<button type="button" class="filter-tab" data-filter="queued" aria-pressed="false">
+						Queued &amp; slicing <span id="q-count-queued" class="filter-count">0</span>
+					</button>
+					<button type="button" class="filter-tab" data-filter="pending_approval" aria-pressed="false">
+						Awaiting approval <span id="q-count-pending" class="filter-count">0</span>
+					</button>
+				</div>
+				<div class="queue-header-actions">
+					<button type="button" id="queue-force-dispatch-btn" class="button primary queue-refresh-btn" title="Batch and dispatch queued prints now, even if approvals are still pending">Force dispatch</button>
+					<button type="button" id="queue-refresh-btn" class="button secondary queue-refresh-btn">Refresh</button>
+				</div>
 			</div>
 		</div>
 
@@ -53,9 +57,9 @@ import OperatorLayout from "../../layouts/OperatorLayout.astro";
 					<div class="operator-panel preview-card">
 						<div id="preview-root" class="preview-root">
 							<div class="preview-header-bar">
-								<div class="preview-tabs">
-									<button type="button" id="tab-model" class="preview-tab active">3D Model</button>
-									<button type="button" id="tab-layers" class="preview-tab">Supports &amp; Layers</button>
+								<div class="preview-tabs" role="tablist" aria-label="Preview mode">
+									<button type="button" id="tab-model" class="preview-tab" role="tab" aria-selected="true" aria-controls="preview-canvas-frame">3D Model</button>
+									<button type="button" id="tab-layers" class="preview-tab" role="tab" aria-selected="false" aria-controls="preview-canvas-frame" tabindex="-1">Supports &amp; Layers</button>
 								</div>
 								<div class="preview-stats-bar">
 									<div id="print-time" class="print-time" hidden>

@@ -17,9 +17,18 @@ import pytest
 STL_DIR = Path(__file__).parent / "stl"
 
 
+@pytest.fixture(autouse=True)
+def _reset_rate_limits():
+    from backend.operator_api import clear_rate_limits
+
+    clear_rate_limits()
+    yield
+    clear_rate_limits()
+
+
 @pytest.fixture
 def member_sign_in():
-    """Seed a verified member + session row and set the session cookie on a client.
+    """Seed a verified member + session row and set session & CSRF cookies on a client.
 
     Returns a callable ``(db_url, client, *, email=..., organizer=False) -> member_id`` so tests
     that hit endpoints requiring sign-in can authenticate without the OIDC flow.
@@ -29,9 +38,15 @@ def member_sign_in():
         db_url: str, client, *, email: str = "student@purdue.edu", organizer: bool = False
     ) -> str:
         from backend.db import open_db
-        from backend.operator_api import SESSION_COOKIE, _digest_hex, _utc_iso
+        from backend.operator_api import (
+            CSRF_COOKIE,
+            SESSION_COOKIE,
+            _digest_hex,
+            _utc_iso,
+        )
 
         token = secrets.token_urlsafe(32)
+        csrf = secrets.token_urlsafe(24)
         member_id = str(uuid4())
         with open_db(db_url) as db:
             db.execute(
@@ -52,11 +67,13 @@ def member_sign_in():
                     _digest_hex(token),
                     email,
                     int(organizer),
-                    _digest_hex(token),
+                    _digest_hex(csrf),
                     _utc_iso(datetime.now(UTC) + timedelta(days=1)),
                 ),
             )
         client.cookies.set(SESSION_COOKIE, token)
+        client.cookies.set(CSRF_COOKIE, csrf)
+        client.headers["X-CSRF-Token"] = csrf
         return member_id
 
     return _sign_in

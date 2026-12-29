@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import os
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
+from hashlib import sha256
 from pathlib import Path
 
 import libsql
@@ -42,6 +44,15 @@ def connect_db(url: str, auth_token: str | None = None) -> libsql.Connection:
         conn = libsql.connect(target, auth_token=auth_token or "")
     else:
         conn = libsql.connect(target)
+        try:
+            conn.execute("PRAGMA busy_timeout = 10000")
+        except (ValueError, RuntimeError, OSError):
+            pass
+        if ":memory:" not in target:
+            try:
+                conn.execute("PRAGMA journal_mode = WAL")
+            except (ValueError, RuntimeError, OSError):
+                pass
     conn.execute("PRAGMA foreign_keys = ON")
     return conn
 
@@ -62,12 +73,21 @@ def open_db(
         conn.close()
 
 
+def _is_pragma_statement(stmt: str) -> bool:
+    for line in stmt.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("--"):
+            continue
+        return stripped.upper().startswith("PRAGMA")
+    return False
+
+
 def apply_drizzle_migrations(
     url: str,
     auth_token: str | None = None,
     migrations_dir: Path | None = None,
 ) -> None:
-    """Apply Drizzle-generated SQL migration files to a libSQL database."""
+    """Apply Drizzle-generated SQL migration files idempotently to a libSQL DB."""
     folder = migrations_dir or (
         Path(__file__).resolve().parents[3] / "frontend" / "drizzle"
     )
@@ -76,12 +96,38 @@ def apply_drizzle_migrations(
         raise FileNotFoundError(f"No Drizzle SQL migrations found in {folder}")
 
     with open_db(url, auth_token=auth_token) as conn:
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS "__drizzle_migrations" (
+                   id INTEGER PRIMARY KEY AUTOINCREMENT,
+                   hash TEXT NOT NULL,
+                   created_at NUMERIC
+               )"""
+        )
+        conn.commit()
+        applied = {
+            str(row[0])
+            for row in conn.execute(
+                'SELECT hash FROM "__drizzle_migrations"'
+            ).fetchall()
+        }
         for sql_file in sql_files:
             raw = sql_file.read_text(encoding="utf-8")
+            file_hash = sha256(raw.encode("utf-8")).hexdigest()
+            if file_hash in applied:
+                continue
             for statement in raw.split("--> statement-breakpoint"):
                 stmt = statement.strip()
-                if stmt:
-                    conn.execute(stmt)
+                if not stmt:
+                    continue
+                if _is_pragma_statement(stmt):
+                    conn.commit()
+                conn.execute(stmt)
+            conn.execute(
+                'INSERT INTO "__drizzle_migrations" (hash, created_at) VALUES (?, ?)',
+                (file_hash, int(time.time() * 1000)),
+            )
+            conn.commit()
+            applied.add(file_hash)
 
 
 # A start command must refer to a nonempty plate whose every part is approved.

@@ -112,6 +112,10 @@ def _effective_plate_xy(
     return w, h
 
 
+def _is_mergeable_gcode(pg: ParsedGcode) -> bool:
+    return bool(pg.relative_e and not pg.uses_absolute_e and not pg.uses_relative_xyz)
+
+
 def pack_single_plate(
     candidates: list[PackableCopy],
     model_key: str,
@@ -125,8 +129,9 @@ def pack_single_plate(
 
     ``candidates[0]`` is the highest-priority anchor and is always included.
     If the anchor's G-code is not parseable (e.g. minimal dummy G-code in unit
-    tests) or cannot be packed, falls back to dispatching the single anchor
-    item verbatim.
+    tests), falls back to dispatching the single anchor item verbatim. If a
+    parsed anchor's footprint exceeds the build plate dimensions, raises
+    :class:`ValueError`.
     """
 
     if not candidates:
@@ -173,21 +178,9 @@ def pack_single_plate(
         0, Rect(w=anchor_w, h=anchor_h), allow_rotation=allow_rotation
     )
     if anchor_placement is None:
-        return PackedPlateResult(
-            items=[
-                PlacedBatchItem(
-                    item=anchor,
-                    x_mm=None,
-                    y_mm=None,
-                    width_mm=anchor_w,
-                    height_mm=anchor_h,
-                    rotated_90=False,
-                )
-            ],
-            gcode_bytes=anchor.gcode_bytes,
-            duration_s=float(anchor.duration_s or 0.0),
-            filament_mm=float(anchor.filament_mm or 0.0),
-            merged=False,
+        raise ValueError(
+            f"Anchor part {anchor.filename!r} ({anchor_w:.1f}x{anchor_h:.1f}mm) "
+            f"exceeds build plate {plate_w:.1f}x{plate_h:.1f}mm for {model_key}"
         )
 
     placed_pairs: list[tuple[PackableCopy, ParsedGcode, Placement]] = [
@@ -197,26 +190,32 @@ def pack_single_plate(
     anchor_prof = anchor.profile.strip().lower()
     anchor_color = anchor.color
 
-    for idx, cand in enumerate(candidates[1:], start=1):
-        if (
-            cand.material.strip().lower() != anchor_mat
-            or cand.profile.strip().lower() != anchor_prof
-            or not _colors_compatible(anchor_color, cand.color)
-        ):
-            continue
-        if anchor_color.strip().lower() == "random" and cand.color.strip().lower() != "random":
-            anchor_color = cand.color
-        cand_pg = _get_parsed(cand)
-        if cand_pg is None:
-            continue
-        try:
-            _layer_grid([anchor_pg.layer_heights, cand_pg.layer_heights])
-        except IncompatibleLayersError:
-            continue
-        cw, ch = cand_pg.footprint_size()
-        pl = packer.place(idx, Rect(w=cw, h=ch), allow_rotation=allow_rotation)
-        if pl is not None:
-            placed_pairs.append((cand, cand_pg, pl))
+    if _is_mergeable_gcode(anchor_pg):
+        for idx, cand in enumerate(candidates[1:], start=1):
+            if (
+                cand.material.strip().lower() != anchor_mat
+                or cand.profile.strip().lower() != anchor_prof
+                or not _colors_compatible(anchor_color, cand.color)
+            ):
+                continue
+            cand_pg = _get_parsed(cand)
+            if cand_pg is None or not _is_mergeable_gcode(cand_pg):
+                continue
+            try:
+                _layer_grid(
+                    [p.layer_heights for _, p, _ in placed_pairs] + [cand_pg.layer_heights]
+                )
+            except IncompatibleLayersError:
+                continue
+            cw, ch = cand_pg.footprint_size()
+            pl = packer.place(idx, Rect(w=cw, h=ch), allow_rotation=allow_rotation)
+            if pl is not None:
+                placed_pairs.append((cand, cand_pg, pl))
+                if (
+                    anchor_color.strip().lower() == "random"
+                    and cand.color.strip().lower() != "random"
+                ):
+                    anchor_color = cand.color
 
     if len(placed_pairs) == 1:
         fp = anchor_pg.footprint

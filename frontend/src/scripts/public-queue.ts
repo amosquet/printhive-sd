@@ -1,4 +1,5 @@
-import { resolveApiBase } from './operator-api-base';
+import { escapeHtml as esc } from './html';
+import { getConfiguredApiBase, resolveApiBase } from './operator-api-base';
 
 interface PublicPrintingJob {
 	id: string;
@@ -41,15 +42,6 @@ interface PublicQueuePayload {
 	printing?: PublicPrintingJob[];
 	queued?: PublicQueuedJob[];
 	printers?: PublicPrinter[];
-}
-
-function esc(value: string): string {
-	return value
-		.replace(/&/g, '&amp;')
-		.replace(/</g, '&lt;')
-		.replace(/>/g, '&gt;')
-		.replace(/"/g, '&quot;')
-		.replace(/'/g, '&#39;');
 }
 
 function formatDuration(seconds: number | null | undefined): string {
@@ -200,21 +192,63 @@ function renderPublicQueue(data: PublicQueuePayload): void {
 	}
 }
 
+let pollInFlight = false;
+let pollTimer: number | null = null;
+
+function getPublicApiBase(): string {
+	const hostname = typeof window !== 'undefined' ? window.location.hostname : 'localhost';
+	return resolveApiBase(getConfiguredApiBase(), hostname);
+}
+
 async function refreshPublicQueue(): Promise<void> {
+	if (pollInFlight) return;
+	pollInFlight = true;
 	try {
-		const apiBase = resolveApiBase(import.meta.env.PUBLIC_API_BASE_URL, window.location.hostname);
+		const apiBase = getPublicApiBase();
 		const res = await fetch(`${apiBase}/api/queue`, { cache: 'no-store' });
 		if (!res.ok) return;
 		const payload = (await res.json()) as PublicQueuePayload;
 		renderPublicQueue(payload);
 	} catch {
 		/* Keep current queue view if backend is unreachable. */
+	} finally {
+		pollInFlight = false;
 	}
 }
 
-if (typeof document !== 'undefined' && document.getElementById('queue-main') && !document.getElementById('my-print')) {
-	void refreshPublicQueue();
-	window.setInterval(() => {
-		void refreshPublicQueue();
+function stopPublicPolling(): void {
+	if (pollTimer !== null) {
+		window.clearInterval(pollTimer);
+		pollTimer = null;
+	}
+}
+
+function startPublicPolling(): void {
+	stopPublicPolling();
+	if (document.hidden) return;
+	pollTimer = window.setInterval(() => {
+		if (!document.hidden) void refreshPublicQueue();
 	}, 15_000);
+}
+
+if (typeof document !== 'undefined' && document.getElementById('queue-main') && !document.getElementById('my-print')) {
+	if (!document.hidden) {
+		void refreshPublicQueue();
+		startPublicPolling();
+	}
+	document.addEventListener('visibilitychange', () => {
+		if (document.hidden) {
+			stopPublicPolling();
+		} else {
+			void refreshPublicQueue();
+			startPublicPolling();
+		}
+	});
+	window.addEventListener('pagehide', stopPublicPolling);
+	window.addEventListener('pageshow', (event) => {
+		if (event.persisted && !document.hidden) {
+			void refreshPublicQueue();
+			startPublicPolling();
+		}
+	});
 }

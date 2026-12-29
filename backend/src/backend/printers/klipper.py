@@ -298,11 +298,13 @@ class KlipperAdapter(BasePrinterAdapter):
         if self.upload_path:
             form_data["path"] = self.upload_path
 
+        upload_timeout = max(120.0, self.timeout_s, len(gcode) / (256 * 1024) + 30.0)
         response = self._request(
             "POST",
             "/server/files/upload",
             files={"file": (safe_name, gcode, "application/octet-stream")},
             data=form_data,
+            timeout=upload_timeout,
         )
         payload = self._parse_json_dict(response)
         item_path = dig(payload, "item", "path")

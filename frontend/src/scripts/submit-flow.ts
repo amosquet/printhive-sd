@@ -9,6 +9,8 @@
 import { IDENTITY_ROTATION } from '@time-estimator/browser-preview/pose';
 import { fetchMe, type Member } from './auth-api';
 import { validateFiles, MAX_BATCH_SIZE, formatMiB } from './file-validation.js';
+import { escapeHtml as esc, extractErrorMessage, readCookie } from './html';
+import { getConfiguredApiBase, resolveApiBase } from './operator-api-base';
 import { PrintPreview } from './print-preview';
 import { PREVIEW_PRINTERS, selectPreviewPrinter, fitsPreviewPrinter } from './preview-profile';
 import { loadMyPrints, saveMyPrints, type MyPrint } from './queue-page';
@@ -82,29 +84,20 @@ let submissionId: string | null = null;
 let accountMember: Member | null = null;
 let activeMaterials: Material[] = MATERIALS;
 let globalFilamentTouched = false;
-
-function isLoopbackHost(host: string): boolean {
-  return host === 'localhost' || host === '127.0.0.1';
-}
+let submitPagehideBound = false;
 
 export function resolveSubmitApiBase(
   configured: string | undefined,
   hostname: string,
-  isDev: boolean,
+  isDev = true,
 ): string {
-  const raw = configured?.trim();
-  if (!raw) {
-    return isDev ? `http://${hostname}:8000` : '';
-  }
-  try {
-    const parsed = new URL(raw);
-    if (isLoopbackHost(parsed.hostname) && isLoopbackHost(hostname)) {
-      parsed.hostname = hostname;
-    }
-    return parsed.toString().replace(/\/$/, '');
-  } catch {
-    return raw.replace(/\/$/, '');
-  }
+  if (!configured?.trim() && !isDev) return '';
+  return resolveApiBase(configured, hostname);
+}
+
+function getSubmitApiBase(): string {
+  const hostname = typeof window !== 'undefined' ? window.location.hostname : 'localhost';
+  return resolveApiBase(getConfiguredApiBase(), hostname);
 }
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string): T => {
@@ -113,7 +106,6 @@ const $ = <T extends HTMLElement = HTMLElement>(id: string): T => {
   if (!found) throw new Error(`Missing element ${selector}`);
   return found;
 };
-const esc = (value: string) => value.replace(/[&<>"']/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]!));
 
 function activeEntry(): FileEntry | null {
   return state.files[state.activeIndex] ?? state.files[0] ?? null;
@@ -512,7 +504,8 @@ function rememberSubmittedPrint(id: string): void {
     cubby: '',
     submittedAt: Date.now(),
   };
-  saveMyPrints([...loadMyPrints().filter((item) => item.ref !== id), print]);
+  const memberId = accountMember?.id ?? null;
+  saveMyPrints([...loadMyPrints(memberId).filter((item) => item.ref !== id), print], memberId);
 }
 
 function renderReceipt(id: string) {
@@ -672,15 +665,15 @@ function submissionForm(id: string): FormData {
 
 function startSubmit() {
   if (state.busy) return;
-  const api = resolveSubmitApiBase(
-    import.meta.env.PUBLIC_PRINT_API_URL,
-    window.location.hostname,
-    import.meta.env.DEV,
-  );
+  const api = getSubmitApiBase();
   const id = submissionId ??= crypto.randomUUID();
   const request = new XMLHttpRequest();
   request.open('POST', `${api}/api/prints`);
   request.withCredentials = true;
+  const csrf = readCookie('printhive_csrf');
+  if (csrf) {
+    request.setRequestHeader('X-CSRF-Token', csrf);
+  }
   request.responseType = 'json';
   activeUpload = request;
   state.busy = true;
@@ -721,7 +714,7 @@ function startSubmit() {
       pushPreview();
       return;
     }
-    complete(typeof receipt?.detail === 'string' ? receipt.detail : 'Unable to save your print request. Try again.');
+    complete(extractErrorMessage(receipt, 'Unable to save your print request. Try again.'));
   };
   request.onerror = () => complete('The print server could not confirm this request. Try again.');
   request.onabort = () => complete('Upload stopped. Submit again to confirm whether the request was saved.');
@@ -813,6 +806,13 @@ export function initSubmitFlow() {
       pushPreview();
     },
   });
+
+  if (!submitPagehideBound) {
+    submitPagehideBound = true;
+    window.addEventListener('pagehide', (event) => {
+      if (!event.persisted) preview?.dispose();
+    });
+  }
 
   // file intake
   fileInput.addEventListener('change', () => {
@@ -974,11 +974,7 @@ export function initSubmitFlow() {
   updateDropZone();
   pushPreview();
 
-  const apiBase = resolveSubmitApiBase(
-    import.meta.env.PUBLIC_PRINT_API_URL,
-    window.location.hostname,
-    import.meta.env.DEV,
-  );
+  const apiBase = getSubmitApiBase();
   void fetch(`${apiBase}/api/materials`, { cache: 'no-store' })
     .then((res) => (res.ok ? res.json() : null))
     .then((data) => {

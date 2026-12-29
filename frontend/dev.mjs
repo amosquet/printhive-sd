@@ -1,8 +1,24 @@
+import { existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 const backendEnv = { ...process.env };
 if (backendEnv.TURSO_DATABASE_URL?.startsWith('file:.')) {
   backendEnv.TURSO_DATABASE_URL = `file:${fileURLToPath(new URL(backendEnv.TURSO_DATABASE_URL.slice(5), import.meta.url))}`;
+}
+
+// Fresh checkouts have no downloaded preview engine; fetch it before Astro
+// starts so `bun dev` works without a prior `bun run build`.
+const frontendDir = fileURLToPath(new URL('./', import.meta.url));
+const previewManifest = fileURLToPath(new URL('./public/preview-engine/manifest.json', import.meta.url));
+if (!existsSync(previewManifest)) {
+  const runtime = Bun.spawnSync(['bun', 'run', 'preview:runtime'], {
+    cwd: frontendDir,
+    stdout: 'inherit',
+    stderr: 'inherit',
+  });
+  if (runtime.exitCode !== 0) {
+    console.error('preview:runtime failed; continuing without preview engine assets.');
+  }
 }
 
 const backend = Bun.spawn(

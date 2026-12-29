@@ -152,3 +152,31 @@ def test_upload_saves_parts_and_retry_returns_same_id(turso_local_db, member_sig
                 b"OBJ fixture",
             ),
         ]
+
+
+def test_health_endpoint_and_prints_csrf_and_pre_form_auth(turso_local_db, member_sign_in):
+    with TestClient(create_app()) as client:
+        health = client.get("/health")
+        assert health.status_code == 200
+        assert health.json() == {"status": "ok"}
+
+        # Unauthenticated request without Content-Length or multipart still gets 401 before form parsing.
+        anon = client.post("/api/prints", content=b"not-multipart")
+        assert anon.status_code == 401
+
+        member_sign_in(turso_local_db, client)
+        # Missing CSRF header is rejected with 403.
+        no_csrf = client.post(
+            "/api/prints",
+            headers={"X-CSRF-Token": ""},
+            content=b"not-multipart",
+        )
+        assert no_csrf.status_code == 403
+
+        # Untrusted Origin header is rejected with 403.
+        bad_origin = client.post(
+            "/api/prints",
+            headers={"Origin": "https://evil.example"},
+            content=b"not-multipart",
+        )
+        assert bad_origin.status_code == 403

@@ -15,6 +15,7 @@ from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -29,7 +30,15 @@ from .db import get_database_config, open_db
 from .member_auth import get_current_member
 from .member_auth import router as auth_router
 from .my_prints_api import router as my_prints_router
-from .operator_api import SESSION_COOKIE, seed_operator_defaults
+from .operator_api import (
+    CSRF_COOKIE,
+    SESSION_COOKIE,
+    check_rate_limit,
+    parse_rate_limit,
+    seed_operator_defaults,
+    verify_csrf_double_submit,
+    verify_origin,
+)
 from .operator_api import router as operator_router
 from .operator_approvals import router as operator_approvals_router
 from .operator_settings import router as settings_router
@@ -221,8 +230,35 @@ def create_app() -> FastAPI:
     app.include_router(settings_router)
     app.include_router(my_prints_router)
 
+    @app.exception_handler(libsql.Error)
+    async def handle_libsql_error(_request: Request, exc: libsql.Error) -> JSONResponse:
+        LOG.error("Unhandled database error (%s)", type(exc).__name__)
+        return JSONResponse(
+            status_code=503,
+            content={"detail": "The database is temporarily unavailable."},
+        )
+
+    @app.get("/health")
+    def health() -> dict[str, str]:
+        return {"status": "ok"}
+
     @app.post("/api/prints", response_model=Receipt, status_code=201)
     async def submit_print(request: Request) -> Receipt:
+        rate_limit = parse_rate_limit("RATE_LIMIT_PRINTS_PER_MIN", 60)
+        check_rate_limit(request, "prints", rate_limit)
+
+        member = await run_in_threadpool(
+            get_current_member, request, request.cookies.get(SESSION_COOKIE)
+        )
+        if member is None:
+            raise HTTPException(401, "Sign in to submit a print.")
+        verify_origin(request)
+        verify_csrf_double_submit(
+            request.headers.get("x-csrf-token"),
+            request.cookies.get(CSRF_COOKIE),
+            member.get("csrf_hash"),
+        )
+
         length = request.headers.get("content-length", "")
         if not length.isascii() or not length.isdecimal() or len(length) > 12:
             raise HTTPException(
@@ -253,11 +289,6 @@ def create_app() -> FastAPI:
                 raise HTTPException(
                     422, "Check your Purdue email, print title, and part settings."
                 ) from None
-            member = await run_in_threadpool(
-                get_current_member, request, request.cookies.get(SESSION_COOKIE)
-            )
-            if member is None:
-                raise HTTPException(401, "Sign in to submit a print.")
             resolved_email = (
                 (member.get("email") or "").strip().lower()
                 or (details.email or "").strip().lower()
