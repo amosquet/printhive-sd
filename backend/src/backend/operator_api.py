@@ -10,8 +10,12 @@ import logging
 import os
 import re
 import secrets
+import threading
+import time
+from collections import deque
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any, Literal
+from urllib.parse import urlparse
 from uuid import UUID, uuid4
 
 from fastapi import (
@@ -32,6 +36,113 @@ SESSION_COOKIE = "printhive_operator"
 CSRF_COOKIE = "printhive_csrf"
 SESSION_HOURS = 8
 LOG = logging.getLogger(__name__)
+
+_RATE_LIMIT_LOCK = threading.Lock()
+_RATE_LIMIT_BUCKETS: dict[str, deque[float]] = {}
+
+
+def parse_rate_limit(env_var: str, default: int) -> int:
+    """Parse an integer rate-limit env var, falling back to ``default`` if blank or invalid."""
+    raw = (os.environ.get(env_var) or "").strip()
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        return default
+
+
+def clear_rate_limits() -> None:
+    """Reset in-memory rate-limit counters (used in tests)."""
+    with _RATE_LIMIT_LOCK:
+        _RATE_LIMIT_BUCKETS.clear()
+
+
+def check_rate_limit(
+    request: Request,
+    bucket: str,
+    limit: int,
+    window_seconds: float = 60.0,
+) -> None:
+    """Apply a lightweight per-IP sliding-window rate limit."""
+    if limit <= 0:
+        return
+    client_ip = request.client.host if request.client else "unknown"
+    key = f"{bucket}:{client_ip}"
+    now = time.monotonic()
+    cutoff = now - window_seconds
+    with _RATE_LIMIT_LOCK:
+        stale_keys: list[str] = []
+        for existing_key, existing_entries in _RATE_LIMIT_BUCKETS.items():
+            while existing_entries and existing_entries[0] <= cutoff:
+                existing_entries.popleft()
+            if not existing_entries:
+                stale_keys.append(existing_key)
+        for stale_key in stale_keys:
+            del _RATE_LIMIT_BUCKETS[stale_key]
+        entries = _RATE_LIMIT_BUCKETS.get(key)
+        if entries is not None and len(entries) >= limit:
+            raise HTTPException(
+                429,
+                "Too many requests. Please wait a moment and try again.",
+                headers={"Retry-After": str(max(1, int(window_seconds)))},
+            )
+        if entries is None:
+            entries = deque()
+            _RATE_LIMIT_BUCKETS[key] = entries
+        entries.append(now)
+
+
+def cookie_secure(request: Request | None = None) -> bool:
+    """Default Secure cookies to True unless explicitly disabled or local HTTP."""
+    configured = os.environ.get("COOKIE_SECURE")
+    if configured is not None and configured.strip() != "":
+        return configured.strip() == "1"
+    if request is not None:
+        scheme = request.url.scheme.lower()
+        if scheme == "https":
+            return True
+        host = (request.url.hostname or "").lower()
+        if scheme == "http" and host in {"localhost", "127.0.0.1", "::1", "testserver"}:
+            return False
+    app_origin = (os.environ.get("APP_ORIGIN") or "").strip()
+    if app_origin:
+        parsed = urlparse(app_origin)
+        if parsed.scheme.lower() == "http" and (parsed.hostname or "").lower() in {
+            "localhost",
+            "127.0.0.1",
+            "::1",
+            "testserver",
+        }:
+            return False
+    return True
+
+
+def verify_origin(request: Request) -> None:
+    """Reject cross-origin requests when Origin header is present and untrusted."""
+    origin = request.headers.get("origin")
+    allowed = getattr(request.app.state, "frontend_origins", ())
+    if origin and allowed and origin not in allowed:
+        raise HTTPException(403, "Untrusted request origin.")
+
+
+def verify_csrf_double_submit(
+    csrf_header: str | None,
+    csrf_cookie: str | None,
+    expected_csrf_hash: str | None,
+) -> None:
+    """Validate double-submit CSRF cookie/header against the stored session hash."""
+    if (
+        not csrf_header
+        or not csrf_cookie
+        or not hmac.compare_digest(csrf_header, csrf_cookie)
+    ):
+        raise HTTPException(403, "CSRF validation failed.")
+    if not expected_csrf_hash or not hmac.compare_digest(
+        _digest_hex(csrf_header), expected_csrf_hash
+    ):
+        raise HTTPException(403, "CSRF validation failed.")
+
 
 PRINTER_SEEDS: tuple[tuple[Any, ...], ...] = ()
 
@@ -375,6 +486,9 @@ def mutation_operator(
 def login(
     payload: LoginRequest, request: Request, response: Response
 ) -> dict[str, Any]:
+    verify_origin(request)
+    rate_limit = parse_rate_limit("RATE_LIMIT_OPERATOR_LOGIN_PER_MIN", 20)
+    check_rate_limit(request, "operator_login", rate_limit)
     db_url, auth_token = _database_config(request)
     with open_db(db_url, auth_token=auth_token) as db:
         operator = _dict_one(
@@ -413,7 +527,7 @@ def login(
                 _utc_iso(now),
             ),
         )
-    secure = os.environ.get("COOKIE_SECURE", "0") == "1"
+    secure = cookie_secure(request)
     response.set_cookie(
         SESSION_COOKIE,
         token,
@@ -477,10 +591,12 @@ def logout(
     response.delete_cookie(CSRF_COOKIE, path="/")
 
 
-def _printer_rows(db) -> list[dict[str, Any]]:
+def _printer_rows(db, printer_id: str | None = None) -> list[dict[str, Any]]:
+    where_sql = "WHERE printers.id = ?" if printer_id is not None else ""
+    params: tuple[Any, ...] = (printer_id,) if printer_id is not None else ()
     rows = _dicts(
         db.execute(
-            """SELECT printers.id,
+            f"""SELECT printers.id,
                       printers.name AS display_name,
                       printers.model_key,
                       printers.manufacturer,
@@ -521,7 +637,9 @@ def _printer_rows(db) -> list[dict[str, Any]]:
                         ORDER BY lb.finished_at DESC LIMIT 1) AS last_job_finished_at
                FROM printers
                LEFT JOIN printer_connections pc ON pc.printer_id = printers.id
-               ORDER BY printers.name"""
+               {where_sql}
+               ORDER BY printers.name""",
+            params,
         )
     )
     from .printers import redact_url_credentials
@@ -773,10 +891,8 @@ def create_printer(
             LOG.debug("initial refresh failed for %s", printer_id, exc_info=True)
 
     with open_db(db_url, auth_token=auth_token) as db:
-        printer = next(
-            (row for row in _printer_rows(db) if row["id"] == printer_id),
-            None,
-        )
+        rows = _printer_rows(db, printer_id)
+        printer = rows[0] if rows else None
     return {"printer": printer}
 
 
@@ -791,6 +907,7 @@ def update_printer(
     from .printers import (
         PrinterConfigError,
         PrinterConnectionSpec,
+        redact_url_credentials,
         validate_camera_url,
     )
 
@@ -858,6 +975,13 @@ def update_printer(
             else existing["loaded_color"]
         )
         next_camera = camera_url if update_camera else existing["camera_stream_url"]
+        if (
+            update_camera
+            and existing["camera_stream_url"]
+            and next_camera is not None
+            and next_camera == redact_url_credentials(existing["camera_stream_url"])
+        ):
+            next_camera = existing["camera_stream_url"]
 
         db.execute(
             """UPDATE printers
@@ -911,10 +1035,8 @@ def update_printer(
             LOG.debug("post-edit refresh failed for %s", printer_id, exc_info=True)
 
     with open_db(db_url, auth_token=auth_token) as db:
-        updated = next(
-            (row for row in _printer_rows(db) if row["id"] == printer_id),
-            None,
-        )
+        rows = _printer_rows(db, printer_id)
+        updated = rows[0] if rows else None
     return {"printer": updated}
 
 
@@ -1259,11 +1381,21 @@ def complete_clearance(
     with open_db(db_url, auth_token=auth_token) as db:
         duplicate = _dict_one(
             db.execute(
-                "SELECT response FROM operator_actions WHERE idempotency_key = ?",
+                """SELECT action_type, entity_id, response
+                   FROM operator_actions
+                   WHERE idempotency_key = ?""",
                 (payload.idempotency_key,),
             )
         )
         if duplicate:
+            if (
+                duplicate["action_type"] != "complete_clearance"
+                or duplicate["entity_id"] != batch_id
+            ):
+                raise HTTPException(
+                    409,
+                    "This idempotency key was already used for a different action.",
+                )
             return {
                 **_json_load(duplicate["response"], {}),
                 "idempotent_replay": True,
@@ -1304,6 +1436,7 @@ def complete_clearance(
         for item in parts:
             items_by_part.setdefault(str(item["part_id"]), []).append(item)
 
+        notifications_queued = 0
         for part_id_str, part_items in items_by_part.items():
             total_copies = max(1, int(part_items[0].get("copies") or 1))
             all_item_rows = db.execute(
@@ -1374,18 +1507,20 @@ def complete_clearance(
                        WHERE id = ?""",
                     (state, new_cubby, requeue_failures, now_iso, part_id_str),
                 )
-            db.execute(
-                """INSERT INTO notification_outbox
-                       (id, part_id, event_type, payload, created_at)
-                   VALUES (?, ?, ?, ?, ?)""",
-                (
-                    str(uuid4()),
-                    part_id_str,
-                    "ready_for_pickup" if state == "ready_for_pickup" else state,
-                    json.dumps({"cubby": new_cubby, "reason": failure_note}),
-                    now_iso,
-                ),
-            )
+            if state in ("ready_for_pickup", "needs_student_action", "requeued"):
+                db.execute(
+                    """INSERT INTO notification_outbox
+                           (id, part_id, event_type, payload, created_at)
+                       VALUES (?, ?, ?, ?, ?)""",
+                    (
+                        str(uuid4()),
+                        part_id_str,
+                        state,
+                        json.dumps({"cubby": new_cubby, "reason": failure_note}),
+                        now_iso,
+                    ),
+                )
+                notifications_queued += 1
         for sub_id in sorted({str(part["submission_id"]) for part in parts}):
             _sync_submission_status(db, sub_id, now_iso)
 
@@ -1413,21 +1548,32 @@ def complete_clearance(
 
         command = None
         next_plate = None
+        has_staff_shifts = False
+        remaining = 0.0
         if payload.printer_action == "start_next":
-            shift = _dict_one(
-                db.execute(
-                    """SELECT ends_at
-                       FROM staff_shifts
-                       WHERE starts_at <= ? AND ends_at > ?
-                       ORDER BY ends_at DESC
-                       LIMIT 1""",
-                    (now_iso, now_iso),
-                )
+            from .priority_scheduling import StaffShift, remaining_staffed_seconds
+
+            shift_rows = _dicts(
+                db.execute("SELECT starts_at, ends_at FROM staff_shifts")
             )
-            if shift:
-                remaining = (
-                    datetime.fromisoformat(shift["ends_at"]).astimezone(UTC) - now_dt
-                ).total_seconds()
+            has_staff_shifts = bool(shift_rows)
+            shifts: list[StaffShift] = []
+            for row in shift_rows:
+                try:
+                    raw_start = datetime.fromisoformat(str(row["starts_at"]))
+                    raw_end = datetime.fromisoformat(str(row["ends_at"]))
+                    if raw_start.tzinfo is None or raw_start.utcoffset() is None:
+                        raw_start = raw_start.replace(tzinfo=UTC)
+                    if raw_end.tzinfo is None or raw_end.utcoffset() is None:
+                        raw_end = raw_end.replace(tzinfo=UTC)
+                    start_dt = raw_start.astimezone(UTC)
+                    end_dt = raw_end.astimezone(UTC)
+                    if end_dt > start_dt:
+                        shifts.append(StaffShift(start=start_dt, end=end_dt))
+                except (ValueError, TypeError):
+                    continue
+            remaining = remaining_staffed_seconds(shifts, now_dt)
+            if remaining > 0:
                 next_plate = _dict_one(
                     db.execute(
                         APPROVED_BATCHES_CTE + """SELECT id, title, duration_s, material, color
@@ -1571,7 +1717,7 @@ def complete_clearance(
             ),
             "next_plate": next_plate,
             "command": command,
-            "notifications_queued": len(parts),
+            "notifications_queued": notifications_queued,
         }
         db.execute(
             """INSERT INTO operator_actions
@@ -1589,7 +1735,11 @@ def complete_clearance(
     from .email_service import flush_notification_outbox
 
     background_tasks.add_task(flush_notification_outbox, db_url, auth_token)
-    if payload.printer_action == "start_next" and next_plate is None:
+    if (
+        payload.printer_action == "start_next"
+        and next_plate is None
+        and (not has_staff_shifts or remaining > 0)
+    ):
         background_tasks.add_task(
             dispatch_worker.schedule_and_dispatch_printers,
             db_url,
@@ -1610,30 +1760,41 @@ def completed_prints(
     with open_db(db_url, auth_token=auth_token) as db:
         rows = _dicts(
             db.execute(
-                """SELECT sp.id AS part_id,
-                          s.title,
-                          s.email,
-                          p.name AS printer_name,
-                          pl.finished_at,
-                          pl.cleared_at,
-                          (
-                              SELECT COALESCE(mi.display_name, mi.subject)
-                              FROM member_identities mi
-                              WHERE mi.member_id = pl.cleared_by
-                              ORDER BY mi.provider
-                              LIMIT 1
-                          ) AS cleared_by,
-                          sp.current_cubby_code AS cubby_code,
-                          sp.lifecycle_status,
-                          bi.outcome,
-                          bi.failure_note
-                   FROM print_submission_parts sp
-                   JOIN print_submissions s ON s.id = sp.submission_id
-                   LEFT JOIN dispatch_batch_items bi ON bi.part_id = sp.id
-                   LEFT JOIN dispatch_batches pl ON pl.id = bi.batch_id
-                   LEFT JOIN printers p ON p.id = pl.printer_id
-                   WHERE pl.finished_at >= ?
-                   ORDER BY pl.finished_at DESC, s.created_at DESC""",
+                """WITH ranked AS (
+                       SELECT sp.id AS part_id,
+                              s.title,
+                              s.email,
+                              p.name AS printer_name,
+                              pl.finished_at,
+                              pl.cleared_at,
+                              s.created_at AS submitted_at,
+                              (
+                                  SELECT COALESCE(mi.display_name, mi.subject)
+                                  FROM member_identities mi
+                                  WHERE mi.member_id = pl.cleared_by
+                                  ORDER BY mi.provider
+                                  LIMIT 1
+                              ) AS cleared_by,
+                              COALESCE(dbi.cubby_code, sp.current_cubby_code) AS cubby_code,
+                              sp.lifecycle_status,
+                              dbi.outcome,
+                              dbi.failure_note,
+                              ROW_NUMBER() OVER (
+                                  PARTITION BY sp.id, dbi.copy_index
+                                  ORDER BY pl.finished_at DESC, pl.updated_at DESC
+                              ) AS rn
+                       FROM dispatch_batch_items dbi
+                       JOIN dispatch_batches pl ON pl.id = dbi.batch_id
+                       JOIN print_submission_parts sp ON sp.id = dbi.part_id
+                       JOIN print_submissions s ON s.id = sp.submission_id
+                       LEFT JOIN printers p ON p.id = pl.printer_id
+                       WHERE pl.finished_at >= ?
+                   )
+                   SELECT part_id, title, email, printer_name, finished_at, cleared_at,
+                          cleared_by, cubby_code, lifecycle_status, outcome, failure_note
+                   FROM ranked
+                   WHERE rn = 1
+                   ORDER BY finished_at DESC, submitted_at DESC""",
                 (cutoff,),
             )
         )
@@ -1686,15 +1847,25 @@ def take_offline(
     with open_db(db_url, auth_token=auth_token) as db:
         existing = _dict_one(
             db.execute(
-                "SELECT id, status FROM printer_commands WHERE idempotency_key = ?",
+                """SELECT id, printer_id, command_type, status
+                   FROM printer_commands
+                   WHERE idempotency_key = ?""",
                 (payload.idempotency_key,),
             )
         )
         if existing:
+            if (
+                existing["printer_id"] != printer_id
+                or existing["command_type"] != "offline"
+            ):
+                raise HTTPException(
+                    409,
+                    "This idempotency key was already used for a different printer command.",
+                )
             return {
                 "printer_id": printer_id,
                 "state": "maintenance",
-                "command": existing,
+                "command": {"id": existing["id"], "status": existing["status"]},
             }
         printer = _dict_one(
             db.execute(
@@ -1809,13 +1980,18 @@ def cancel_active_print(
         except PrinterCommandError as exc:
             LOG.warning("Printer %s had no active hardware job during cancel: %s", printer_id, exc)
         except (PrinterAuthError, PrinterConfigError, PrinterUnavailableError) as exc:
-            raise HTTPException(502, f"Could not cancel print on printer: {exc}") from exc
+            LOG.warning("Could not cancel print on printer %s: %s", printer_id, exc)
+            raise HTTPException(
+                502,
+                "Could not cancel print on printer. Check the printer connection and try again.",
+            ) from exc
 
     now_iso = _utc_iso()
     with open_db(db_url, auth_token=auth_token) as db:
         db.execute(
             """UPDATE printers
                SET status = 'available',
+                   bed_clear = 0,
                    held = 0,
                    active_batch_id = NULL,
                    progress_pct = NULL,
@@ -1882,10 +2058,8 @@ def cancel_active_print(
                 now_iso,
             ),
         )
-        updated_printer = next(
-            (row for row in _printer_rows(db) if row["id"] == printer_id),
-            None,
-        )
+        rows = _printer_rows(db, printer_id)
+        updated_printer = rows[0] if rows else None
     from .email_service import flush_notification_outbox
 
     background_tasks.add_task(flush_notification_outbox, db_url, auth_token)
@@ -2006,10 +2180,8 @@ def refresh_printer_endpoint(
         _require_printer(db, printer_id)
     telemetry = refresh_printer(printer_id, db_url, auth_token=auth_token)
     with open_db(db_url, auth_token=auth_token) as db:
-        printer = next(
-            (row for row in _printer_rows(db) if row["id"] == printer_id),
-            None,
-        )
+        rows = _printer_rows(db, printer_id)
+        printer = rows[0] if rows else None
     return {"refreshed": telemetry is not None, "printer": printer}
 
 
@@ -2203,11 +2375,16 @@ def update_telemetry(
     telemetry_color = normalize_filament_name(payload.telemetry.get("loaded_color"))
 
     db_url, auth_token = _database_config(request)
+    now_dt = datetime.now(UTC)
+    now_iso = _utc_iso(now_dt)
     with open_db(db_url, auth_token=auth_token) as db:
-        if not db.execute(
-            "SELECT 1 FROM printers WHERE id = ?", (printer_id,)
-        ).fetchone():
+        printer_row = db.execute(
+            "SELECT active_batch_id, status FROM printers WHERE id = ?",
+            (printer_id,),
+        ).fetchone()
+        if printer_row is None:
             raise HTTPException(404, "Printer not found.")
+        existing_active_batch_id, prev_printer_status = printer_row[0], printer_row[1]
         inserted = db.execute(
             """INSERT INTO edge_events (event_id, printer_id, payload, received_at)
                VALUES (?, ?, ?, ?)
@@ -2226,6 +2403,45 @@ def update_telemetry(
                 "state": payload.state,
                 "idempotent_replay": True,
             }
+
+        effective_batch_id = batch_id if batch_id is not None else existing_active_batch_id
+        effective_state = payload.state
+        active_batch = None
+        if existing_active_batch_id:
+            active_batch = db.execute(
+                """SELECT state, started_at
+                   FROM dispatch_batches
+                   WHERE id = ? AND printer_id = ?""",
+                (existing_active_batch_id, printer_id),
+            ).fetchone()
+        if active_batch is not None and active_batch[0] in ("dispatch_pending", "printing", "awaiting_clearance"):
+            batch_state, started_at = active_batch[0], active_batch[1]
+            # Never clear active_batch_id while a batch is dispatch_pending, printing, or awaiting clearance.
+            if batch_id is None:
+                effective_batch_id = existing_active_batch_id
+            if payload.state == "available":
+                if batch_state == "awaiting_clearance":
+                    effective_state = "finished_needs_clearing"
+                    effective_batch_id = existing_active_batch_id
+                elif batch_state == "dispatch_pending":
+                    effective_state = "dispatch_pending"
+                    effective_batch_id = existing_active_batch_id
+                elif batch_state == "printing":
+                    past_startup = False
+                    if prev_printer_status == "finished_needs_clearing" or not started_at:
+                        past_startup = True
+                    else:
+                        try:
+                            started_dt = datetime.fromisoformat(str(started_at)).astimezone(UTC)
+                            past_startup = (now_dt - started_dt) >= timedelta(seconds=30)
+                        except ValueError:
+                            past_startup = True
+                    if past_startup:
+                        effective_state = "finished_needs_clearing"
+                    else:
+                        effective_state = "printing"
+                    effective_batch_id = existing_active_batch_id
+
         printer = _dict_one(
             db.execute(
                 """UPDATE printers
@@ -2241,7 +2457,7 @@ def update_telemetry(
                        loaded_color = COALESCE(?, loaded_color),
                        last_telemetry_at = ?,
                        bed_clear = CASE
-                           WHEN ? IN ('available', 'held', 'maintenance') THEN 1
+                           WHEN ? = 'finished_needs_clearing' THEN 0
                            ELSE bed_clear
                        END,
                        version = version + 1,
@@ -2249,8 +2465,8 @@ def update_telemetry(
                    WHERE id = ?
                    RETURNING id, status AS state, version""",
                 (
-                    payload.state,
-                    batch_id,
+                    effective_state,
+                    effective_batch_id,
                     json.dumps(payload.telemetry),
                     nozzle_val,
                     bed_val,
@@ -2258,14 +2474,14 @@ def update_telemetry(
                     telemetry_material,
                     telemetry_color,
                     now_iso,
-                    payload.state,
+                    effective_state,
                     now_iso,
                     printer_id,
                 ),
             )
         )
         printing_started = False
-        if batch_id and payload.state == "printing":
+        if effective_batch_id and effective_state == "printing":
             transitioned = db.execute(
                 """UPDATE dispatch_batches
                    SET state = 'printing',
@@ -2276,15 +2492,15 @@ def update_telemetry(
                      AND printer_id = ?
                      AND state IN ('ready', 'claimed', 'dispatch_pending')
                    RETURNING id""",
-                (now_iso, now_iso, batch_id, printer_id),
+                (now_iso, now_iso, effective_batch_id, printer_id),
             ).fetchone()
             if transitioned is not None:
                 from .email_service import enqueue_printing_notifications
 
                 printing_started = (
-                    enqueue_printing_notifications(db, batch_id, now_iso) > 0
+                    enqueue_printing_notifications(db, effective_batch_id, now_iso) > 0
                 )
-        elif batch_id and payload.state == "finished_needs_clearing":
+        elif effective_batch_id and effective_state == "finished_needs_clearing":
             db.execute(
                 """UPDATE dispatch_batches
                    SET state = 'awaiting_clearance',
@@ -2294,7 +2510,7 @@ def update_telemetry(
                    WHERE id = ?
                      AND printer_id = ?
                      AND state IN ('dispatch_pending', 'printing')""",
-                (now_iso, now_iso, batch_id, printer_id),
+                (now_iso, now_iso, effective_batch_id, printer_id),
             )
             db.execute(
                 """UPDATE print_submission_parts
@@ -2305,7 +2521,7 @@ def update_telemetry(
                        SELECT part_id FROM dispatch_batch_items WHERE batch_id = ?
                    )
                      AND lifecycle_status IN ('submitted', 'queued', 'printing')""",
-                (now_iso, batch_id),
+                (now_iso, effective_batch_id),
             )
     if printing_started:
         from .email_service import flush_notification_outbox

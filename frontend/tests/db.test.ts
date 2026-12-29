@@ -435,3 +435,99 @@ describe('Drizzle + Turso schema', () => {
     expect(leftover).toHaveLength(0);
   });
 });
+
+describe('dispatch_batches cleared_by FK and printer command enums', () => {
+  test('sets cleared_by to null when the clearing member is deleted and keeps batch items', async () => {
+    const memberId = crypto.randomUUID();
+    const printerId = 'printer-cleared-by-fk';
+    const submissionId = crypto.randomUUID();
+    const partId = crypto.randomUUID();
+    const batchId = crypto.randomUUID();
+
+    await db.insert(members).values({ id: memberId, contactEmail: 'clearer@purdue.edu' });
+    await db.insert(printers).values({
+      id: printerId,
+      name: 'Cleared By FK',
+      modelKey: 'cleared-by-fk-1',
+      manufacturer: 'Test',
+      bedXMm: 100,
+      bedYMm: 100,
+      bedZMm: 100,
+    });
+    await db.insert(printSubmissions).values({
+      id: submissionId,
+      title: 'Clearance fixture',
+      email: 'student@purdue.edu',
+      requestHash: 'c'.repeat(64),
+    });
+    await db.insert(printSubmissionParts).values({
+      id: partId,
+      submissionId,
+      position: 0,
+      filename: 'fixture.stl',
+      fileSizeBytes: 7,
+      fileSha256: 'd'.repeat(64),
+      model: Buffer.from('solid x'),
+      profile: 'standard',
+      material: 'PLA',
+      color: 'red',
+      supports: 'none',
+      units: 'mm',
+      scalePercent: 100,
+      rotation: [1, 0, 0, 0, 1, 0, 0, 0, 1],
+    });
+    await db.insert(dispatchBatches).values({
+      id: batchId,
+      printerId,
+      printerModelKey: 'cleared-by-fk-1',
+      material: 'PLA',
+      color: 'red',
+      profile: 'standard',
+      state: 'cleared',
+      submittedAt: '2026-12-07T12:00:00.000Z',
+      clearedAt: '2026-12-07T12:30:00.000Z',
+      clearedBy: memberId,
+    });
+    await db.insert(dispatchBatchItems).values({ batchId, partId, copyIndex: 0 });
+
+    await db.delete(members).where(eq(members.id, memberId));
+
+    const [batch] = await db
+      .select()
+      .from(dispatchBatches)
+      .where(eq(dispatchBatches.id, batchId));
+    expect(batch).toBeDefined();
+    expect(batch!.clearedBy).toBeNull();
+    expect(batch!.clearedAt).toBe('2026-12-07T12:30:00.000Z');
+    const items = await db
+      .select()
+      .from(dispatchBatchItems)
+      .where(eq(dispatchBatchItems.batchId, batchId));
+    expect(items).toHaveLength(1);
+  });
+
+  test('accepts sending status and start_next command type on printer commands', async () => {
+    const printerId = 'printer-command-enums';
+    await db.insert(printers).values({
+      id: printerId,
+      name: 'Command Enums',
+      modelKey: 'command-enums-1',
+      manufacturer: 'Test',
+      bedXMm: 100,
+      bedYMm: 100,
+      bedZMm: 100,
+    });
+    const [cmd] = await db
+      .insert(printerCommands)
+      .values({
+        id: crypto.randomUUID(),
+        printerId,
+        commandType: 'start_next',
+        status: 'sending',
+        idempotencyKey: `cmd-enum-${crypto.randomUUID()}`,
+      })
+      .returning();
+    expect(cmd!.commandType).toBe('start_next');
+    expect(cmd!.status).toBe('sending');
+  });
+});

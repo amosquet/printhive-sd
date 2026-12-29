@@ -402,9 +402,9 @@ export const printerCommands = sqliteTable(
       .references(() => printers.id, { onDelete: 'cascade' }),
     batchId: text('batch_id').references(() => dispatchBatches.id, { onDelete: 'set null' }),
     commandType: text('command_type', {
-      enum: ['dispatch', 'hold', 'offline', 'resume'],
+      enum: ['dispatch', 'hold', 'offline', 'resume', 'start', 'start_next', 'cancel', 'pause'],
     }).notNull(),
-    status: text('status', { enum: ['pending', 'acknowledged', 'failed'] })
+    status: text('status', { enum: ['pending', 'sending', 'acknowledged', 'failed'] })
       .notNull()
       .default('pending'),
     idempotencyKey: text('idempotency_key').notNull().unique(),

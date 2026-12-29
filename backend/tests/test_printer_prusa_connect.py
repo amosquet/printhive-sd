@@ -526,3 +526,19 @@ def test_prusa_connect_camera_snapshot_and_json_redirect() -> None:
         _bearer_spec(), transport=httpx.MockTransport(none_handler)
     ) as a:
         assert a.fetch_camera_snapshot() is None
+
+
+def test_prusa_connect_rejects_foreign_origin_token_url() -> None:
+    with pytest.raises(PrinterConfigError):
+        PrusaConnectAdapter.from_spec(
+            _oauth_spec(token_url="https://evil.example/oauth/token")
+        )
+    with pytest.raises(PrinterConfigError):
+        PrusaConnectAdapter.from_spec(
+            _oauth_spec(token_url="//evil.example/oauth/token")
+        )
+    # Same-origin absolute token_url is allowed.
+    with PrusaConnectAdapter.from_spec(
+        _oauth_spec(token_url="https://connect.example.test/oauth/token")
+    ):
+        pass

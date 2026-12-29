@@ -96,6 +96,7 @@ class EdgeTunnelAdapter(BasePrinterAdapter):
     ) -> None:
         self.printer_id = printer_id
         self.provider = provider
+        self._timeout_s = timeout_s
         self._base_url = (base_url if base_url is not None else edge_node_url()).rstrip("/")
         self._token = token if token is not None else edge_relay_token()
         self._client = httpx.Client(
@@ -118,14 +119,16 @@ class EdgeTunnelAdapter(BasePrinterAdapter):
         path: str,
         *,
         json_body: dict[str, Any] | None = None,
+        timeout_s: float | None = None,
     ) -> httpx.Response:
         try:
-            resp = self._client.request(
-                method,
-                path,
-                headers=self._headers(),
-                json=json_body,
-            )
+            kwargs: dict[str, Any] = {
+                "headers": self._headers(),
+                "json": json_body,
+            }
+            if timeout_s is not None:
+                kwargs["timeout"] = timeout_s
+            resp = self._client.request(method, path, **kwargs)
         except httpx.TransportError as exc:
             raise PrinterUnavailableError(f"Edge relay unreachable: {exc}") from exc
 
@@ -195,6 +198,7 @@ class EdgeTunnelAdapter(BasePrinterAdapter):
         self, filename: str, gcode: bytes, *, start_print: bool = False
     ) -> UploadResult:
         gcode_b64 = base64.b64encode(gcode).decode("ascii")
+        upload_timeout = max(120.0, self._timeout_s, len(gcode) / (256 * 1024) + 30.0)
         resp = self._request(
             "POST",
             f"/relay/printers/{self.printer_id}/upload",
@@ -203,6 +207,7 @@ class EdgeTunnelAdapter(BasePrinterAdapter):
                 "gcode_b64": gcode_b64,
                 "start_print": start_print,
             },
+            timeout_s=upload_timeout,
         )
         return UploadResult.from_wire_dict(self._extract_json_dict(resp))
 
@@ -625,7 +630,11 @@ def refresh_all_printers(
             for pid in printer_ids
         }
         for pid, fut in futures.items():
-            results[pid] = bool(fut.result())
+            try:
+                results[pid] = bool(fut.result())
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Printer %s refresh raised unexpectedly: %s", pid, exc)
+                results[pid] = False
     return results
 
 
@@ -665,7 +674,42 @@ def dispatch_pending_commands(
     ftps_transport: BambuFtpsTransport | None = None,
 ) -> list[dict[str, Any]]:
     """Flush pending ``printer_commands`` rows for ``printer_id`` to its adapter."""
+    now_dt = datetime.now(UTC)
+    stale_cutoff_dt = now_dt - timedelta(seconds=300)
     with open_db(db_url, auth_token=auth_token) as db:
+        sending_rows = db.execute(
+            """
+            SELECT id, payload
+            FROM printer_commands
+            WHERE printer_id = ? AND status = 'sending'
+            """,
+            (printer_id,),
+        ).fetchall()
+        stale_ids: list[str] = []
+        for sending_id, sending_raw_payload in sending_rows:
+            sending_payload = _parse_json_dict(sending_raw_payload)
+            started_raw = sending_payload.get("sending_started_at")
+            if not isinstance(started_raw, str) or not started_raw.strip():
+                continue
+            try:
+                started_dt = datetime.fromisoformat(started_raw)
+                if started_dt.tzinfo is None or started_dt.utcoffset() is None:
+                    started_dt = started_dt.replace(tzinfo=UTC)
+                else:
+                    started_dt = started_dt.astimezone(UTC)
+            except ValueError:
+                continue
+            if started_dt < stale_cutoff_dt:
+                stale_ids.append(str(sending_id))
+        for stale_id in stale_ids:
+            db.execute(
+                """
+                UPDATE printer_commands
+                SET status = 'failed'
+                WHERE id = ? AND status = 'sending'
+                """,
+                (stale_id,),
+            )
         rows = db.execute(
             APPROVED_BATCHES_CTE
             + """
@@ -682,16 +726,19 @@ def dispatch_pending_commands(
 
     results: list[dict[str, Any]] = []
     for cmd_id, batch_id, command_type, raw_payload in rows:
+        payload = _parse_json_dict(raw_payload)
+        claim_payload = dict(payload)
+        claim_payload["sending_started_at"] = _utc_iso()
         # Atomically claim the row so concurrent dispatch-pending calls do not
         # send the same command twice.
         with open_db(db_url, auth_token=auth_token) as db:
             claimed = db.execute(
-                "UPDATE printer_commands SET status = 'sending' WHERE id = ? AND status = 'pending'",
-                (cmd_id,),
+                "UPDATE printer_commands SET status = 'sending', payload = ? WHERE id = ? AND status = 'pending'",
+                (json.dumps(claim_payload), cmd_id),
             )
             if claimed.rowcount != 1:
                 continue
-        payload = _parse_json_dict(raw_payload)
+        payload.pop("sending_started_at", None)
         if (
             str(command_type or "").strip().lower() in ("dispatch", "start", "start_next")
             and batch_id

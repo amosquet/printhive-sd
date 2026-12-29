@@ -387,8 +387,13 @@ def test_authenticated_phid_submit_omits_email_and_allows_non_purdue_email(auth_
         member_id = client.get("/api/auth/me").json()["member"]["id"]
 
         request_id = str(uuid4())
+        csrf = client.cookies["printhive_csrf"]
         resp = client.post(
             "/api/prints",
+            headers={
+                "Origin": "http://localhost:4321",
+                "X-CSRF-Token": csrf,
+            },
             data={
                 "submission": json.dumps(
                     {
@@ -410,3 +415,67 @@ def test_authenticated_phid_submit_omits_email_and_allows_non_purdue_email(auth_
             (request_id,),
         ).fetchone()
         assert row == (member_id, "artus@amcloud.dev")
+
+
+def test_id_callback_rejects_inactive_and_preserves_admin_role(auth_env):
+    url, provider_state = auth_env
+    provider_state["roles"] = ["organizer"]
+    provider_state["sub"] = "admin-sub-1"
+    provider_state["email"] = "admin@purdue.edu"
+
+    with TestClient(create_app(), follow_redirects=False) as client:
+        cb1 = _complete_phid_flow(client, next_path="/operators")
+        assert cb1.status_code == 303
+        assert cb1.headers["location"] == "http://localhost:4321/operators"
+
+        # Promote to admin; subsequent login must preserve role='admin'.
+        with open_db(url) as db:
+            db.execute(
+                """UPDATE member_identities
+                   SET role = 'admin'
+                   WHERE provider = 'purduehackers' AND subject = 'admin-sub-1'"""
+            )
+        cb2 = _complete_phid_flow(client, next_path="/operators")
+        assert cb2.status_code == 303
+        with open_db(url) as db:
+            role = db.execute(
+                """SELECT role FROM member_identities
+                   WHERE provider = 'purduehackers' AND subject = 'admin-sub-1'"""
+            ).fetchone()[0]
+            assert role == "admin"
+
+        # Deactivate account; login must be rejected and active must remain 0.
+        with open_db(url) as db:
+            db.execute(
+                """UPDATE member_identities
+                   SET active = 0
+                   WHERE provider = 'purduehackers' AND subject = 'admin-sub-1'"""
+            )
+        cb3 = _complete_phid_flow(client, next_path="/operators")
+        assert cb3.status_code == 303
+        assert "id_error=1" in cb3.headers["location"]
+        with open_db(url) as db:
+            active = db.execute(
+                """SELECT active FROM member_identities
+                   WHERE provider = 'purduehackers' AND subject = 'admin-sub-1'"""
+            ).fetchone()[0]
+            assert active == 0
+
+
+def test_id_callback_rejects_tampered_transaction_cookie(auth_env):
+    with TestClient(create_app(), follow_redirects=False) as client:
+        client.cookies.set(
+            member_auth.TRANSACTION_COOKIE,
+            json.dumps(
+                {
+                    "verifier": "v",
+                    "state": "s",
+                    "nonce": "n",
+                    "next": "/operators",
+                }
+            ),
+            path=member_auth.TRANSACTION_PATH,
+        )
+        cb = client.get("/api/auth/id/callback?code=abc&state=s")
+        assert cb.status_code == 303
+        assert "id_error=1" in cb.headers["location"]

@@ -7,7 +7,7 @@ import binascii
 import time
 from collections.abc import Callable
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 
 import httpx
 
@@ -142,7 +142,27 @@ class PrusaConnectAdapter(BasePrinterAdapter):
         self._auth_type = normalized_auth
 
         self._base_url = validate_http_url(base_url.strip().rstrip("/"), "Prusa Connect base_url")
-        self._token_url = token_url.strip() or _DEFAULT_TOKEN_URL
+        raw_token_url = token_url.strip() or _DEFAULT_TOKEN_URL
+        if raw_token_url.startswith("//"):
+            raise PrinterConfigError(
+                "Prusa Connect token_url must be a relative path or same-origin URL."
+            )
+        parsed_token = urlparse(raw_token_url)
+        if parsed_token.scheme or parsed_token.netloc:
+            validated_token_url = validate_http_url(
+                raw_token_url, "Prusa Connect token_url"
+            )
+            parsed_base = urlparse(self._base_url)
+            if (parsed_token.scheme.lower(), parsed_token.netloc.lower()) != (
+                parsed_base.scheme.lower(),
+                parsed_base.netloc.lower(),
+            ):
+                raise PrinterConfigError(
+                    "Prusa Connect token_url must be same-origin with base_url."
+                )
+            self._token_url = validated_token_url
+        else:
+            self._token_url = raw_token_url
         self._api_prefix = _normalize_api_prefix(api_prefix)
         self._camera_url = camera_url
         self._timeout_s = timeout_s
@@ -448,8 +468,9 @@ class PrusaConnectAdapter(BasePrinterAdapter):
             payload = _parse_json_dict(response, allow_empty=True)
             snap_url = _first_str(payload.get("url"), payload.get("snapshot_url"))
             if snap_url:
+                validated_snap_url = validate_camera_url(snap_url)
                 return fetch_http_snapshot(
-                    snap_url,
+                    validated_snap_url,
                     timeout_s=self._timeout_s,
                     transport=self._transport,
                 )
@@ -467,6 +488,7 @@ class PrusaConnectAdapter(BasePrinterAdapter):
         """Upload a G-code file to Prusa Connect and optionally start printing."""
         safe_name = sanitize_filename(filename)
         encoded_name = quote(safe_name, safe="")
+        upload_timeout = max(120.0, self._timeout_s, len(gcode) / (256 * 1024) + 30.0)
         response = self._request(
             "PUT",
             self._printer_path(f"/files/{encoded_name}"),
@@ -475,6 +497,7 @@ class PrusaConnectAdapter(BasePrinterAdapter):
                 "Content-Type": "application/octet-stream",
                 "Print-After-Upload": "?1" if start_print else "?0",
             },
+            timeout=upload_timeout,
         )
         raw = _parse_json_dict(response, allow_empty=True)
         return UploadResult(remote_path=safe_name, started=start_print, raw=raw)

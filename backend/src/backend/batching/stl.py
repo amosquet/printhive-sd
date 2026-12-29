@@ -7,6 +7,7 @@ models to the slicer. It is intentionally dependency-free.
 
 from __future__ import annotations
 
+import math
 import struct
 from dataclasses import dataclass
 from pathlib import Path
@@ -27,17 +28,21 @@ class Mesh:
     def bounding_box(self) -> BoundingBox:
         if not self.triangles:
             raise ValueError("mesh has no triangles")
-        xs: list[float] = []
-        ys: list[float] = []
-        zs: list[float] = []
+        min_x = min_y = min_z = math.inf
+        max_x = max_y = max_z = -math.inf
         for tri in self.triangles:
             for x, y, z in tri:
-                xs.append(x)
-                ys.append(y)
-                zs.append(z)
+                if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(z)):
+                    raise ValueError("STL contains non-finite vertex coordinates")
+                min_x = min(min_x, x)
+                min_y = min(min_y, y)
+                min_z = min(min_z, z)
+                max_x = max(max_x, x)
+                max_y = max(max_y, y)
+                max_z = max(max_z, z)
         return (
-            (min(xs), min(ys), min(zs)),
-            (max(xs), max(ys), max(zs)),
+            (min_x, min_y, min_z),
+            (max_x, max_y, max_z),
         )
 
     @property

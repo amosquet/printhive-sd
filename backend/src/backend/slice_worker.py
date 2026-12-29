@@ -12,8 +12,9 @@ import inspect
 import json
 import logging
 import math
+import signal
 import struct
-import time
+import threading
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
@@ -204,36 +205,54 @@ def _enqueue_pending_slices(
         )
 
 
-def transform_stl_bytes(
+def _transform_stl_with_dimensions(
     model_bytes: bytes,
     *,
     units: str = "mm",
     scale_percent: float = 100.0,
     mirror: bool = False,
     rotation: list[float] | None = None,
-) -> bytes:
-    """Apply units, scale, mirror, and 3x3 rotation to an STL and ground min_z at 0."""
+) -> tuple[bytes, tuple[float, float, float]]:
+    """Apply units, scale, mirror, and 3x3 rotation; return binary STL and (dx, dy, dz)."""
     unit_scale = {"mm": 1.0, "m": 1000.0, "in": 25.4}.get(units, 1.0)
     scale = unit_scale * (float(scale_percent) / 100.0)
     rot = rotation if rotation and len(rotation) == 9 else IDENTITY
+    if not math.isfinite(scale) or not all(math.isfinite(float(r)) for r in rot):
+        raise ValueError("STL transform parameters must be finite")
 
     with TemporaryDirectory(prefix="printhive-stl-xf-") as tmpdir:
         src = Path(tmpdir) / "in.stl"
         src.write_bytes(model_bytes)
         mesh = load_stl(src)
 
-    transformed: list[tuple[tuple[float, float, float], tuple[float, float, float], tuple[float, float, float]]] = []
-    min_z = math.inf
+    transformed: list[
+        tuple[
+            tuple[float, float, float],
+            tuple[float, float, float],
+            tuple[float, float, float],
+        ]
+    ] = []
+    min_x = min_y = min_z = math.inf
+    max_x = max_y = max_z = -math.inf
     for tri in mesh.triangles:
         pts: list[tuple[float, float, float]] = []
         for vx, vy, vz in tri:
+            if not (math.isfinite(vx) and math.isfinite(vy) and math.isfinite(vz)):
+                raise ValueError("STL contains non-finite vertex coordinates")
             sx = vx * scale * (-1.0 if mirror else 1.0)
             sy = vy * scale
             sz = vz * scale
             rx = rot[0] * sx + rot[1] * sy + rot[2] * sz
             ry = rot[3] * sx + rot[4] * sy + rot[5] * sz
             rz = rot[6] * sx + rot[7] * sy + rot[8] * sz
+            if not (math.isfinite(rx) and math.isfinite(ry) and math.isfinite(rz)):
+                raise ValueError("STL contains non-finite vertex coordinates")
+            min_x = min(min_x, rx)
+            min_y = min(min_y, ry)
             min_z = min(min_z, rz)
+            max_x = max(max_x, rx)
+            max_y = max(max_y, ry)
+            max_z = max(max_z, rz)
             pts.append((rx, ry, rz))
         if mirror:
             transformed.append((pts[0], pts[2], pts[1]))
@@ -256,7 +275,27 @@ def transform_stl_bytes(
         if norm_len > 0:
             nx, ny, nz = nx / norm_len, ny / norm_len, nz / norm_len
         chunks.append(struct.pack("<12fH", nx, ny, nz, *q0, *q1, *q2, 0))
-    return b"".join(chunks)
+    dimensions = (max_x - min_x, max_y - min_y, max_z - min_z)
+    return b"".join(chunks), dimensions
+
+
+def transform_stl_bytes(
+    model_bytes: bytes,
+    *,
+    units: str = "mm",
+    scale_percent: float = 100.0,
+    mirror: bool = False,
+    rotation: list[float] | None = None,
+) -> bytes:
+    """Apply units, scale, mirror, and 3x3 rotation to an STL and ground min_z at 0."""
+    xf_bytes, _dimensions = _transform_stl_with_dimensions(
+        model_bytes,
+        units=units,
+        scale_percent=scale_percent,
+        mirror=mirror,
+        rotation=rotation,
+    )
+    return xf_bytes
 
 
 def slice_part_for_printer(
@@ -303,7 +342,7 @@ def slice_part_for_printer(
         if isinstance(rotation_raw, str)
         else (rotation_raw or IDENTITY)
     )
-    xf_bytes = transform_stl_bytes(
+    xf_bytes, dimensions = _transform_stl_with_dimensions(
         bytes(model_blob),
         units=str(units or "mm"),
         scale_percent=float(scale_percent or 100.0),
@@ -315,8 +354,6 @@ def slice_part_for_printer(
         workdir = Path(directory)
         stl_path = workdir / "model.stl"
         stl_path.write_bytes(xf_bytes)
-        mesh = load_stl(stl_path)
-        dimensions = mesh.dimensions
         if not all(math.isfinite(val) and val > 0 for val in dimensions):
             raise UnsupportedJob("STL must have finite, positive dimensions")
         plate = PRINTER_PLATES[printer]
@@ -393,7 +430,8 @@ def slice_part_for_printer(
                            lease_until = NULL,
                            error = NULL,
                            updated_at = ?
-                       WHERE id = ? AND claim_token = ?""",
+                       WHERE id = ? AND status = 'processing' AND claim_token = ?
+                         AND lease_until > ?""",
                     (
                         gcode,
                         gcode_sha,
@@ -407,6 +445,7 @@ def slice_part_for_printer(
                         now_iso,
                         existing[0],
                         claim_token,
+                        now_iso,
                     ),
                 )
                 if cur.rowcount != 1:
@@ -424,6 +463,8 @@ def slice_part_for_printer(
                            footprint_max_x = ?,
                            footprint_max_y = ?,
                            layer_count = ?,
+                           claim_token = NULL,
+                           lease_until = NULL,
                            error = NULL,
                            updated_at = ?
                        WHERE id = ?""",
@@ -505,10 +546,13 @@ def process_one(
     now_iso = _utc_iso(now_dt)
     lease_iso = _utc_iso(now_dt + timedelta(seconds=lease_seconds))
 
+    approval_clause = (
+        "AND s.approval_status = 'approved'" if require_approval else ""
+    )
     with open_db(database_url, auth_token=auth_token) as db:
         _enqueue_pending_slices(db, printer, now_iso, require_approval=require_approval)
         claimed = db.execute(
-            """UPDATE part_slices
+            f"""UPDATE part_slices
                SET status = 'processing',
                    claim_token = ?,
                    lease_until = ?,
@@ -530,6 +574,8 @@ def process_one(
                    JOIN print_submission_parts p ON p.id = ps.part_id
                    JOIN print_submissions s ON s.id = p.submission_id
                    WHERE ps.printer_model_key = ?
+                     AND s.approval_status != 'rejected'
+                     {approval_clause}
                      AND (
                          ps.status = 'pending'
                          OR (ps.status = 'processing' AND ps.lease_until < ?)
@@ -757,7 +803,7 @@ def eligibility(
     printer = _printer(printer)
     with open_db(database_url, auth_token=auth_token) as db:
         rows = db.execute(
-            """SELECT s.id, s.created_at, ps.duration_s * p.copies
+            """SELECT s.id, s.created_at, s.priority, ps.duration_s * p.copies
                FROM part_slices ps
                JOIN print_submission_parts p ON p.id = ps.part_id
                JOIN print_submissions s ON s.id = p.submission_id
@@ -772,8 +818,13 @@ def eligibility(
             (printer,),
         ).fetchall()
     jobs = (
-        QueuedJob(str(job_id), datetime.fromisoformat(created), 0, duration)
-        for job_id, created, duration in rows
+        QueuedJob(
+            str(job_id),
+            datetime.fromisoformat(created),
+            float(priority or 0.0),
+            duration,
+        )
+        for job_id, created, priority, duration in rows
     )
     return eligible_jobs(jobs, shifts, now=now, policy=policy)
 
@@ -850,25 +901,61 @@ def main(argv: list[str] | None = None) -> None:
     if not find_orca_slicer():
         parser.error("Orca Slicer CLI not found; set PRINTHIVE_ORCA_SLICER")
     logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
-    while True:
-        if args.require_approval or args.apply_transforms:
-            job_id = process_one(
-                database_url,
-                printer,
-                auth_token=auth_token,
-                require_approval=args.require_approval,
-                apply_transforms=args.apply_transforms,
-            )
-        else:
-            job_id = process_one(
-                database_url,
-                printer,
-                auth_token=auth_token,
-            )
-        if args.once:
-            return
-        if job_id is None:
-            time.sleep(args.poll_seconds)
+    stop_event = threading.Event()
+    prev_handlers: dict[int, Any] = {}
+
+    def _handle_stop(signum: int, _frame: Any) -> None:
+        LOG.info("Received signal %s; shutting down slice worker cleanly", signum)
+        stop_event.set()
+
+    if not args.once:
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            try:
+                prev_handlers[sig] = signal.signal(sig, _handle_stop)
+            except (ValueError, OSError):
+                pass
+
+    backoff = 0.0
+    max_backoff = max(60.0, args.poll_seconds)
+    try:
+        while not stop_event.is_set():
+            try:
+                if args.require_approval or args.apply_transforms:
+                    job_id = process_one(
+                        database_url,
+                        printer,
+                        auth_token=auth_token,
+                        require_approval=args.require_approval,
+                        apply_transforms=args.apply_transforms,
+                    )
+                else:
+                    job_id = process_one(
+                        database_url,
+                        printer,
+                        auth_token=auth_token,
+                    )
+                backoff = 0.0
+            except Exception:
+                LOG.exception("Slice worker iteration failed")
+                if args.once:
+                    raise
+                backoff = (
+                    min(max_backoff, max(args.poll_seconds, backoff * 2.0))
+                    if backoff > 0
+                    else args.poll_seconds
+                )
+                stop_event.wait(backoff)
+                continue
+            if args.once:
+                return
+            if job_id is None:
+                stop_event.wait(args.poll_seconds)
+    finally:
+        for sig, handler in prev_handlers.items():
+            try:
+                signal.signal(sig, handler)
+            except (ValueError, OSError):
+                pass
 
 
 if __name__ == "__main__":

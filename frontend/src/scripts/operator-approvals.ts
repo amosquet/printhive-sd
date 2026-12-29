@@ -1,9 +1,10 @@
+import { escapeHtml } from "./html";
 import { api, apiModelBlob, formatTime } from "./operator-api";
-import { escapeHtml } from "./operator-ui";
 import { PrintPreview } from "./print-preview";
 import {
   PROFILES,
   RANDOM_COLOR,
+  UNIT_SCALES,
   applySwatchAppearance,
   formatColorLabel,
   isRandomColor,
@@ -86,6 +87,9 @@ interface PartDraft {
   copies: number;
 }
 
+let activeApprovalsPreview: PrintPreview | null = null;
+let approvalsPagehideBound = false;
+
 export async function initApprovalsPage() {
   let currentFilter: "pending" | "approved" | "rejected" = "pending";
   let submissions: ApprovalSubmission[] = [];
@@ -97,6 +101,16 @@ export async function initApprovalsPage() {
   const fileCache = new Map<string, File>();
   let preview: PrintPreview | null = null;
   let busy = false;
+
+  if (!approvalsPagehideBound) {
+    approvalsPagehideBound = true;
+    window.addEventListener("pagehide", (event) => {
+      if (!event.persisted) {
+        activeApprovalsPreview?.dispose();
+        activeApprovalsPreview = null;
+      }
+    });
+  }
 
   const listEl = document.querySelector<HTMLElement>("#approvals-list")!;
   const emptyEl = document.querySelector<HTMLElement>("#screening-empty")!;
@@ -121,6 +135,14 @@ export async function initApprovalsPage() {
   const rejectError = document.querySelector<HTMLElement>("#reject-error")!;
   const dispatchBox = document.querySelector<HTMLElement>("#dispatch-box")!;
   const dispatchWatchLink = document.querySelector<HTMLAnchorElement>("#dispatch-watch-link")!;
+
+  modProfile.innerHTML = "";
+  for (const profile of PROFILES) {
+    const opt = document.createElement("option");
+    opt.value = profile.id;
+    opt.textContent = `${profile.name} (${profile.layerHeight} mm)`;
+    modProfile.appendChild(opt);
+  }
 
   function activeSubmission(): ApprovalSubmission | null {
     return submissions.find((s) => s.id === selectedId) ?? null;
@@ -284,7 +306,7 @@ export async function initApprovalsPage() {
       file,
       rotation: draft.rotation,
       mirror: draft.mirror,
-      scale: draft.scale_percent / 100,
+      scale: ((UNIT_SCALES[draft.units] ?? 1) * draft.scale_percent) / 100,
       color: hex,
       colorName: draft.color,
       copies: draft.copies,
@@ -295,7 +317,8 @@ export async function initApprovalsPage() {
       supports: draft.supports,
       supportAngle: draft.support_angle ?? undefined,
       settingsValid: true,
-      disabled: readOnly,
+      readOnly,
+      disabled: false,
       retainedFiles: file ? [file] : [],
     });
     updateSummaryCard(part, draft);
@@ -329,6 +352,7 @@ export async function initApprovalsPage() {
         updateSummaryCard(part, draft);
       },
     });
+    activeApprovalsPreview = preview;
     return preview;
   }
 
@@ -487,9 +511,27 @@ export async function initApprovalsPage() {
     });
   }
 
-  async function refreshList() {
+  function syncFilterTabs() {
+    document.querySelectorAll<HTMLButtonElement>(".filter-tab").forEach((t) => {
+      const active = t.dataset.filter === currentFilter;
+      t.classList.toggle("active", active);
+      t.setAttribute("aria-pressed", active ? "true" : "false");
+    });
+  }
+
+  async function refreshList(
+    allowDeepLinkLookup = false,
+    pinnedSubmission?: ApprovalSubmission,
+  ) {
     const data = await api(`/api/operator/approvals?status=${currentFilter}`);
     submissions = data.submissions ?? [];
+    if (
+      pinnedSubmission &&
+      pinnedSubmission.approval_status === currentFilter &&
+      !submissions.some((s) => s.id === pinnedSubmission.id)
+    ) {
+      submissions = [pinnedSubmission, ...submissions];
+    }
     for (const sub of submissions) {
       if (sub.approval_status === "approved") {
         noteDrafts.delete(sub.id);
@@ -501,6 +543,27 @@ export async function initApprovalsPage() {
     document.querySelector<HTMLElement>("#count-pending")!.textContent = String(counts.pending ?? 0);
     document.querySelector<HTMLElement>("#count-approved")!.textContent = String(counts.approved ?? 0);
     document.querySelector<HTMLElement>("#count-rejected")!.textContent = String(counts.rejected ?? 0);
+
+    if (allowDeepLinkLookup && selectedId && !submissions.some((s) => s.id === selectedId)) {
+      try {
+        const detail = await api(`/api/operator/approvals/${encodeURIComponent(selectedId)}`);
+        const fetched = detail?.submission as ApprovalSubmission | undefined;
+        const status = fetched?.approval_status;
+        if (fetched && (status === "pending" || status === "approved" || status === "rejected")) {
+          if (status !== currentFilter) {
+            currentFilter = status;
+            syncFilterTabs();
+            await refreshList(false, fetched);
+            return;
+          }
+          if (!submissions.some((s) => s.id === fetched.id)) {
+            submissions = [fetched, ...submissions];
+          }
+        }
+      } catch {
+        /* Submission not found or inaccessible; fall back to current filter list. */
+      }
+    }
 
     if (!submissions.some((s) => s.id === selectedId)) {
       selectedId = submissions[0]?.id ?? null;
@@ -571,10 +634,34 @@ export async function initApprovalsPage() {
   });
 
   modScale.addEventListener("input", () => {
-    const val = Math.max(1, Math.min(1000, Number(modScale.value) || 100));
+    const raw = modScale.value.trim();
+    if (raw === "") return;
+    const parsed = Number(raw);
+    if (!Number.isFinite(parsed) || parsed < 0.01 || parsed > 10000) return;
     applyDraftChange((draft) => {
-      draft.scale_percent = val;
+      draft.scale_percent = parsed;
     });
+  });
+
+  modScale.addEventListener("blur", () => {
+    const part = activePart();
+    const draft = part ? drafts.get(part.id) : undefined;
+    if (!part || !draft) return;
+    const raw = modScale.value.trim();
+    const parsed = Number(raw);
+    if (raw === "" || !Number.isFinite(parsed)) {
+      modScale.value = String(draft.scale_percent);
+      return;
+    }
+    const clamped = Math.max(0.01, Math.min(10000, parsed));
+    if (clamped !== parsed) {
+      modScale.value = String(clamped);
+    }
+    if (clamped !== draft.scale_percent) {
+      applyDraftChange((d) => {
+        d.scale_percent = clamped;
+      });
+    }
   });
 
   modCopies.addEventListener("input", () => {
@@ -598,11 +685,7 @@ export async function initApprovalsPage() {
       const next = tab.dataset.filter as "pending" | "approved" | "rejected";
       if (!next || next === currentFilter) return;
       currentFilter = next;
-      document.querySelectorAll<HTMLButtonElement>(".filter-tab").forEach((t) => {
-        const active = t === tab;
-        t.classList.toggle("active", active);
-        t.setAttribute("aria-selected", active ? "true" : "false");
-      });
+      syncFilterTabs();
       void refreshList();
     });
   });
@@ -709,5 +792,5 @@ export async function initApprovalsPage() {
     }
   });
 
-  await refreshList();
+  await refreshList(true);
 }

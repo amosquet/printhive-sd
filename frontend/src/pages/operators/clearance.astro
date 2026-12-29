@@ -4,12 +4,17 @@ import OperatorLayout from "../../layouts/OperatorLayout.astro";
 <OperatorLayout title="Clear build plate · PrintHive" description="Guided build plate clearance.">
 	<main id="clearance-root"><p class="loading">Loading clearance task…</p></main>
 	<script>
-		import { api, formatTime, idempotencyKey } from "../../scripts/operator-api";
+		import { escapeHtml as escape } from "../../scripts/html";
+		import { api, idempotencyKey } from "../../scripts/operator-api";
 		import { estReadyLabel, shiftNote } from "../../scripts/operator-format";
-		import { escapeHtml as escape, failureReasonLabel } from "../../scripts/operator-ui";
+		import { failureReasonLabel } from "../../scripts/operator-ui";
 		const root = document.querySelector<HTMLElement>("#clearance-root")!;
-		const plateId = new URLSearchParams(location.search).get("id");
-		let task: any; let version = 0;
+		const params = new URLSearchParams(location.search);
+		const plateId = params.get("id");
+		const quick = params.get("quick") === "1";
+		let task: any;
+		let version = 0;
+
 		function mapPart(part: any, index: number) {
 			const plateW = Number(task.plate?.plate_width_mm) || 250;
 			const plateD = Number(task.plate?.plate_depth_mm) || 220;
@@ -17,26 +22,133 @@ import OperatorLayout from "../../layouts/OperatorLayout.astro";
 			const hPct = part.height_mm > 0 ? Math.min(100, (part.height_mm / plateD) * 100) : 24;
 			const leftPct = Math.max(0, Math.min(100 - wPct, ((part.x_mm ?? 0) / plateW) * 100));
 			const bottomPct = Math.max(0, Math.min(100 - hPct, ((part.y_mm ?? 0) / plateD) * 100));
-			return `<div class="plate-part" style="left:${leftPct.toFixed(2)}%;bottom:${bottomPct.toFixed(2)}%;width:${wPct.toFixed(2)}%;height:${hPct.toFixed(2)}%"><span>Part ${String.fromCharCode(65+index)}<br>${escape(part.title)}</span></div>`;
+			return `<div class="plate-part" style="left:${leftPct.toFixed(2)}%;bottom:${bottomPct.toFixed(2)}%;width:${wPct.toFixed(2)}%;height:${hPct.toFixed(2)}%"><span>Part ${escape(String.fromCharCode(65 + index))}<br>${escape(part.title)}</span></div>`;
 		}
+
 		function outcomeBadge(part: any) {
 			if (!part.outcome) return "";
 			if (part.outcome === "success") return `<span class="status-pill">✓ Bagged · ${escape(part.cubby_code ?? "—")}</span>`;
 			return `<span class="status-pill amber">Flagged · ${escape(failureReasonLabel(part.outcome))}</span>`;
 		}
+
 		function stepOne() {
 			const plateW = Number(task.plate?.plate_width_mm) || 250;
 			const plateD = Number(task.plate?.plate_depth_mm) || 220;
-			root.innerHTML = `<a href="/operators">‹ Back to action inbox</a><h1 class="operator-title">Clear ${escape(task.plate.printer_name)} — Step 1 of 2: Remove & bag the parts</h1><div class="step-row"><span class="step-chip active">1 Remove parts & place in pickup cubbies</span><span class="step-chip">2 Confirm empty bed & start next job</span></div><div class="operator-grid"><section class="operator-panel"><h2>Where the parts are on the plate</h2><p class="operator-muted">This plate contains ${task.parts.length} student part${task.parts.length===1?"":"s"} (${plateW} × ${plateD} mm).</p><div class="plate-map" style="aspect-ratio:${plateW} / ${plateD}">${task.parts.map(mapPart).join("")}</div><p class="operator-muted" style="text-align:center;margin-top:0.5rem">▲ Front of printer</p></section><section><div class="part-list">${task.parts.map((part:any,index:number)=>`<article class="part-card ${part.outcome?"done":""}" data-part="${part.part_id}" data-copy-index="${part.copy_index ?? 0}"><div class="printer-header"><h2><span class="status-pill amber">PART ${String.fromCharCode(65+index)}</span> ${escape(part.title)}</h2>${outcomeBadge(part)}</div><p class="operator-muted">${escape(part.filename)} · ${escape(part.settings?.material ?? "")} ${escape(part.settings?.color ?? "")} · ${escape(part.email)} · Job #${escape(String(part.submission_id ?? "").slice(0, 4).toUpperCase())}</p><label class="field">Pickup cubby<select class="cubby">${task.available_cubbies.map((code:string)=>`<option ${part.cubby_code===code?"selected":""}>${code}</option>`).join("")}</select></label><p class="operator-muted">The student is emailed this cubby location.</p><div class="inline-actions"><button class="button secondary outcome" data-outcome="success">✓ Removed and bagged</button><a class="button danger" href="/operators/failure?plate=${encodeURIComponent(plateId!)}&part=${encodeURIComponent(part.part_id)}&copy=${encodeURIComponent(String(part.copy_index ?? 0))}">Report failed part</a></div></article>`).join("")}</div><p class="error-message" id="clearance-error" role="alert"></p><button class="button primary full-width" id="continue" ${task.parts.every((p:any)=>p.outcome)?"":"disabled"}>Continue to Step 2: Confirm empty bed →</button></section></div>`;
-			root.querySelectorAll<HTMLButtonElement>(".outcome").forEach(button=>button.addEventListener("click",async()=>{ const card=button.closest<HTMLElement>(".part-card")!; const outcome=button.dataset.outcome!; const cubby=card.querySelector<HTMLSelectElement>(".cubby")!.value; const copyIndex=Number(card.dataset.copyIndex ?? 0); button.disabled=true; try { const result=await api(`/api/operator/clearance-tasks/${plateId}/parts/${card.dataset.part}`,{method:"PATCH",body:JSON.stringify({expected_version:version,outcome,cubby_code:outcome==="success"?cubby:null,failure_note:null,copy_index:copyIndex})}); version=result.version; const part=task.parts.find((p:any)=>p.part_id===card.dataset.part && Number(p.copy_index ?? 0)===copyIndex); if(part){ part.outcome=outcome; part.cubby_code=outcome==="success"?cubby:null; } stepOne(); } catch(e){ document.querySelector<HTMLElement>("#clearance-error")!.textContent=e instanceof Error?e.message:"Could not save outcome."; button.disabled=false; }}));
-			document.querySelector("#continue")?.addEventListener("click",stepTwo);
+			root.innerHTML = `<a href="/operators">‹ Back to action inbox</a><h1 class="operator-title">Clear ${escape(task.plate.printer_name)} — Step 1 of 2: Remove &amp; bag the parts</h1><div class="step-row"><span class="step-chip active">1 Remove parts &amp; place in pickup cubbies</span><span class="step-chip">2 Confirm empty bed &amp; start next job</span></div><div class="operator-grid"><section class="operator-panel"><h2>Where the parts are on the plate</h2><p class="operator-muted">This plate contains ${escape(task.parts.length)} student part${task.parts.length === 1 ? "" : "s"} (${escape(plateW)} × ${escape(plateD)} mm).</p><div class="plate-map" style="aspect-ratio:${plateW} / ${plateD}">${task.parts.map(mapPart).join("")}</div><p class="operator-muted" style="text-align:center;margin-top:0.5rem">▲ Front of printer</p></section><section><div class="part-list">${task.parts.map((part: any, index: number) => `<article class="part-card ${part.outcome ? "done" : ""}" data-part="${escape(part.part_id)}" data-copy-index="${escape(part.copy_index ?? 0)}"><div class="printer-header"><h2><span class="status-pill amber">PART ${escape(String.fromCharCode(65 + index))}</span> ${escape(part.title)}</h2>${outcomeBadge(part)}</div><p class="operator-muted">${escape(part.filename)} · ${escape(part.settings?.material ?? "")} ${escape(part.settings?.color ?? "")} · ${escape(part.email)} · Job #${escape(String(part.submission_id ?? "").slice(0, 4).toUpperCase())}</p><label class="field">Pickup cubby<select class="cubby">${task.available_cubbies.map((code: string) => `<option value="${escape(code)}" ${part.cubby_code === code ? "selected" : ""}>${escape(code)}</option>`).join("")}</select></label><p class="operator-muted">The student is emailed this cubby location.</p><div class="inline-actions"><button type="button" class="button secondary outcome" data-outcome="success">✓ Removed and bagged</button><a class="button danger" href="/operators/failure?plate=${encodeURIComponent(plateId!)}&part=${encodeURIComponent(String(part.part_id))}&copy=${encodeURIComponent(String(part.copy_index ?? 0))}">Report failed part</a></div></article>`).join("")}</div><p class="error-message" id="clearance-error" role="alert"></p><button type="button" class="button primary full-width" id="continue" ${task.parts.every((p: any) => p.outcome) ? "" : "disabled"}>Continue to Step 2: Confirm empty bed →</button></section></div>`;
+			root.querySelectorAll<HTMLButtonElement>(".outcome").forEach((button) =>
+				button.addEventListener("click", async () => {
+					const card = button.closest<HTMLElement>(".part-card")!;
+					const outcome = button.dataset.outcome!;
+					const cubby = card.querySelector<HTMLSelectElement>(".cubby")!.value;
+					const copyIndex = Number(card.dataset.copyIndex ?? 0);
+					const partId = card.dataset.part!;
+					button.disabled = true;
+					try {
+						const result = await api(
+							`/api/operator/clearance-tasks/${encodeURIComponent(plateId!)}/parts/${encodeURIComponent(partId)}`,
+							{
+								method: "PATCH",
+								body: JSON.stringify({
+									expected_version: version,
+									outcome,
+									cubby_code: outcome === "success" ? cubby : null,
+									failure_note: null,
+									copy_index: copyIndex,
+								}),
+							},
+						);
+						version = result.version;
+						const part = task.parts.find(
+							(p: any) => p.part_id === partId && Number(p.copy_index ?? 0) === copyIndex,
+						);
+						if (part) {
+							part.outcome = outcome;
+							part.cubby_code = outcome === "success" ? cubby : null;
+						}
+						stepOne();
+					} catch (e) {
+						document.querySelector<HTMLElement>("#clearance-error")!.textContent =
+							e instanceof Error ? e.message : "Could not save outcome.";
+						button.disabled = false;
+					}
+				}),
+			);
+			document.querySelector("#continue")?.addEventListener("click", stepTwo);
 		}
+
 		function stepTwo() {
-			root.innerHTML = `<button class="text-button" id="back">‹ Back to Step 1 (parts)</button><h1 class="operator-title">Clear ${escape(task.plate.printer_name)} — Step 2 of 2: Confirm the bed is empty</h1><div class="step-row"><span class="step-chip done">✓ Parts recorded</span><span class="step-chip active">2 Confirm empty bed & start next job</span></div><section class="operator-panel"><h2>Final check before the next job starts</h2><p class="operator-muted">When you confirm, PrintHive unlocks the printer and safely dispatches the next eligible plate.</p><div class="operator-grid three"><div class="operator-panel checklist"><h3>1. Build plate</h3><label><input type="checkbox"> All parts and purge lines removed</label><label><input type="checkbox"> Plate seated flat on the bed</label><label><input type="checkbox"> Printer door closed</label></div><div class="operator-panel"><h3>2. Next job</h3>${task.next_plate?`<p>${escape(task.next_plate.title)} · ${escape(task.next_plate.material)} ${escape(task.next_plate.color)}</p><p class="operator-muted">Est. ${Math.round(task.next_plate.duration_s/60)} min · ready ${estReadyLabel(null, task.next_plate.duration_s)}${shiftNote(task.next_plate.duration_s, task.shift)}</p>`:"<p>No compatible job is waiting.</p>"}</div><div class="operator-panel"><h3>3. Printer</h3><p>${escape(task.plate.printer_name)}</p><p class="operator-muted">Filament loaded: ${escape(task.plate.material)} ${escape(task.plate.color)}</p><p class="operator-muted">${task.plate.relay_connected?"Edge relay: connected (FR-12)":"Edge relay: offline"}</p><p class="operator-muted">Bed temperature: ${escape(task.plate.telemetry?.bed_c ?? "—")}°C</p></div></div><div class="task-actions"><button class="button primary full-width" id="complete" disabled>✓ Bed cleared — unlock printer & start next job</button><button class="button secondary action" data-action="hold">Hold next job (change filament first)</button><button class="button danger action" data-action="offline">Take printer offline for maintenance</button></div><p class="operator-muted">This also emails the students that their parts are ready for pickup.</p><p class="error-message" id="clearance-error"></p></section>`;
-			const checks=[...root.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')]; const complete=root.querySelector<HTMLButtonElement>("#complete")!; checks.forEach(c=>c.addEventListener("change",()=>complete.disabled=!checks.every(x=>x.checked)));
-			root.querySelector("#back")?.addEventListener("click",stepOne); complete.addEventListener("click",()=>finish("start_next")); root.querySelectorAll<HTMLButtonElement>(".action").forEach(b=>b.addEventListener("click",()=>finish(b.dataset.action!)));
-			async function finish(action:string){ const checklist={parts_removed:checks[0].checked,plate_seated:checks[1].checked,door_closed:checks[2].checked}; if(action!=="start_next"&&!confirm(`Confirm printer action: ${action}?`))return; try{ root.querySelectorAll<HTMLButtonElement>("button").forEach(b=>b.disabled=true); await api(`/api/operator/clearance-tasks/${plateId}/complete`,{method:"POST",body:JSON.stringify({expected_version:version,checklist,printer_action:action,idempotency_key:idempotencyKey("clearance")})}); location.assign("/operators?cleared=1"); }catch(e){ root.querySelector<HTMLElement>("#clearance-error")!.textContent=e instanceof Error?e.message:"Could not clear the plate."; checks.forEach(c=>c.disabled=false); root.querySelectorAll<HTMLButtonElement>(".action").forEach(b=>b.disabled=false); complete.disabled=!checks.every(x=>x.checked); }}
+			root.innerHTML = `<button type="button" class="text-button" id="back">‹ Back to Step 1 (parts)</button><h1 class="operator-title">Clear ${escape(task.plate.printer_name)} — Step 2 of 2: Confirm the bed is empty</h1><div class="step-row"><span class="step-chip done">✓ Parts recorded</span><span class="step-chip active">2 Confirm empty bed &amp; start next job</span></div><section class="operator-panel"><h2>Final check before the next job starts</h2><p class="operator-muted">When you confirm, PrintHive unlocks the printer and safely dispatches the next eligible plate.</p><div class="operator-grid three"><div class="operator-panel checklist"><h3>1. Build plate</h3><label><input type="checkbox"> All parts and purge lines removed</label><label><input type="checkbox"> Plate seated flat on the bed</label><label><input type="checkbox"> Printer door closed</label></div><div class="operator-panel"><h3>2. Next job</h3>${task.next_plate ? `<p>${escape(task.next_plate.title)} · ${escape(task.next_plate.material)} ${escape(task.next_plate.color)}</p><p class="operator-muted">Est. ${escape(Math.round(task.next_plate.duration_s / 60))} min · ready ${escape(estReadyLabel(null, task.next_plate.duration_s))}${escape(shiftNote(task.next_plate.duration_s, task.shift))}</p>` : "<p>No compatible job is waiting.</p>"}</div><div class="operator-panel"><h3>3. Printer</h3><p>${escape(task.plate.printer_name)}</p><p class="operator-muted">Filament loaded: ${escape(task.plate.material)} ${escape(task.plate.color)}</p><p class="operator-muted">${task.plate.relay_connected ? "Edge relay: connected (FR-12)" : "Edge relay: offline"}</p><p class="operator-muted">Bed temperature: ${escape(task.plate.telemetry?.bed_c ?? "—")}°C</p></div></div><div class="task-actions"><button type="button" class="button primary full-width" id="complete" disabled>✓ Bed cleared — unlock printer &amp; start next job</button><button type="button" class="button secondary action" data-action="hold" disabled>Hold next job (change filament first)</button><button type="button" class="button danger action" data-action="offline" disabled>Take printer offline for maintenance</button></div><p class="operator-muted">This also emails the students that their parts are ready for pickup.</p><p class="error-message" id="clearance-error" role="alert"></p></section>`;
+			const checks = [...root.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')];
+			const complete = root.querySelector<HTMLButtonElement>("#complete")!;
+			const backBtn = root.querySelector<HTMLButtonElement>("#back");
+			const actionButtons = [...root.querySelectorAll<HTMLButtonElement>(".action")];
+
+			const syncConfirmButtons = () => {
+				const allChecked = checks.every((x) => x.checked);
+				complete.disabled = !allChecked;
+				actionButtons.forEach((b) => {
+					b.disabled = !allChecked;
+				});
+			};
+
+			checks.forEach((c) => c.addEventListener("change", syncConfirmButtons));
+			syncConfirmButtons();
+
+			backBtn?.addEventListener("click", stepOne);
+			complete.addEventListener("click", () => finish("start_next"));
+			actionButtons.forEach((b) => b.addEventListener("click", () => finish(b.dataset.action!)));
+
+			async function finish(action: string) {
+				if (!checks.every((x) => x.checked)) return;
+				const checklist = {
+					parts_removed: checks[0].checked,
+					plate_seated: checks[1].checked,
+					door_closed: checks[2].checked,
+				};
+				if (action !== "start_next" && !confirm(`Confirm printer action: ${action}?`)) return;
+				try {
+					root.querySelectorAll<HTMLButtonElement>("button").forEach((b) => {
+						b.disabled = true;
+					});
+					checks.forEach((c) => {
+						c.disabled = true;
+					});
+					await api(`/api/operator/clearance-tasks/${encodeURIComponent(plateId!)}/complete`, {
+						method: "POST",
+						body: JSON.stringify({
+							expected_version: version,
+							checklist,
+							printer_action: action,
+							idempotency_key: idempotencyKey("clearance"),
+						}),
+					});
+					location.assign("/operators?cleared=1");
+				} catch (e) {
+					root.querySelector<HTMLElement>("#clearance-error")!.textContent =
+						e instanceof Error ? e.message : "Could not clear the plate.";
+					checks.forEach((c) => {
+						c.disabled = false;
+					});
+					if (backBtn) backBtn.disabled = false;
+					syncConfirmButtons();
+				}
+			}
 		}
-		if (!plateId) root.innerHTML='<p class="error-message">No clearance task was selected.</p>'; else try { task=await api(`/api/operator/clearance-tasks/${encodeURIComponent(plateId)}`); version=task.plate.version; stepOne(); } catch(e) { root.innerHTML=`<p class="error-message">${escape(e instanceof Error?e.message:"Unable to load clearance task.")}</p>`; }
+
+		if (!plateId) {
+			root.innerHTML = '<p class="error-message">No clearance task was selected.</p>';
+		} else {
+			try {
+				task = await api(`/api/operator/clearance-tasks/${encodeURIComponent(plateId)}`);
+				version = task.plate.version;
+				if (quick && Array.isArray(task.parts) && task.parts.every((p: any) => Boolean(p.outcome))) {
+					stepTwo();
+				} else {
+					stepOne();
+				}
+			} catch (e) {
+				root.innerHTML = `<p class="error-message">${escape(e instanceof Error ? e.message : "Unable to load clearance task.")}</p>`;
+			}
+		}
 	</script>
 </OperatorLayout>

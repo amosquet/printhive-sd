@@ -29,6 +29,10 @@ from .printers import (
 
 app = FastAPI(title="PrintHive edge relay")
 
+MAX_UPLOAD_BYTES = 50 * 1024 * 1024
+_MAX_UPLOAD_B64_CHARS = ((MAX_UPLOAD_BYTES + 2) // 3) * 4 + 4
+_MAX_UPLOAD_REQUEST_BYTES = _MAX_UPLOAD_B64_CHARS + 65536
+
 
 class _NotConfiguredError(RuntimeError):
     """Raised when a requested printer connection is missing or disabled."""
@@ -136,10 +140,21 @@ def _load_enabled_spec(printer_id: str) -> PrinterConnectionSpec:
 def _decode_b64(encoded: str) -> bytes:
     if not isinstance(encoded, str):
         raise PrinterCommandError("gcode_b64 must be a base64-encoded string.")
+    if len(encoded) > _MAX_UPLOAD_B64_CHARS:
+        raise HTTPException(
+            status_code=413,
+            detail="Uploaded G-code exceeds the 50 MiB limit.",
+        )
     try:
-        return base64.b64decode(encoded.encode("ascii"), validate=True)
+        decoded = base64.b64decode(encoded.encode("ascii"), validate=True)
     except (binascii.Error, ValueError, UnicodeEncodeError) as exc:
         raise PrinterCommandError(f"Invalid base64 in gcode_b64: {exc}") from exc
+    if len(decoded) > MAX_UPLOAD_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail="Uploaded G-code exceeds the 50 MiB limit.",
+        )
+    return decoded
 
 
 @app.get("/health", dependencies=[Depends(_require_bearer_auth)])
@@ -183,9 +198,27 @@ def relay_command(printer_id: str, body: RelayCommandRequest) -> dict[str, bool]
     return {"ok": True}
 
 
+def _check_upload_content_length(request: Request) -> None:
+    raw_len = request.headers.get("content-length")
+    if raw_len is None:
+        return
+    try:
+        content_length = int(raw_len.strip())
+    except ValueError:
+        return
+    if content_length > _MAX_UPLOAD_REQUEST_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail="Uploaded G-code exceeds the 50 MiB limit.",
+        )
+
+
 @app.post(
     "/relay/printers/{printer_id}/upload",
-    dependencies=[Depends(_require_bearer_auth)],
+    dependencies=[
+        Depends(_require_bearer_auth),
+        Depends(_check_upload_content_length),
+    ],
 )
 def relay_upload(printer_id: str, body: RelayUploadRequest) -> dict[str, Any]:
     """Decode base64 G-code and upload it to a printer via its direct adapter."""
@@ -245,8 +278,8 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="Run the PrintHive edge relay daemon.")
     parser.add_argument(
         "--host",
-        default=os.environ.get("EDGE_NODE_HOST", "0.0.0.0"),
-        help="Bind address (default: EDGE_NODE_HOST or 0.0.0.0)",
+        default=os.environ.get("EDGE_NODE_HOST", "127.0.0.1"),
+        help="Bind address (default: EDGE_NODE_HOST or 127.0.0.1)",
     )
     parser.add_argument(
         "--port",

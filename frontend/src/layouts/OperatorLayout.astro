@@ -4,10 +4,10 @@ import "../styles/operator.css";
 
 interface Props { title: string; description: string; active?: "inbox" | "queue" | "approvals" | "printers" | "completed" | "materials" | "hive-members"; }
 const { title, description, active } = Astro.props;
-const checkSession = Astro.url.pathname !== "/operators/sign-in";
+const checkSession = (Astro.url.pathname.replace(/\/+$/, "") || "/") !== "/operators/sign-in";
 ---
 <BaseLayout title={title} description={description} portal="operator">
-	<div class="operator-shell" data-require-session={checkSession ? "1" : undefined}>
+	<div class="operator-shell" data-require-session={checkSession ? "1" : "0"}>
 		{active && <nav class="operator-tabs" aria-label="Operator workspace">
 			<a class:list={[{ selected: active === "inbox" }]} href="/operators">Action inbox</a>
 			<a class:list={[{ selected: active === "queue" }]} href="/operators/queue">Queue</a>

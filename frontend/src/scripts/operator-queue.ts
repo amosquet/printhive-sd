@@ -1,10 +1,11 @@
+import { escapeHtml } from "./html";
 import { api, apiModelBlob, formatTime } from "./operator-api";
-import { escapeHtml } from "./operator-ui";
 import { estReadyLabel } from "./operator-format";
 import { PrintPreview } from "./print-preview";
 import { formatPrintTime } from "./preview-profile";
 import {
   PROFILES,
+  UNIT_SCALES,
   applySwatchAppearance,
   formatColorLabel,
   previewColor,
@@ -45,6 +46,7 @@ export interface QueuePart {
   color_code: string;
   supports: "operator" | "none" | "tree" | "normal";
   support_angle: number | null;
+  infill_percent?: number | null;
   units: ModelUnits;
   scale_percent: number;
   copies: number;
@@ -98,6 +100,8 @@ interface MaterialOption {
 }
 
 const IDENTITY_ROTATION = [1, 0, 0, 0, 1, 0, 0, 0, 1];
+let activeQueuePreview: PrintPreview | null = null;
+let queuePagehideBound = false;
 
 export function formatQueueStateBadge(item: Pick<QueueItem, "queue_state" | "status">): {
   label: string;
@@ -150,6 +154,16 @@ export async function initOperatorQueuePage() {
   let preview: PrintPreview | null = null;
   let busy = false;
 
+  if (!queuePagehideBound) {
+    queuePagehideBound = true;
+    window.addEventListener("pagehide", (event) => {
+      if (!event.persisted) {
+        activeQueuePreview?.dispose();
+        activeQueuePreview = null;
+      }
+    });
+  }
+
   const listEl = document.querySelector<HTMLElement>("#queue-list")!;
   const searchInput = document.querySelector<HTMLInputElement>("#queue-search")!;
   const forceDispatchBtn = document.querySelector<HTMLButtonElement>("#queue-force-dispatch-btn")!;
@@ -197,6 +211,7 @@ export async function initOperatorQueuePage() {
         if (part) updateSummaryCard(part);
       },
     });
+    activeQueuePreview = preview;
     return preview;
   }
 
@@ -208,7 +223,7 @@ export async function initOperatorQueuePage() {
       positions: modelState?.positions ?? null,
       sliceFilamentMm: part.slice_summary?.filament_mm,
       material: part.material,
-      infill: profile.infill,
+      infill: part.infill_percent ?? profile.infill,
       walls: profile.walls,
       layerHeight: profile.layerHeight,
       supports: part.supports,
@@ -244,18 +259,19 @@ export async function initOperatorQueuePage() {
       file,
       rotation: part.rotation,
       mirror: part.mirror,
-      scale: part.scale_percent / 100,
+      scale: ((UNIT_SCALES[part.units] ?? 1) * part.scale_percent) / 100,
       color: hex,
       colorName: part.color,
       copies: part.copies,
       units: part.units,
-      infill: profile.infill,
+      infill: part.infill_percent ?? profile.infill,
       walls: profile.walls,
       layerHeight: profile.layerHeight,
       supports: part.supports,
       supportAngle: part.support_angle ?? undefined,
       settingsValid: true,
-      disabled: true,
+      readOnly: true,
+      disabled: false,
       retainedFiles: file ? [file] : [],
     });
     updateSummaryCard(part);
@@ -527,7 +543,7 @@ export async function initOperatorQueuePage() {
       document.querySelectorAll<HTMLButtonElement>(".filter-tab").forEach((t) => {
         const active = t === tab;
         t.classList.toggle("active", active);
-        t.setAttribute("aria-selected", active ? "true" : "false");
+        t.setAttribute("aria-pressed", active ? "true" : "false");
       });
       void refreshQueue();
     });

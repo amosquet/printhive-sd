@@ -1,14 +1,9 @@
+export { escapeHtml } from "./html";
+
 export interface PrinterProgressInput {
 	state?: string | null;
 	progress_pct?: unknown;
 	telemetry?: Record<string, unknown> | null;
-}
-
-export function escapeHtml(value: unknown): string {
-	return String(value ?? "").replace(
-		/[&<>'"]/g,
-		(c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "'": "&#39;", '"': "&quot;" })[c]!,
-	);
 }
 
 export function printerProgressPercent(printer: PrinterProgressInput): number | null {

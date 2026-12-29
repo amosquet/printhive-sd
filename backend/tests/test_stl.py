@@ -56,3 +56,17 @@ def test_mesh_bounding_box_of_empty_mesh() -> None:
     mesh = Mesh(triangles=())
     with pytest.raises(ValueError):
         _ = mesh.bounding_box
+
+
+@pytest.mark.parametrize("bad_val", [float("nan"), float("inf"), float("-inf")])
+def test_mesh_bounding_box_rejects_nonfinite_after_finite_vertex(bad_val: float) -> None:
+    mesh = Mesh(
+        triangles=(
+            ((0.0, 0.0, 0.0), (10.0, 0.0, 0.0), (0.0, 10.0, 10.0)),
+            ((1.0, 2.0, 3.0), (bad_val, 5.0, 6.0), (7.0, 8.0, 9.0)),
+        )
+    )
+    with pytest.raises(ValueError, match="non-finite"):
+        _ = mesh.bounding_box
+    with pytest.raises(ValueError, match="non-finite"):
+        _ = mesh.dimensions

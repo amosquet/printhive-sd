@@ -7,7 +7,10 @@ import html
 import json
 import logging
 import os
+import re
 import smtplib
+import ssl
+import threading
 import time
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -28,6 +31,8 @@ _DEFAULT_CF_API_BASE = "https://api.cloudflare.com/client/v4"
 _DEFAULT_TIMEOUT_S = 15.0
 _MAX_OUTBOX_ATTEMPTS = 10
 _MAIL_ATTEMPTS = 3
+_IN_FLIGHT_LOCK = threading.Lock()
+_IN_FLIGHT_IDS: set[str] = set()
 
 
 def _utc_iso() -> str:
@@ -218,7 +223,16 @@ def _send_via_smtp(
                     client.login(username, password)
                 client.send_message(msg)
         else:
+            starttls = (os.environ.get("SMTP_STARTTLS") or "true").strip().lower() not in (
+                "0",
+                "false",
+                "no",
+            )
             with smtplib.SMTP(smtp_host, port, timeout=15) as client:
+                if starttls:
+                    client.ehlo()
+                    client.starttls(context=ssl.create_default_context())
+                    client.ehlo()
                 if username:
                     client.login(username, password)
                 client.send_message(msg)
@@ -364,7 +378,7 @@ def _app_origin() -> str:
     return (os.environ.get("APP_ORIGIN") or "http://localhost:4321").strip().rstrip("/")
 
 
-def _extract_outbox_item(row: dict[str, Any]) -> dict[str, str] | None:
+def _extract_outbox_item(row: dict[str, Any]) -> dict[str, Any] | None:
     payload = _json_load(row.get("payload"), {})
     if not isinstance(payload, dict):
         payload = {}
@@ -399,10 +413,16 @@ def _extract_outbox_item(row: dict[str, Any]) -> dict[str, str] | None:
         "detail": detail,
         "cubby": cubby,
         "printer_name": printer_name,
+        "attempts": int(row.get("attempts") or 0),
     }
 
 
-def _format_item_line(item: dict[str, str], *, include_cubby: bool = False) -> str:
+def _humanize_event_type(event_type: str) -> str:
+    cleaned = re.sub(r"[^a-zA-Z0-9]+", " ", event_type or "").strip().lower()
+    return cleaned or "status update"
+
+
+def _format_item_line(item: dict[str, Any], *, include_cubby: bool = False) -> str:
     label = item["title"]
     if item["part_filename"] and item["part_filename"] != item["title"]:
         label = f"{item['title']} — {item['part_filename']}"
@@ -411,7 +431,7 @@ def _format_item_line(item: dict[str, str], *, include_cubby: bool = False) -> s
     return f"- {label}"
 
 
-def _render_outbox_group(items: list[dict[str, str]]) -> tuple[str, str, str, str]:
+def _render_outbox_group(items: list[dict[str, Any]]) -> tuple[str, str, str, str]:
     first = items[0]
     to_email = first["to_email"]
     event_type = first["event_type"]
@@ -469,8 +489,11 @@ def _render_outbox_group(items: list[dict[str, str]]) -> tuple[str, str, str, st
             if detail:
                 lines.append(f"Reason: {detail}")
         else:
+            readable = _humanize_event_type(event_type)
             subject = f"PrintHive update: {title}"
-            lines = [f"Status update ({event_type or 'notification'}) for “{title}”."]
+            lines = [f"Update for your 3D print “{title}”: {readable}."]
+            if detail:
+                lines.append(f"Details: {detail}")
     else:
         count = len(items)
         titles = {item["title"] for item in items}
@@ -531,10 +554,13 @@ def _render_outbox_group(items: list[dict[str, str]]) -> tuple[str, str, str, st
             if detail:
                 lines.append(f"Reason: {detail}")
         else:
+            readable = _humanize_event_type(event_type)
             subject = f"PrintHive update: {group_label}"
             lines = [
-                f"Status update ({event_type or 'notification'}) for {group_label}:\n{bullet_list}",
+                f"Update for your {group_label} ({readable}):\n{bullet_list}",
             ]
+            if detail:
+                lines.append(f"Details: {detail}")
 
     lines.append(f"View details: {my_prints_url}")
     text_body = "\n\n".join(lines)
@@ -601,7 +627,7 @@ def flush_notification_outbox(
         )
 
     invalid_ids: list[str] = []
-    groups: dict[tuple[str, str, str], list[dict[str, str]]] = {}
+    groups: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
     for row in rows:
         item = _extract_outbox_item(row)
         if item is None:
@@ -620,39 +646,61 @@ def flush_notification_outbox(
 
     sent_emails = 0
     for items in groups.values():
-        to_email, subject, text_body, html_body = _render_outbox_group(items)
-        group_ids = [item["id"] for item in items]
-        placeholders = ",".join("?" for _ in group_ids)
-        now_iso = _utc_iso()
-        try:
-            delivered = send_email(
-                to_email=to_email,
-                subject=subject,
-                text_body=text_body,
-                html_body=html_body,
-                transport=transport,
-                sleep_fn=sleep_fn,
-            )
-        except EmailDeliveryError as exc:
-            LOG.warning("Failed to deliver notification batch %s: %s", group_ids, exc)
-            with open_db(database_url, auth_token=auth_token) as db:
-                db.execute(
-                    f"UPDATE notification_outbox SET attempts = attempts + 1 WHERE id IN ({placeholders})",
-                    tuple(group_ids),
-                )
+        with _IN_FLIGHT_LOCK:
+            reserved_items = [item for item in items if item["id"] not in _IN_FLIGHT_IDS]
+            for item in reserved_items:
+                _IN_FLIGHT_IDS.add(item["id"])
+        if not reserved_items:
             continue
 
-        if not delivered:
-            break
+        reserved_ids = [item["id"] for item in reserved_items]
+        try:
+            claimed_items: list[dict[str, Any]] = []
+            with open_db(database_url, auth_token=auth_token) as db:
+                for item in reserved_items:
+                    cur = db.execute(
+                        """UPDATE notification_outbox
+                           SET attempts = attempts + 1
+                           WHERE id = ? AND sent_at IS NULL AND attempts = ?""",
+                        (item["id"], item["attempts"]),
+                    )
+                    if cur.rowcount == 1:
+                        claimed_items.append(item)
 
-        with open_db(database_url, auth_token=auth_token) as db:
-            db.execute(
-                f"""UPDATE notification_outbox
-                    SET sent_at = ?, attempts = attempts + 1
-                    WHERE id IN ({placeholders}) AND sent_at IS NULL""",
-                (now_iso, *group_ids),
-            )
-        sent_emails += 1
+            if not claimed_items:
+                continue
+
+            to_email, subject, text_body, html_body = _render_outbox_group(claimed_items)
+            group_ids = [str(item["id"]) for item in claimed_items]
+            placeholders = ",".join("?" for _ in group_ids)
+            now_iso = _utc_iso()
+            try:
+                delivered = send_email(
+                    to_email=to_email,
+                    subject=subject,
+                    text_body=text_body,
+                    html_body=html_body,
+                    transport=transport,
+                    sleep_fn=sleep_fn,
+                )
+            except EmailDeliveryError as exc:
+                LOG.warning("Failed to deliver notification batch %s: %s", group_ids, exc)
+                continue
+
+            if not delivered:
+                break
+
+            with open_db(database_url, auth_token=auth_token) as db:
+                db.execute(
+                    f"""UPDATE notification_outbox
+                        SET sent_at = ?
+                        WHERE id IN ({placeholders}) AND sent_at IS NULL""",
+                    (now_iso, *group_ids),
+                )
+            sent_emails += 1
+        finally:
+            with _IN_FLIGHT_LOCK:
+                _IN_FLIGHT_IDS.difference_update(reserved_ids)
 
     return sent_emails
 

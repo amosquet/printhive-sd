@@ -21,6 +21,7 @@ dependencies = [
 [project.scripts]
 backend = "backend:main"
 printhive-slice-worker = "backend.slice_worker:main"
+printhive-dispatch-worker = "backend.dispatch_worker:main"
 printhive-create-operator = "backend.operator_admin:main"
 printhive-edge-relay = "backend.edge_relay:main"
 printhive-flush-emails = "backend.email_service:main"

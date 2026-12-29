@@ -309,3 +309,162 @@ def test_single_print_clearance_coordinates_match_untranslated_gcode():
     assert not plate.merged
     assert plate.gcode_bytes == gcode
     assert (plate.items[0].x_mm, plate.items[0].y_mm) == (32, 46)
+
+
+def test_merge_restores_feedrate_after_same_part_travel_move() -> None:
+    part_tall = (
+        "M83\n"
+        ";LAYER_CHANGE\n;Z:0.2\nG92 E0\nG1 Z0.2 F1800\nG1 X10 Y10\nG1 X20 Y10 E0.5 F1200\n"
+        ";LAYER_CHANGE\n;Z:0.4\nG92 E0\nG1 Z0.4\nG1 X10 Y10\nG1 X20 Y10 E0.5\n"
+        ";LAYER_CHANGE\n;Z:0.6\nG92 E0\nG1 Z0.6\nG1 X10 Y10\nG1 X20 Y10 E0.5\n"
+        "M84\n"
+    )
+    part_short = (
+        "M83\n"
+        ";LAYER_CHANGE\n;Z:0.2\nG92 E0\nG1 Z0.2 F1800\nG1 X10 Y10\nG1 X20 Y10 E0.5 F900\n"
+        "M84\n"
+    )
+    merged = merge_parts(
+        [load_part(0, "tall", part_tall, 0.0, 0.0), load_part(1, "short", part_short, 40.0, 0.0)]
+    )
+    # On layer Z:0.6, only "tall" remains (same-part branch); after "; travel to tall",
+    # the feedrate must be restored to F1200 before the F-less moves run.
+    z06_section = merged[merged.index(";Z:0.6"):]
+    travel_idx = z06_section.index("; travel to tall")
+    restore_idx = z06_section.index("G1 F1200 ; restore feedrate")
+    extrude_match = re.search(r"G1 X20(?:\.0+)? Y10(?:\.0+)? E0\.5", z06_section)
+    assert extrude_match is not None
+    assert travel_idx < restore_idx < extrude_match.start()
+
+
+def test_pack_single_plate_random_anchor_color_not_locked_by_failed_candidate() -> None:
+    from backend.copy_tracking import PackableCopy, pack_single_plate
+
+    small_gcode = b"M83\n;LAYER_CHANGE\n;Z:0.2\nG1 X10 Y10 F1200\nG1 X30 Y30 E0.5\nM84\n"
+    # Too big to fit alongside anchor on a 100x100 bed
+    huge_gcode = b"M83\n;LAYER_CHANGE\n;Z:0.2\nG1 X0 Y0 F1200\nG1 X95 Y95 E0.5\nM84\n"
+
+    anchor = PackableCopy(
+        submission_id="s0",
+        part_id="p0",
+        copy_index=0,
+        slice_id="sl0",
+        filename="anchor.stl",
+        title="Anchor",
+        material="PLA",
+        color="random",
+        profile="standard",
+        gcode_bytes=small_gcode,
+        duration_s=100,
+        filament_mm=10,
+        created_at="2026-01-01T00:00:00Z",
+    )
+    red_too_big = PackableCopy(
+        submission_id="s1",
+        part_id="p1",
+        copy_index=0,
+        slice_id="sl1",
+        filename="red.stl",
+        title="Red",
+        material="PLA",
+        color="red",
+        profile="standard",
+        gcode_bytes=huge_gcode,
+        duration_s=100,
+        filament_mm=10,
+        created_at="2026-01-01T00:01:00Z",
+    )
+    blue_fits = PackableCopy(
+        submission_id="s2",
+        part_id="p2",
+        copy_index=0,
+        slice_id="sl2",
+        filename="blue.stl",
+        title="Blue",
+        material="PLA",
+        color="blue",
+        profile="standard",
+        gcode_bytes=small_gcode,
+        duration_s=100,
+        filament_mm=10,
+        created_at="2026-01-01T00:02:00Z",
+    )
+
+    plate = pack_single_plate(
+        [anchor, red_too_big, blue_fits],
+        "prusa-core-one+",
+        bed_x_mm=100.0,
+        bed_y_mm=100.0,
+    )
+    assert [it.item.part_id for it in plate.items] == ["p0", "p2"]
+    assert plate.merged is True
+
+
+def test_pack_single_plate_checks_transitive_layer_grid_and_mergeability() -> None:
+    from backend.copy_tracking import PackableCopy, pack_single_plate
+
+    anchor_short = (
+        b"M83\n"
+        b";LAYER_CHANGE\n;Z:0.2\nG1 X10 Y10 F1200\nG1 X20 Y20 E0.5\n"
+        b";LAYER_CHANGE\n;Z:0.4\nG1 X10 Y10\nG1 X20 Y20 E0.5\nM84\n"
+    )
+    tall_02 = (
+        b"M83\n"
+        b";LAYER_CHANGE\n;Z:0.2\nG1 X10 Y10 F1200\nG1 X20 Y20 E0.5\n"
+        b";LAYER_CHANGE\n;Z:0.4\nG1 X10 Y10\nG1 X20 Y20 E0.5\n"
+        b";LAYER_CHANGE\n;Z:0.6\nG1 X10 Y10\nG1 X20 Y20 E0.5\nM84\n"
+    )
+    tall_divergent = (
+        b"M83\n"
+        b";LAYER_CHANGE\n;Z:0.2\nG1 X10 Y10 F1200\nG1 X20 Y20 E0.5\n"
+        b";LAYER_CHANGE\n;Z:0.4\nG1 X10 Y10\nG1 X20 Y20 E0.5\n"
+        b";LAYER_CHANGE\n;Z:0.7\nG1 X10 Y10\nG1 X20 Y20 E0.5\nM84\n"
+    )
+    m82_cand = b"M82\n;LAYER_CHANGE\n;Z:0.2\nG1 X10 Y10\nG1 X20 Y20 E0.5\nM84\n"
+
+    def _mk(pid: str, gcode: bytes) -> PackableCopy:
+        return PackableCopy(
+            submission_id=pid,
+            part_id=pid,
+            copy_index=0,
+            slice_id=f"sl-{pid}",
+            filename=f"{pid}.stl",
+            title=pid,
+            material="PLA",
+            color="black",
+            profile="standard",
+            gcode_bytes=gcode,
+            duration_s=60,
+            filament_mm=5,
+            created_at="2026-01-01T00:00:00Z",
+        )
+
+    plate = pack_single_plate(
+        [_mk("a", anchor_short), _mk("b", tall_02), _mk("c", tall_divergent), _mk("d", m82_cand)],
+        "prusa-core-one+",
+    )
+    assert [it.item.part_id for it in plate.items] == ["a", "b"]
+    assert plate.merged is True
+
+
+def test_pack_single_plate_raises_on_oversized_anchor() -> None:
+    from backend.copy_tracking import PackableCopy, pack_single_plate
+
+    oversized_gcode = b"M83\n;LAYER_CHANGE\n;Z:0.2\nG1 X0 Y0 F1200\nG1 X300 Y300 E0.5\nM84\n"
+    anchor = PackableCopy(
+        submission_id="s0",
+        part_id="p0",
+        copy_index=0,
+        slice_id="sl0",
+        filename="huge.stl",
+        title="Huge",
+        material="PLA",
+        color="black",
+        profile="standard",
+        gcode_bytes=oversized_gcode,
+        duration_s=100,
+        filament_mm=10,
+        created_at="2026-01-01T00:00:00Z",
+    )
+    with pytest.raises(ValueError, match="exceeds build plate"):
+        pack_single_plate([anchor], "prusa-core-one+", bed_x_mm=250.0, bed_y_mm=220.0)

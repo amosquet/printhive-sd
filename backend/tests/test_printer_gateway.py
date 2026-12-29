@@ -1185,3 +1185,127 @@ def test_edge_tunnel_camera_snapshot_rejects_svg_content_type(tmp_path: Path, mo
         transport=httpx.MockTransport(svg_handler),
     ) as adapter, pytest.raises(PrinterUnavailableError, match="Unexpected camera content-type"):
         adapter.fetch_camera_snapshot()
+
+
+def test_dispatch_pending_commands_reaps_only_stale_sending_started_at(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from backend.printer_gateway import _utc_iso, dispatch_pending_commands
+
+    db_url = _setup_db(tmp_path)
+    _seed_printer(db_url, "p-reap")
+    upsert_connection_spec(
+        PrinterConnectionSpec(
+            printer_id="p-reap",
+            provider="prusa_link",
+            transport="direct",
+            config={"base_url": "http://prusa.local"},
+            credentials={"api_key": "k"},
+        ),
+        db_url,
+    )
+    old_created = _utc_iso(datetime.now(UTC) - timedelta(minutes=20))
+    old_started = _utc_iso(datetime.now(UTC) - timedelta(minutes=10))
+    recent_started = _utc_iso(datetime.now(UTC) - timedelta(seconds=30))
+
+    with open_db(db_url) as db:
+        # 1) Old created_at, recent sending_started_at -> must NOT be reaped.
+        db.execute(
+            """INSERT INTO printer_commands (id, printer_id, command_type, status, idempotency_key, payload, created_at)
+               VALUES ('cmd-recent', 'p-reap', 'pause', 'sending', 'k-recent', ?, ?)""",
+            (json.dumps({"sending_started_at": recent_started}), old_created),
+        )
+        # 2) Old created_at, no sending_started_at -> skip reap.
+        db.execute(
+            """INSERT INTO printer_commands (id, printer_id, command_type, status, idempotency_key, payload, created_at)
+               VALUES ('cmd-absent', 'p-reap', 'pause', 'sending', 'k-absent', '{}', ?)""",
+            (old_created,),
+        )
+        # 3) Old sending_started_at -> MUST be reaped.
+        db.execute(
+            """INSERT INTO printer_commands (id, printer_id, command_type, status, idempotency_key, payload, created_at)
+               VALUES ('cmd-stale', 'p-reap', 'pause', 'sending', 'k-stale', ?, ?)""",
+            (json.dumps({"sending_started_at": old_started}), old_created),
+        )
+        # 4) Pending command with old created_at -> claimed cleanly, sending_started_at not leaked to adapter.
+        db.execute(
+            """INSERT INTO printer_commands (id, printer_id, command_type, status, idempotency_key, payload, created_at)
+               VALUES ('cmd-pend', 'p-reap', 'pause', 'pending', 'k-pend', '{"reason":"op"}', ?)""",
+            (old_created,),
+        )
+
+    sent_payloads: list[dict | None] = []
+
+    class FakeAdapter:
+        def send_command(self, _cmd, payload=None):
+            sent_payloads.append(payload)
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(
+        "backend.printer_gateway.get_adapter_for_printer",
+        lambda *_a, **_kw: FakeAdapter(),
+    )
+    results = dispatch_pending_commands("p-reap", db_url)
+    assert [r["id"] for r in results] == ["cmd-pend"]
+    assert sent_payloads == [{"reason": "op"}]
+
+    with open_db(db_url) as db:
+        statuses = dict(
+            db.execute("SELECT id, status FROM printer_commands").fetchall()
+        )
+    assert statuses == {
+        "cmd-recent": "sending",
+        "cmd-absent": "sending",
+        "cmd-stale": "failed",
+        "cmd-pend": "acknowledged",
+    }
+
+
+def test_edge_relay_upload_rejects_oversized_content_length(monkeypatch) -> None:
+    from backend.edge_relay import _MAX_UPLOAD_B64_CHARS
+    from backend.edge_relay import app as relay_app
+
+    monkeypatch.setenv("EDGE_RELAY_TOKEN", "relay-secret")
+    with TestClient(relay_app) as client:
+        resp = client.post(
+            "/relay/printers/p1/upload",
+            content=b"{}",
+            headers={
+                "Authorization": "Bearer relay-secret",
+                "Content-Type": "application/json",
+                "Content-Length": str(_MAX_UPLOAD_B64_CHARS + 100000),
+            },
+        )
+        assert resp.status_code == 413
+
+
+def test_dns_block_cache_cap_and_no_oserror_caching(monkeypatch) -> None:
+    import socket
+
+    from backend.printers import base
+
+    base._DNS_BLOCK_CACHE.clear()
+    calls = 0
+
+    def failing_getaddrinfo(_host, _port):
+        nonlocal calls
+        calls += 1
+        raise OSError("temporary dns failure")
+
+    monkeypatch.setattr(socket, "getaddrinfo", failing_getaddrinfo)
+    base._check_host_not_metadata("flaky.example.org", "Camera URL")
+    assert "flaky.example.org" not in base._DNS_BLOCK_CACHE
+    assert calls == 1
+
+    def ok_getaddrinfo(_host, _port):
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.168.1.50", 0))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", ok_getaddrinfo)
+    for i in range(base._DNS_CACHE_MAX_SIZE + 50):
+        base._check_host_not_metadata(f"printer-{i}.lan.org", "Camera URL")
+    assert len(base._DNS_BLOCK_CACHE) <= base._DNS_CACHE_MAX_SIZE
+    base._DNS_BLOCK_CACHE.clear()

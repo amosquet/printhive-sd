@@ -1,15 +1,19 @@
-import { resolveApiBase, shouldRedirectUnauthorized } from "./operator-api-base";
+import { extractErrorMessage, readCookie } from "./html";
+import { getConfiguredApiBase, resolveApiBase, shouldRedirectUnauthorized } from "./operator-api-base";
 
-export const API_BASE = resolveApiBase(import.meta.env.PUBLIC_API_BASE_URL, window.location.hostname);
-
-function cookie(name: string): string {
-	return document.cookie.split("; ").find((item) => item.startsWith(`${name}=`))?.split("=").slice(1).join("=") ?? "";
-}
+export const API_BASE = resolveApiBase(
+	getConfiguredApiBase(),
+	typeof window !== "undefined" ? window.location.hostname : "localhost",
+);
 
 export async function api(path: string, init: RequestInit = {}) {
 	const headers = new Headers(init.headers);
 	if (init.body && !headers.has("Content-Type")) headers.set("Content-Type", "application/json");
-	if (init.method && !["GET", "HEAD"].includes(init.method)) headers.set("X-CSRF-Token", decodeURIComponent(cookie("printhive_csrf")));
+	const method = init.method?.toUpperCase();
+	if (method && !["GET", "HEAD"].includes(method)) {
+		const csrf = readCookie("printhive_csrf");
+		if (csrf) headers.set("X-CSRF-Token", csrf);
+	}
 	const response = await fetch(`${API_BASE}${path}`, { ...init, headers, credentials: "include" });
 	if (response.status === 401 && shouldRedirectUnauthorized(path)) {
 		location.assign("/operators/sign-in");
@@ -17,7 +21,7 @@ export async function api(path: string, init: RequestInit = {}) {
 	}
 	if (!response.ok) {
 		const detail = await response.json().catch(() => ({}));
-		throw new Error(detail.detail ?? "The request could not be completed.");
+		throw new Error(extractErrorMessage(detail, "The request could not be completed."));
 	}
 	return response.status === 204 ? null : response.json();
 }
@@ -41,7 +45,7 @@ export async function apiModelBlob(path: string): Promise<Blob> {
 	}
 	if (!response.ok) {
 		const detail = await response.json().catch(() => ({}));
-		throw new Error(detail.detail ?? "The model file could not be loaded.");
+		throw new Error(extractErrorMessage(detail, "The model file could not be loaded."));
 	}
 	return response.blob();
 }
