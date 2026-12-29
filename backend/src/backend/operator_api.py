@@ -252,6 +252,11 @@ def seed_operator_defaults(db) -> None:
             )
 
 
+class ConfirmBedClearRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    dispatch_next: bool = True
+
+
 class LoginRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     username: Annotated[str, StringConstraints(min_length=1, max_length=100)]
@@ -634,7 +639,26 @@ def _printer_rows(db, printer_id: str | None = None) -> list[dict[str, Any]]:
                         ORDER BY lb.finished_at DESC LIMIT 1) AS last_job_title,
                       (SELECT lb.finished_at FROM dispatch_batches lb
                         WHERE lb.printer_id = printers.id AND lb.state = 'completed'
-                        ORDER BY lb.finished_at DESC LIMIT 1) AS last_job_finished_at
+                        ORDER BY lb.finished_at DESC LIMIT 1) AS last_job_finished_at,
+                      CASE
+                          WHEN printers.bed_clear = 0
+                           AND (
+                               (printers.status = 'finished_needs_clearing' AND printers.active_batch_id IS NULL)
+                               OR EXISTS (
+                                   SELECT 1
+                                   FROM dispatch_batches cb
+                                   WHERE cb.printer_id = printers.id
+                                     AND cb.state = 'canceled'
+                                     AND cb.finished_at IS NOT NULL
+                                     AND (
+                                         printers.bed_cleared_at IS NULL
+                                         OR cb.finished_at >= printers.bed_cleared_at
+                                     )
+                               )
+                           )
+                          THEN 1
+                          ELSE 0
+                      END AS needs_bed_clearance
                FROM printers
                LEFT JOIN printer_connections pc ON pc.printer_id = printers.id
                {where_sql}
@@ -647,6 +671,7 @@ def _printer_rows(db, printer_id: str | None = None) -> list[dict[str, Any]]:
     for row in rows:
         row["held"] = bool(row["held"])
         row["bed_cleared"] = bool(row["bed_cleared"])
+        row["needs_bed_clearance"] = bool(row["needs_bed_clearance"])
         row["relay_connected"] = bool(row["relay_connected"])
         row["telemetry"] = _json_load(row["telemetry"], {})
         row["camera_stream_url"] = redact_url_credentials(row.get("camera_stream_url"))
@@ -2064,6 +2089,81 @@ def cancel_active_print(
 
     background_tasks.add_task(flush_notification_outbox, db_url, auth_token)
     return {"ok": True, "printer": updated_printer, "canceled_batch_id": batch_id}
+
+
+@router.post("/operator/printers/{printer_id}/confirm-bed-clear")
+def confirm_bed_clear(
+    printer_id: str,
+    request: Request,
+    operator: Annotated[dict[str, Any], Depends(mutation_operator)],
+    background_tasks: BackgroundTasks,
+    payload: ConfirmBedClearRequest | None = None,
+) -> dict[str, Any]:
+    db_url, auth_token = _database_config(request)
+    now_iso = _utc_iso()
+    with open_db(db_url, auth_token=auth_token) as db:
+        printer = _dict_one(
+            db.execute(
+                """SELECT id, status, held, bed_clear, active_batch_id
+                   FROM printers WHERE id = ?""",
+                (printer_id,),
+            )
+        )
+        if printer is None:
+            raise HTTPException(404, "Printer not found.")
+        if printer["status"] in ("printing", "dispatch_pending"):
+            raise HTTPException(
+                409,
+                "Cancel or finish the active print before confirming the bed is clear.",
+            )
+        if printer["active_batch_id"] is not None:
+            raise HTTPException(
+                409,
+                "Complete the guided plate clearance task for the active plate first.",
+            )
+        db.execute(
+            """UPDATE printers
+               SET bed_clear = 1,
+                   bed_cleared_by = ?,
+                   bed_cleared_at = ?,
+                   held = 0,
+                   status = CASE
+                       WHEN status IN ('finished_needs_clearing', 'held') THEN 'available'
+                       ELSE status
+                   END,
+                   version = version + 1,
+                   updated_at = ?
+               WHERE id = ?""",
+            (operator["id"], now_iso, now_iso, printer_id),
+        )
+        db.execute(
+            """INSERT INTO audit_events
+                   (member_id, event_type, entity_type, entity_id, details, created_at)
+               VALUES (?, 'bed_cleared_standalone', 'printer', ?, ?, ?)""",
+            (
+                operator["id"],
+                printer_id,
+                json.dumps(
+                    {
+                        "previous_status": printer["status"],
+                        "previous_bed_clear": bool(printer["bed_clear"]),
+                    }
+                ),
+                now_iso,
+            ),
+        )
+        updated = _printer_rows(db, printer_id)[0]
+
+    should_dispatch = payload.dispatch_next if payload is not None else True
+    if should_dispatch and updated["state"] == "available":
+        from . import dispatch_worker
+
+        background_tasks.add_task(
+            dispatch_worker.schedule_and_dispatch_printers,
+            db_url,
+            auth_token=auth_token,
+        )
+    return updated
 
 
 def _require_printer(db, printer_id: str) -> None:

@@ -2,6 +2,7 @@ export { escapeHtml } from "./html";
 
 export interface PrinterProgressInput {
 	state?: string | null;
+	needs_bed_clearance?: boolean | null;
 	progress_pct?: unknown;
 	telemetry?: Record<string, unknown> | null;
 }
@@ -28,6 +29,9 @@ export function printerStateLabel(printer: PrinterProgressInput): string {
 	if (progress !== null) return `Printing · ${progress}%`;
 	const transfer = printerTransferPercent(printer);
 	if (transfer !== null) return `Transferring · ${transfer}%`;
+	if (printer.needs_bed_clearance && printer.state !== "printing" && printer.state !== "dispatch_pending") {
+		return "Needs bed clear";
+	}
 	return (printer.state ?? "unknown").replaceAll("_", " ");
 }
 

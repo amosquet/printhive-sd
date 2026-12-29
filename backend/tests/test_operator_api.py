@@ -984,3 +984,150 @@ def test_cancel_active_print_scrubs_error_detail(operator_database, monkeypatch)
         assert res.status_code == 502
         assert "10.0.0.9" not in res.text
         assert "secret-internal" not in res.text
+
+
+def test_confirm_bed_clear_lifecycle_and_guards(operator_database, monkeypatch):
+    from backend import dispatch_worker, printer_gateway
+    from backend.printers.base import UploadResult
+
+    batch_id = str(uuid4())
+    next_sub_id = str(uuid4())
+    next_part_id = str(uuid4())
+    now = _utc_iso()
+    with open_db(operator_database) as db:
+        db.execute(
+            """INSERT INTO printer_connections (printer_id, provider, transport, config, credentials, enabled)
+               VALUES ('bambu-h2d-pro', 'klipper', 'direct', '{"base_url":"http://127.0.0.1:7125"}', '{}', 1)"""
+        )
+        db.execute(
+            """INSERT INTO dispatch_batches
+                   (id, printer_id, printer_model_key, title, material, color, profile, state, submitted_at, started_at, updated_at)
+               VALUES (?, 'bambu-h2d-pro', 'bambu-h2d-pro', 'Active Job', 'PLA', 'black', 'standard', 'printing', ?, ?, ?)""",
+            (batch_id, now, now, now),
+        )
+        db.execute(
+            """UPDATE printers
+               SET status = 'printing', active_batch_id = ?, bed_clear = 1, updated_at = ?
+               WHERE id = 'bambu-h2d-pro'""",
+            (batch_id, now),
+        )
+        # Seed an approved, sliced next print.
+        db.execute(
+            """INSERT INTO print_submissions
+                   (id, title, email, notes, request_hash, status, approval_status, priority, created_at, updated_at)
+               VALUES (?, 'Next Print', 'student@purdue.edu', '', ?, 'submitted', 'approved', 0, ?, ?)""",
+            (next_sub_id, sha256(next_sub_id.encode()).hexdigest(), now, now),
+        )
+        stl = b"solid x\nendsolid x\n"
+        db.execute(
+            """INSERT INTO print_submission_parts
+                   (id, submission_id, position, filename, file_size_bytes, file_sha256, model,
+                    profile, material, color, supports, units, scale_percent, copies, mirror,
+                    rotation, lifecycle_status, created_at)
+               VALUES (?, ?, 0, 'next.stl', ?, ?, ?, 'standard', 'PLA', 'black', 'operator',
+                       'mm', 100, 1, 0, '[1,0,0,0,1,0,0,0,1]', 'submitted', ?)""",
+            (next_part_id, next_sub_id, len(stl), sha256(stl).hexdigest(), stl, now),
+        )
+        db.execute(
+            """INSERT INTO part_slices
+                   (id, part_id, printer_model_key, status, gcode, gcode_sha256, duration_s, filament_mm, created_at, updated_at)
+               VALUES (?, ?, 'bambu-h2d-pro', 'completed', ?, ?, 600.0, 1200.0, ?, ?)""",
+            (str(uuid4()), next_part_id, b"; GCODE", sha256(b"; GCODE").hexdigest(), now, now),
+        )
+
+    uploads: list[str] = []
+
+    class FakeAdapter:
+        def send_command(self, *_args, **_kwargs):
+            return None
+
+        def upload_gcode(self, filename: str, _gcode: bytes, *, start_print: bool = False):
+            uploads.append(filename)
+            return UploadResult(remote_path=f"/usb/{filename}", started=start_print, raw={})
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(
+        printer_gateway,
+        "get_adapter_for_printer",
+        lambda *_args, **_kwargs: FakeAdapter(),
+    )
+    monkeypatch.setattr(printer_gateway, "dispatch_command", lambda *_args, **_kwargs: None)
+
+    with TestClient(create_app(), base_url="http://testserver") as client:
+        _login_organizer(client)
+        operator_id = client.get("/api/auth/session").json()["operator"]["id"]
+        headers = {"Origin": "http://testserver", "X-CSRF-Token": client.cookies["printhive_csrf"]}
+
+        # Missing CSRF rejected.
+        assert (
+            client.post(
+                "/api/operator/printers/bambu-h2d-pro/confirm-bed-clear",
+                headers={"Origin": "http://testserver"},
+            ).status_code
+            == 403
+        )
+        # Unknown printer -> 404.
+        assert (
+            client.post(
+                "/api/operator/printers/does-not-exist/confirm-bed-clear",
+                headers=headers,
+            ).status_code
+            == 404
+        )
+        # Cannot confirm bed clear while printing -> 409.
+        assert (
+            client.post(
+                "/api/operator/printers/bambu-h2d-pro/confirm-bed-clear",
+                headers=headers,
+            ).status_code
+            == 409
+        )
+
+        # Cancel active print -> bed_cleared False, needs_bed_clearance True, auto-dispatch blocked.
+        cancel_res = client.post("/api/operator/printers/bambu-h2d-pro/cancel", headers=headers)
+        assert cancel_res.status_code == 200
+        printers_list = client.get("/api/operator/printers").json()["printers"]
+        h2d = next(p for p in printers_list if p["id"] == "bambu-h2d-pro")
+        assert h2d["bed_cleared"] is False
+        assert h2d["needs_bed_clearance"] is True
+        assert dispatch_worker.dispatch_next_for_printer(operator_database, "bambu-h2d-pro") is None
+
+        # Standalone confirm bed clear -> clears flag, writes audit event, unblocks dispatch.
+        clear_res = client.post(
+            "/api/operator/printers/bambu-h2d-pro/confirm-bed-clear",
+            headers=headers,
+            json={"dispatch_next": False},
+        )
+        assert clear_res.status_code == 200
+        cleared = clear_res.json()
+        assert cleared["bed_cleared"] is True
+        assert cleared["needs_bed_clearance"] is False
+        assert cleared["state"] == "available"
+
+        with open_db(operator_database) as db:
+            audit = db.execute(
+                """SELECT member_id, event_type, entity_type, entity_id
+                   FROM audit_events
+                   WHERE event_type = 'bed_cleared_standalone' AND entity_id = 'bambu-h2d-pro'"""
+            ).fetchone()
+            assert audit == (operator_id, "bed_cleared_standalone", "printer", "bambu-h2d-pro")
+
+        dispatched = dispatch_worker.dispatch_next_for_printer(operator_database, "bambu-h2d-pro")
+        assert dispatched is not None
+        assert dispatched["printer_id"] == "bambu-h2d-pro"
+        assert len(uploads) == 1
+
+        # Active plate still attached (awaiting_clearance) -> 409.
+        with open_db(operator_database) as db:
+            db.execute(
+                "UPDATE printers SET status = 'finished_needs_clearing' WHERE id = 'bambu-h2d-pro'"
+            )
+        assert (
+            client.post(
+                "/api/operator/printers/bambu-h2d-pro/confirm-bed-clear",
+                headers=headers,
+            ).status_code
+            == 409
+        )

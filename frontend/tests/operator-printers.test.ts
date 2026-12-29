@@ -75,6 +75,21 @@ describe("operator printer API and setup page", () => {
 		expect(source).not.toContain("set-camera");
 		expect(source).toContain("cancel-print");
 		expect(source).toContain("/cancel");
+		expect(source).toContain("confirm-bed-clear");
+		expect(source).toContain("/confirm-bed-clear");
+	});
+
+	test("printerStateLabel highlights printers needing standalone bed clearance", async () => {
+		const { printerStateLabel } = await import("../src/scripts/operator-ui");
+		expect(printerStateLabel({ state: "available", needs_bed_clearance: true })).toBe("Needs bed clear");
+		expect(printerStateLabel({ state: "available", needs_bed_clearance: false })).toBe("available");
+		expect(printerStateLabel({ state: "printing", needs_bed_clearance: true })).toBe("printing");
+		const indexSource = readFileSync(
+			join(import.meta.dir, "..", "src", "pages", "operators", "index.astro"),
+			"utf-8",
+		);
+		expect(indexSource).toContain("confirm-bed-clear");
+		expect(indexSource).toContain("/confirm-bed-clear");
 	});
 
 	test("buildPrinterPayload maps each provider's fields to the API payload", async () => {
